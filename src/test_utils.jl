@@ -591,6 +591,79 @@ function test_frule_correctness(
     @test any(isapprox_results)
 end
 
+"""
+    test_frule(
+        rng::AbstractRNG, x_ẋ...;
+        frule, interface_only=false, perf_flag=:none, unsafe_perturb=false,
+        atol=1e-3, rtol=1e-3, max_fd_step=nothing,
+    )
+
+The forward-rule harness: reuse (no state corruption across calls), interface (types /
+aliasing), finite-difference correctness, and performance, all against `frule`, for the
+seeded arguments `x_ẋ`.
+"""
+function test_frule(
+    rng::AbstractRNG,
+    x_ẋ::Vararg{Any,P};
+    frule,
+    interface_only::Bool=false,
+    perf_flag::Symbol=:none,
+    unsafe_perturb::Bool=false,
+    atol=1e-3,
+    rtol=1e-3,
+    max_fd_step=nothing,
+) where {P}
+    @nospecialize rng x_ẋ
+    interface_only || test_frule_reuse(x_ẋ...; frule)
+    test_frule_interface(x_ẋ...; frule)
+    if !interface_only
+        test_frule_correctness(rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step)
+    end
+    return test_frule_performance(perf_flag, frule, x_ẋ...)
+end
+
+"""
+    test_rrule(
+        rng::AbstractRNG, x...;
+        rrule=Mooncake.rrule!!, interface_only=false, perf_flag=:none,
+        unsafe_perturb=false, output_tangent=nothing,
+        atol=1e-3, rtol=1e-3, max_fd_step=nothing,
+    )
+
+Check `rrule` for reuse, types, aliasing, mutation restoration, finite-difference
+correctness and performance. Reverse mode has no chunk widths.
+"""
+function test_rrule(
+    rng::AbstractRNG,
+    x::Vararg{Any,P};
+    rrule=Mooncake.rrule!!,
+    interface_only::Bool=false,
+    perf_flag::Symbol=:none,
+    unsafe_perturb::Bool=false,
+    output_tangent=nothing,
+    atol=1e-3,
+    rtol=1e-3,
+    max_fd_step=nothing,
+) where {P}
+    @nospecialize rng x
+    x_x̄ = map(z -> if z isa CoDual
+        z
+    elseif interface_only
+        uninit_codual(z)
+    else
+        zero_codual(z)
+    end, x)
+    # Isolated rng for reuse so it does not perturb correctness's rng state.
+    interface_only || test_rrule_reuse(Xoshiro(123), x_x̄...; rrule, output_tangent)
+    test_rrule_interface(x_x̄...; rrule)
+    if !interface_only
+        test_rrule_correctness(
+            rng, x_x̄...; rrule, unsafe_perturb, output_tangent, atol, rtol, max_fd_step
+        )
+    end
+    return test_rrule_performance(perf_flag, rrule, x_x̄...)
+end
+
 # Assumes that the interface has been tested, and we can simply check for numerical issues.
 function test_rrule_correctness(
     rng::AbstractRNG,
@@ -1201,49 +1274,18 @@ function test_rule(
     # Generate random tangents for anything that is not already a CoDual.
     x_ẋ = map(x -> x isa CoDual ? Dual(primal(x), tangent(x)) : randn_dual(rng, x), x)
 
-    x_x̄ = map(x -> if x isa CoDual
-        x
-    elseif interface_only
-        uninit_codual(x)
-    else
-        zero_codual(x)
-    end, x)
-
     redirector = print_results ? ((f, x) -> f()) : redirect_stdout
     ts = redirector(devnull) do
         @testset "$(typeof(x))" begin
-            # Verify rules give identical results on a second call,
-            # i.e. the rule does not corrupt its internal state across calls.
-            @testset "Reuse" begin
-                if test_fwd && !interface_only
-                    test_frule_reuse(x_ẋ...; frule)
-                end
-                if test_rvs && !interface_only
-                    # Isolated rng so Reuse doesn't perturb Correctness's rng state.
-                    test_rrule_reuse(Xoshiro(123), x_x̄...; rrule, output_tangent)
-                end
-            end
-
-            # Test that the interface is basically satisfied (checks types / memory addresses).
-            @testset "Interface (1)" begin
-                test_fwd && test_frule_interface(x_ẋ...; frule)
-                test_rvs && test_rrule_interface(x_x̄...; rrule)
-            end
-
-            # Test that answers are numerically correct / consistent.
-            @testset "Correctness" begin
-                if test_fwd && !interface_only
-                    test_frule_correctness(
-                        rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step
-                    )
-                end
-                if test_rvs && !interface_only
-                    test_rrule_correctness(
+            @testset "Forward" begin
+                if test_fwd
+                    test_frule(
                         rng,
-                        x_x̄...;
-                        rrule,
+                        x_ẋ...;
+                        frule,
+                        interface_only,
+                        perf_flag,
                         unsafe_perturb,
-                        output_tangent,
                         atol,
                         rtol,
                         max_fd_step,
@@ -1251,10 +1293,21 @@ function test_rule(
                 end
             end
 
-            # Test the performance of the rule.
-            @testset "Performance" begin
-                test_fwd && test_frule_performance(perf_flag, frule, x_ẋ...)
-                test_rvs && test_rrule_performance(perf_flag, rrule, x_x̄...)
+            @testset "Reverse" begin
+                if test_rvs
+                    test_rrule(
+                        rng,
+                        x...;
+                        rrule,
+                        interface_only,
+                        perf_flag,
+                        unsafe_perturb,
+                        output_tangent,
+                        atol,
+                        rtol,
+                        max_fd_step,
+                    )
+                end
             end
 
             # Verify that rules have been cached.
