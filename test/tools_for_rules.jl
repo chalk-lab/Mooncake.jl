@@ -145,6 +145,45 @@ end
 
 @from_chainrules DefaultCtx Tuple{typeof(test_nondiff_float_array),Vector{Float64}} false
 
+# One array returned twice must keep one forward V at every width.
+test_dup_array(x::Float64) = (v=[x, 2x]; (v, v))
+
+function CRC.frule((_, dx), ::typeof(test_dup_array), x::Float64)
+    dv = [dx, 2dx]
+    return test_dup_array(x), CRC.Tangent{Tuple{Vector{Float64},Vector{Float64}}}(dv, dv)
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_dup_array),Float64} false ForwardMode
+
+# An array lane one element short must raise at every width, not be zero-padded.
+test_short_lane(x::Float64) = ([x, 2x, 3x], x)
+
+function CRC.frule((_, dx), ::typeof(test_short_lane), x::Float64)
+    return test_short_lane(x), CRC.Tangent{Tuple{Vector{Float64},Float64}}([dx, 2dx], dx)
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_short_lane),Float64} false ForwardMode
+
+# A 2x2 lane for a 4-element `Vector` must raise as a shape error at every width.
+test_ndims_lane(x::Float64) = ([x, 2x, 3x, 4x], x)
+
+function CRC.frule((_, dx), ::typeof(test_ndims_lane), x::Float64)
+    dv = [dx 2dx; 3dx 4dx]
+    return test_ndims_lane(x), CRC.Tangent{Tuple{Vector{Float64},Float64}}(dv, dx)
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_ndims_lane),Float64} false ForwardMode
+
+# A seed of 1 gives a 2x2 lane and any other seed a `Vector`, so lanes seeded (1, 2) mix
+# array types and must still raise a shape error.
+test_mixed_lane(x::Float64) = [x, 2x, 3x, 4x]
+
+function CRC.frule((_, dx), ::typeof(test_mixed_lane), x::Float64)
+    return test_mixed_lane(x), dx == 1 ? [dx 2dx; 3dx 4dx] : [dx, 2dx, 3dx, 4dx]
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_mixed_lane),Float64} false ForwardMode
+
 # Test case in which ChainRulesCore returns a tangent which is of the "wrong" type from the
 # perspective of Mooncake.jl. In this instance, some kind of error should be thrown, rather
 # than it being possible for the error to propagate.
@@ -393,6 +432,26 @@ end
                 )
                 @test all(k -> all(iszero, tangent(y, k)), 1:w)
             end
+        end
+        @testset "repeated array result" begin
+            f = ToolsForRulesResources.test_dup_array
+            test_rule(sr(1), f, 1.5; is_primitive=true, mode=ForwardMode)
+        end
+        @testset "mis-shaped array lane" begin
+            fs = (
+                ToolsForRulesResources.test_short_lane,
+                ToolsForRulesResources.test_ndims_lane,
+            )
+            for f in fs, chunk_size in (1, 2)
+                TestUtils.test_rule_throws(
+                    sr(1), f, 1.5; err=DimensionMismatch, mode=ForwardMode, chunk_size
+                )
+            end
+            f = ToolsForRulesResources.test_mixed_lane
+            x = Mooncake._lift_from_lanes(1.5, (1.0, 2.0))
+            TestUtils.test_rule_throws(
+                sr(1), f, x; err=DimensionMismatch, mode=ForwardMode, chunk_size=2
+            )
         end
         @testset "bad rdata" begin
             f = ToolsForRulesResources.test_bad_rdata

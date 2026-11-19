@@ -1,3 +1,114 @@
+# A correct rule whose second argument holds the first.
+_alias_add!(a, b) = (a[1] += b[1][1]; nothing)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_alias_add!),Vector{Float64},Tuple{Vector{Float64}}
+}
+function Mooncake.frule!!(::Lifted{typeof(_alias_add!),N}, a::Lifted, b::Lifted) where {N}
+    tangent(a)[1] += tangent(b)[1][1]
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+
+_bad_array_storage(x::Float64) = Any[x]
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_array_storage),Float64}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_array_storage),N}, x::Lifted{Float64,N}
+) where {N}
+    p = _bad_array_storage(primal(x))
+    return Lifted{typeof(p),N}(p, N == 1 ? Any[tangent(x)] : Any[])
+end
+
+# Repeat an in-place primal update per lane, which only a wide call reveals.
+_bad_add!(x::Vector{Float64}, y::Vector{Float64}) = (x .+= y; nothing)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_add!),Vector{Float64},Vector{Float64}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_add!),N},
+    x::Lifted{Vector{Float64},N},
+    y::Lifted{Vector{Float64},N},
+) where {N}
+    for k in 1:N
+        primal(x) .+= primal(y)
+        tangent_view(tangent(x), k) .+= tangent_view(tangent(y), k)
+    end
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+# Return the argument with detached partials.
+_bad_scale!(x::Vector{Float64}) = (x .*= 2; x)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_scale!),Vector{Float64}}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_scale!),N}, x::Lifted{Vector{Float64},N}
+) where {N}
+    primal(x) .*= 2
+    y = Mooncake.zero_lifted(Val(N), primal(x))
+    for k in 1:N
+        tangent_view(tangent(x), k) .*= 2
+        tangent_view(tangent(y), k) .= tangent_view(tangent(x), k)
+    end
+    return y
+end
+# Return the mutable argument with a copy of its scalar partials, detached from it.
+_bad_touch(x) = x
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_touch),Mooncake.TestResources.TypeStableMutableStruct{Float64}
+}
+function Mooncake.frule!!(::Lifted{typeof(_bad_touch),N}, x::Lifted) where {N}
+    y = Mooncake.zero_lifted(Val(N), primal(x))
+    tangent(y).fields = tangent(x).fields
+    return y
+end
+# Detach only at width > 1, which the width-one checks cannot see.
+_bad_wide_scale!(x::Vector{Float64}) = _bad_scale!(x)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_wide_scale!),Vector{Float64}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_wide_scale!),N}, x::Lifted{Vector{Float64},N}
+) where {N}
+    N > 1 && return Mooncake.frule!!(Mooncake.zero_lifted(Val(N), _bad_scale!), x)
+    primal(x) .*= 2
+    tangent_view(tangent(x), 1) .*= 2
+    return x
+end
+# Return a new primal over the argument's partials.
+_bad_copy(x::Vector{Float64}) = copy(x)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_copy),Vector{Float64}}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_copy),N}, x::Lifted{Vector{Float64},N}
+) where {N}
+    y = copy(primal(x))
+    t = tangent(x)
+    return Lifted{Vector{Float64},N}(y, typeof(t)(y, getfield(t, :partials_block)))
+end
+_bad_copy(x::Vector{Vector{Float64}}) = copy(x)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_copy),Vector{Vector{Float64}}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_copy),N}, x::Lifted{Vector{Vector{Float64}},N}
+) where {N}
+    t = tangent(x)
+    return Lifted{Vector{Vector{Float64}},N}(copy(primal(x)), vec(reshape(t, 1, length(t))))
+end
+
+# Capture harness assertion failures so a test can count them.
+struct OracleTestSet <: Test.AbstractTestSet
+    results::Vector{Any}
+end
+OracleTestSet(description) = OracleTestSet(Any[])
+Test.record(ts::OracleTestSet, result) = push!(ts.results, result)
+function Test.finish(ts::OracleTestSet)
+    parent = Test.get_testset()
+    parent isa OracleTestSet && Test.record(parent, ts)
+    return ts
+end
+function oracle_result_count(ts, T)
+    sum(ts.results; init=0) do result
+        result isa Test.AbstractTestSet && return oracle_result_count(result, T)
+        return T isa Type ? result isa T : T(result)
+    end
+end
+
 @testset "test_utils" begin
     @testset "has_equal_data" begin
         @test !has_equal_data(5.0, 4.0)
@@ -128,6 +239,99 @@
             @test length(populate_address_map(p, zero_tangent(p))) == 1
         end
     end
+    if TestUtils._test_mode_filter() in (nothing, ForwardMode)
+        @testset "structural forward representations" begin
+            captured = @testset OracleTestSet "truncated storage" begin
+                TestUtils.test_rule(
+                    Xoshiro(1),
+                    _bad_array_storage,
+                    2.0;
+                    mode=ForwardMode,
+                    perf_flag=:none,
+                    print_results=false,
+                )
+            end
+            @test oracle_result_count(captured, Test.Fail) > 0
+            @test oracle_result_count(captured, Test.Error) == 0
+            v = tangent(Mooncake.zero_lifted(Val(1), Any[1.0]))
+            @test !TestUtils._chunked_v_invariant(reshape([1.0], 1, 1), v)
+            for (p, q) in ((Any[1.0], Any[2.0]), (Core.svec(1.0), Core.svec(2.0)))
+                @test !TestUtils._chunked_v_invariant((p, q), (v, v))
+            end
+            p = TestResources.TypeStableMutableStruct{Float64}(1.0, 1.0)
+            q = TestResources.TypeStableMutableStruct{Float64}(2.0, 1.0)
+            v = tangent(Mooncake.zero_lifted(Val(1), p))
+            @test !TestUtils._chunked_v_invariant((p, q), (v, v))
+            @static if VERSION >= v"1.11-rc4"
+                p = memoryref(Memory{Float64}([1.0]))
+                for N in (1, 8)
+                    vs = tangent(Mooncake.zero_lifted(Val(N), (p, p.mem)))
+                    v = vs[1]
+                    @test length(TestUtils._forward_address_map((p, p.mem), vs)) == 1
+                    other = tangent(Mooncake.zero_lifted(Val(N), p))
+                    @test_throws AssertionError TestUtils._forward_address_map(
+                        (p, p), (v, other)
+                    )
+                    q = memoryref(copy(p.mem))
+                    @test_throws AssertionError TestUtils._forward_address_map(
+                        (p, q), (v, v)
+                    )
+                end
+            end
+            for tuple_cycle in (false, true)
+                p = make_circular_reference_struct()
+                tuple_cycle && (p.b = (p,))
+                TestUtils.test_frule_correctness(
+                    Xoshiro(1),
+                    Mooncake.zero_lifted(Val(1), identity),
+                    Mooncake.randn_lifted(Val(1), Xoshiro(1), p);
+                    frule=(f, x) -> x,
+                    unsafe_perturb=false,
+                )
+            end
+        end
+    end
+    if TestUtils._test_mode_filter() in (nothing, ForwardMode)
+        @testset "bad in-place forward rules are caught" begin
+            captured = @testset OracleTestSet "per-lane primal update" begin
+                TestUtils.test_rule(
+                    Xoshiro(1),
+                    _bad_add!,
+                    [1.0, 2.0],
+                    [3.0, 4.0];
+                    mode=ForwardMode,
+                    print_results=false,
+                )
+            end
+            @test oracle_result_count(captured, Test.Fail) > 0
+            @test oracle_result_count(captured, Test.Error) == 0
+            # The aliasing check asserts outside `@test`, so it records an error.
+            captured = @testset OracleTestSet "detached partials" begin
+                TestUtils.test_rule(
+                    Xoshiro(1),
+                    _bad_scale!,
+                    [1.0, 2.0];
+                    mode=ForwardMode,
+                    print_results=false,
+                )
+            end
+            aliasing(r) = r isa Test.Error && occursin("Aliasing not preserved", r.value)
+            @test oracle_result_count(captured, aliasing) > 0
+            for (f, x) in (
+                (_bad_touch, TestResources.TypeStableMutableStruct{Float64}(1.0, 2.0)),
+                (_bad_wide_scale!, [1.0, 2.0]),
+                (_bad_copy, [1.0, 2.0]),
+                (_bad_copy, [[1.0], [2.0]]),
+            )
+                captured = @testset OracleTestSet "$f" begin
+                    TestUtils.test_rule(
+                        Xoshiro(1), f, x; mode=ForwardMode, print_results=false
+                    )
+                end
+                @test oracle_result_count(captured, aliasing) > 0
+            end
+        end
+    end
     @testset "address_maps_are_consistent" begin
         f = TestResources.my_setfield!
         x = (TestResources.MutableFoo(5.0, randn(5)), :b, randn(5))
@@ -168,5 +372,89 @@
             print_results=false,
             max_fd_step=1e-3,
         )
+    end
+
+    @testset "_deepcopy_all preserves cross-argument aliasing" begin
+        # Per-element copies would sever cross-argument aliases before a rule sees them.
+        x = [1.0, 2.0]
+        c = Mooncake.TestUtils._deepcopy_all((sum, x, x))
+        @test c[2] === c[3]
+        c[2][1] = 99.0
+        @test x[1] == 1.0
+        y = [1.0, 2.0]
+        d = Mooncake.TestUtils._deepcopy_all((sum, x, y))
+        @test d[2] !== d[3]
+        # `Module` keeps its carve-out; a tuple-level `deepcopy` would lose it.
+        @test Mooncake.TestUtils._deepcopy(Base, IdDict()) === Base
+    end
+    @testset "test_rule seeds coherent aliases" begin
+        seen = Tuple{Bool,Bool}[]
+        f = (a, b) -> nothing
+        function frule(f, a, b)
+            push!(seen, (primal(a) === primal(b), tangent(a) === tangent(b)))
+            return Mooncake.zero_lifted(Val(1), nothing)
+        end
+        x = [1.0]
+        TestUtils.test_rule(
+            StableRNG(123), f, x, x; frule, mode=ForwardMode, interface_only=true
+        )
+        @test length(seen) == (TestUtils._test_mode_filter() === ReverseMode ? 0 : 1)
+        @test all(p && t for (p, t) in seen)
+        empty!(seen)
+        d = Mooncake.zero_lifted(Val(1), x)
+        TestUtils.test_frule_interface(Mooncake.zero_lifted(Val(1), f), d, d; frule)
+        @test seen == [(true, true)]
+        empty!(seen)
+        z = CoDual(x, [2.0])
+        TestUtils.test_rule(
+            StableRNG(123), f, z, z; frule, mode=ForwardMode, interface_only=true
+        )
+        @test length(seen) == (TestUtils._test_mode_filter() === ReverseMode ? 0 : 1)
+        @test all(p && t for (p, t) in seen)
+        # Every check, finite differences and width-one lane runs included, sees the alias.
+        if TestUtils._test_mode_filter() in (nothing, ForwardMode)
+            TestUtils.test_rule(StableRNG(123), _alias_add!, x, (x,); mode=ForwardMode)
+            # A pin may share storage only with itself. The refusal is the harness's own,
+            # raised while seeding, which a `throws` row cannot express.
+            aliased = Any[(z, x)]
+            # On 1.10 `deepcopy` gives a reshape its own buffer, so no alias reaches seeding.
+            p = Any[1.0]
+            VERSION >= v"1.11-rc4" &&
+                push!(aliased, (CoDual(p, Any[2.0]), reshape(p, 1, 1)))
+            refused(r) = r isa Test.Error && occursin("same `CoDual`", r.value)
+            for args in aliased
+                captured = @testset OracleTestSet "pinned alias" begin
+                    TestUtils.test_rule(
+                        StableRNG(123),
+                        f,
+                        args...;
+                        frule,
+                        mode=ForwardMode,
+                        interface_only=true,
+                    )
+                end
+                @test oracle_result_count(captured, refused) == 1
+            end
+        end
+    end
+
+    @testset "forward chunk widths" begin
+        # `chunk_size === nothing` is "unspecified", not "pin to 1" — `run_rule_test_cases`
+        # passes it for every row, so conflating the two would run every case at width 1.
+        @test TestUtils._fwd_widths(false, nothing) == (1, 8)
+        @test TestUtils._fwd_widths(true, nothing) == (1,)
+        @test TestUtils._fwd_widths(false, 4) == (4,)
+        @test TestUtils._fwd_widths(true, 1) == (1,)
+        # A pin the path cannot satisfy is refused rather than dropped, end to end.
+        for (opts, msg) in (
+            ((skip_chunked=true, chunk_size=8), "`skip_chunked=true`"),
+            ((interface_only=true, chunk_size=8), "`interface_only=true`"),
+            ((chunk_size=0,), "`chunk_size` must be positive"),
+            ((chunk_size=-1,), "`chunk_size` must be positive"),
+        )
+            TestUtils._test_throws(ArgumentError, msg) do
+                test_rule(Xoshiro(1), sin, 1.0; opts...)
+            end
+        end
     end
 end

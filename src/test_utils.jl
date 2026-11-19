@@ -88,6 +88,13 @@ interfaces that this package defines have been implemented correctly.
 module TestUtils
 
 using Random, Mooncake, Test
+using LinearAlgebra:
+    Hermitian,
+    LowerTriangular,
+    Symmetric,
+    UnitLowerTriangular,
+    UnitUpperTriangular,
+    UpperTriangular
 using Mooncake:
     CoDual,
     NoTangent,
@@ -163,7 +170,7 @@ using Mooncake:
     NoRData,
     rdata_type,
     rdata,
-    Dual,
+    Lifted,
     Mode,
     ForwardMode,
     ReverseMode,
@@ -291,6 +298,39 @@ function has_equal_data_internal(
     return all(map((a, b) -> has_equal_data_internal(a, b, equal_undefs, d), x, y))
 end
 
+const _StructuredWrapper = Union{
+    Symmetric,
+    Hermitian,
+    UpperTriangular,
+    LowerTriangular,
+    UnitUpperTriangular,
+    UnitLowerTriangular,
+}
+
+# Forward outputs compare logical entries only: unread backing entries may be uninitialised
+# (e.g. the unused triangle from `kron(Symmetric, Symmetric)`), so two calls need not agree
+# on them. Inputs, and every reverse check, still compare the whole parent.
+_logical(x::_StructuredWrapper) = collect(x)
+_logical(x::Tuple) = map(_logical, x)
+_logical(x) = x
+_has_equal_output(x, y) = has_equal_data(_logical(x), _logical(y))
+
+_wrapper_tangent(p::Symmetric, data) = Symmetric(data, Symbol(p.uplo))
+_wrapper_tangent(p::Hermitian, data) = Hermitian(data, Symbol(p.uplo))
+_wrapper_tangent(p::UpperTriangular, data) = UpperTriangular(data)
+_wrapper_tangent(p::LowerTriangular, data) = LowerTriangular(data)
+_wrapper_tangent(p::UnitUpperTriangular, data) = UnitUpperTriangular(data)
+_wrapper_tangent(p::UnitLowerTriangular, data) = UnitLowerTriangular(data)
+
+function _snapshot_forward_tangent(y::Lifted{P,N}) where {P,N}
+    p = primal(y)
+    p isa _StructuredWrapper || return _deepcopy(tangent(y))
+    return ntuple(N) do k
+        fields = getfield(tangent(y, k), :fields)
+        _wrapper_tangent(p, getfield(fields, :data))
+    end
+end
+
 # `Method`, `CodeInstance` and `MethodInstance` reference one another, so field descent
 # walks the runtime's method graph and overflows the stack.
 for T in (:(Core.Method), :(Core.CodeInstance), :(Core.MethodInstance))
@@ -355,6 +395,25 @@ function has_equal_data_internal(
            all(map(f, keys(x), keys(y))) &&
            all(map(f, values(x), values(y)))
 end
+# Compare logical content: a grown partials block may exceed the primal's size.
+# `tangent_view` presents each lane in the primal's shape.
+function has_equal_data_internal(
+    x::Mooncake.Nfwd.NDualArray{E,N},
+    y::Mooncake.Nfwd.NDualArray{E,N},
+    equal_undefs::Bool,
+    d::IdDict{Any,Bool},
+) where {E,N}
+    has_equal_data_internal(x.primal, y.primal, equal_undefs, d) || return false
+    for k in 1:N
+        has_equal_data_internal(
+            collect(Mooncake.Nfwd.tangent_view(x, k)),
+            collect(Mooncake.Nfwd.tangent_view(y, k)),
+            equal_undefs,
+            d,
+        ) || return false
+    end
+    return true
+end
 
 has_equal_data_up_to_undefs(x::T, y::T) where {T} = has_equal_data(x, y; equal_undefs=false)
 
@@ -369,6 +428,66 @@ function populate_address_map(primal, tangent)
     return populate_address_map_internal(AddressMap(), primal, tangent)
 end
 
+# Scalar forward values own no storage; structural duals recurse separately.
+const _NoDerivativeV = Union{
+    Mooncake.NoDual,Mooncake.Nfwd.NDual,Complex{<:Mooncake.Nfwd.NDual}
+}
+
+# Within one call a primal's storage must carry one partials storage, or a write through one
+# slot leaves the other's partials stale.
+_partials_storage(t::Mooncake.Nfwd.NDualRef) = t.partials
+_partials_storage(t::Mooncake.MutableDual) = t
+function _partials_storage(t::Mooncake.Nfwd.NDualArray)
+    b = getfield(t, :partials_block)
+    return Mooncake._storage_id(
+        b isa Mooncake.Nfwd.PartialsBlock ? getfield(b, :parent) : b
+    )
+end
+@static if VERSION >= v"1.11-rc4"
+    _partials_storage(t::Mooncake.Nfwd.NDualMemoryRef) = Mooncake._storage_id(
+        getfield(t, :partials_ref).mem
+    )
+    function populate_address_map_internal(
+        m::AddressMap, p::MemoryRef, t::Mooncake.Nfwd.NDualMemoryRef
+    )
+        return _map_partials_storage!(m, p.mem, t)
+    end
+end
+function _map_partials_storage!(m::AddressMap, p, t)
+    # Skip an empty `Memory`: Julia shares one per type, so it identifies no primal.
+    p isa _Memory && isempty(p) && return m
+    k = pointer_from_objref(Mooncake._storage_id(p))
+    v = pointer_from_objref(_partials_storage(t))
+    @assert(
+        get!(m, k, v) == v,
+        "Aliasing not preserved: primal storage at address $(k) maps to partials at " *
+            "address $(m[k]), but also to different partials at address $(v).",
+    )
+    return m
+end
+
+# Each forward tangent storage must also belong to one primal storage: two primals over one
+# tangent storage leak a write through either into the other's derivative.
+function _forward_address_map(primal, tangent)
+    m = populate_address_map(primal, tangent)
+    owners = IdDict{Any,Any}()
+    GC.@preserve primal tangent for (k, v) in m
+        # The map holds headers; compare the storage behind them, except an empty `Memory`,
+        # which Julia shares per type.
+        t = Mooncake._storage_id(unsafe_pointer_to_objref(v))
+        t isa _Memory && isempty(t) && continue
+        p = Mooncake._storage_id(unsafe_pointer_to_objref(k))
+        @assert(
+            get!(owners, t, p) === p,
+            "Aliasing not preserved: tangent storage at address " *
+                "$(pointer_from_objref(t)) belongs to primal storage at address " *
+                "$(pointer_from_objref(owners[t])), but also to different primal storage " *
+                "at address $(pointer_from_objref(p)).",
+        )
+    end
+    return m
+end
+
 """
     populate_address_map_internal(m::AddressMap, primal, tangent)
 
@@ -380,6 +499,10 @@ function populate_address_map_internal(m::AddressMap, primal::P, tangent::T) whe
     isprimitivetype(P) && return m
     T === NoTangent && return m
     T === NoFData && return m
+    tangent isa _NoDerivativeV && return m
+    if tangent isa Union{Mooncake.Nfwd.NDualArray,Mooncake.Nfwd.NDualRef}
+        return _map_partials_storage!(m, primal, tangent)
+    end
     if ismutabletype(P)
         @assert T <: MutableTangent "Expected tangent type to be a MutableTangent for mutable primal type $(P), but got $(T)."
         k = pointer_from_objref(primal)
@@ -411,12 +534,50 @@ end
 
 __get_data_field(t::Union{Tangent,MutableTangent}, n) = getfield(t.fields, n)
 __get_data_field(t::Union{Mooncake.FData,Mooncake.RData}, n) = getfield(t.data, n)
+function populate_address_map_internal(
+    m::AddressMap, p, t::Union{Mooncake.ImmutableDual,Mooncake.MutableDual}
+)
+    function visit(p, t)
+        if t isa Mooncake.MutableDual
+            # A primal seen before is mapped to `t` already, which also ends a cycle.
+            seen = haskey(m, pointer_from_objref(p))
+            _map_partials_storage!(m, p, t)
+            seen && return m
+        end
+        fields = if t isa Union{Mooncake.ImmutableDual,Mooncake.MutableDual}
+            t.fields
+        elseif p isa Union{Tuple,NamedTuple} && t isa Union{Tuple,NamedTuple}
+            t
+        else
+            return populate_address_map_internal(m, p, t)
+        end
+        for n in keys(fields)
+            t_field = getfield(fields, n)
+            if isdefined(p, n) && is_init(t_field)
+                visit(getfield(p, n), val(t_field))
+            end
+        end
+        return m
+    end
+    return visit(p, t)
+end
+
+# Disambiguate struct-dual tangents against the primal-specific methods below.
+# These primal/dual pairings cannot occur for coherent slots.
+for P in (Union{Tuple,NamedTuple}, Union{Core.TypeName,Type,Symbol,String})
+    @eval function populate_address_map_internal(
+        m::AddressMap, ::$P, ::Union{Mooncake.ImmutableDual,Mooncake.MutableDual}
+    )
+        return m
+    end
+end
 
 function populate_address_map_internal(
     m::AddressMap, p::P, t
 ) where {P<:Union{Tuple,NamedTuple}}
     t isa NoFData && return m
     t isa NoTangent && return m
+    t isa _NoDerivativeV && return m
     foreach(
         n -> populate_address_map_internal(m, getfield(p, n), getfield(t, n)), fieldnames(P)
     )
@@ -505,11 +666,15 @@ function test_frule_correctness(
 )
     @nospecialize rng x_ẋ
 
-    x_ẋ = map(_deepcopy, x_ẋ) # defensive copy
+    x_ẋ = _deepcopy_all(x_ẋ) # defensive copy
 
     # Run original function on deep-copies of inputs.
     x = map(primal, x_ẋ)
-    ẋ = map(normalize_tangent ∘ tangent, x_ẋ)
+    # One cache and one norm over all arguments: `_add_to_primal` keys on primal and
+    # tangent, and `lift` refuses two seeds for one storage, so shared storage needs one.
+    c = IdDict{Any,Any}()
+    # A small argument beside a large one gets a small share, so FD checks it less strictly.
+    ẋ = normalize_tangent(map(s -> Mooncake._materialise_lane(s, 1, c), x_ẋ))
     x_primal = _deepcopy(x)
     y_primal = x_primal[1](x_primal[2:end]...)
 
@@ -538,21 +703,25 @@ function test_frule_correctness(
         )
     end
 
-    # Use AD to compute Fréchet derivative at ẋ.
-    x_ẋ_rule = map((x, ẋ) -> dual_type(_typeof(x))(_deepcopy(x), ẋ), x, ẋ)
-    inputs_address_map = populate_address_map(
+    # Separate copies of aliased arguments would test a different call.
+    d = IdDict{Any,Any}()
+    x_ẋ_rule = map((xi, ẋi) -> lift(xi, ẋi, d), _deepcopy(x), ẋ)
+    inputs_address_map = _forward_address_map(
         map(primal, x_ẋ_rule), map(tangent, x_ẋ_rule)
     )
     y_ẏ_rule = frule(x_ẋ_rule...)
-    ẋ_ad = map(tangent, x_ẋ_rule)
-    ẏ_ad = tangent(y_ẏ_rule)
+    for s in (x_ẋ_rule..., y_ẏ_rule)
+        @test _chunked_v_invariant(primal(s), tangent(s))
+    end
+    ẋ_ad = map(last ∘ unlift, x_ẋ_rule)
+    ẏ_ad = last(unlift(y_ẏ_rule))
 
     # Verify that inputs / outputs are the same under `f` and its rrule.
     @test has_equal_data(x_primal, map(primal, x_ẋ_rule))
-    @test has_equal_data(y_primal, primal(y_ẏ_rule))
+    @test _has_equal_output(y_primal, primal(y_ẏ_rule))
 
     # Query both `x_ẋ` and `y`, because `x_ẋ` may have been mutated by `f`.
-    outputs_address_map = populate_address_map(
+    outputs_address_map = _forward_address_map(
         (map(primal, x_ẋ_rule)..., primal(y_ẏ_rule)),
         (map(tangent, x_ẋ_rule)..., tangent(y_ẏ_rule)),
     )
@@ -591,35 +760,164 @@ function test_frule_correctness(
     @test any(isapprox_results)
 end
 
+# Seed an argument tuple for a forward rule: a `CoDual` argument carries its pinned tangent
+# across the bridge, everything else is seeded through ONE cache so aliased arguments share
+# their partial storage.
+function _seed_lifteds(::Val{N}, rng::AbstractRNG, x::Tuple) where {N}
+    c = IdDict{Any,Any}()
+    slots = Mooncake.tuple_map(x) do z
+        z isa CoDual && return get!(() -> _pin_lanes(Val(N), z), c, z)
+        return Lifted{typeof(z),N}(z, Mooncake._randn_dual_internal(Val(N), rng, z, c))
+    end
+    _check_pinned_storage(x, slots)
+    return slots
+end
+
+# A pin bypasses the shared cache, so storage it shares with any other argument would get a
+# second derivative storage. Compare storage, not headers: `reshape` gives a new header.
+function _check_pinned_storage(x::Tuple, slots::Tuple)
+    any(z -> z isa CoDual, x) || return nothing
+    storages = GC.@preserve slots map(slots) do s
+        ks = keys(populate_address_map(primal(s), tangent(s)))
+        ids = (Mooncake._storage_id(unsafe_pointer_to_objref(k)) for k in ks)
+        # Julia shares one empty `Memory` per type and one empty `svec`: neither is storage.
+        return Base.IdSet{Any}(
+            t for t in ids if !(t isa Union{_Memory,Core.SimpleVector} && isempty(t))
+        )
+    end
+    for i in eachindex(x), j in (i + 1):length(x)
+        a, b = x[i], x[j]
+        (a isa CoDual || b isa CoDual) && a !== b || continue
+        isdisjoint(storages[i], storages[j]) && continue
+        msg =
+            "positions $i and $j of `(f, x...)` share storage, but position " *
+            "$(a isa CoDual ? i : j) is a `CoDual`, whose pinned tangent cannot share " *
+            "derivative storage with another argument. Pass the same `CoDual` at every " *
+            "position that shares the storage, or pass the arguments without a `CoDual`."
+        throw(ArgumentError(msg))
+    end
+    return nothing
+end
+
+# Decide width here: a separate Val{1} method would conflict with type dispatch.
+function _pin_lanes(::Val{N}, z::CoDual) where {N}
+    p, t = primal(z), tangent(z)
+    replicated = _replicate_lanes(Val(N), p, t)
+    isnothing(replicated) || return replicated
+    # At width 1 the pinned tangent is the whole seed, so `lift` honours it directly.
+    N == 1 && return lift(p, t)
+    # Never silently replace an unreplicable pin with a random seed.
+    msg =
+        "a case pins a tangent of type $(typeof(t)), which cannot be spread across the " *
+        "$N lanes of a chunked seed: `_replicate_lanes` has no method for it, so the " *
+        "seed would silently differ from the pinned one. Add `skip_chunked=true` to the " *
+        "case if the pin is only meaningful at width 1, or give `_replicate_lanes` a " *
+        "method for $(typeof(t))."
+    throw(ArgumentError(msg))
+end
+
+# Every lane carries the pin, so a zero pin still reaches the BLAS `iszero(dαs[k])` paths
+# at every width.
+_replicate_lanes(::Val, ::Any, ::Any) = nothing
+function _replicate_lanes(::Val{N}, p::P, t::P) where {N,P<:Mooncake.FloatOrComplex}
+    return Mooncake._lift_from_lanes(p, ntuple(_ -> t, Val(N)))
+end
+
 """
     test_frule(
-        rng::AbstractRNG, x_ẋ...;
-        frule, interface_only=false, perf_flag=:none, unsafe_perturb=false,
-        atol=1e-3, rtol=1e-3, max_fd_step=nothing,
+        rng::AbstractRNG, x...;
+        sig, frule=Mooncake.frule!!, widths=(1, 8),
+        interface_only=false, perf_flag=:none, unsafe_perturb=false,
+        atol=1e-3, rtol=1e-3, max_fd_step=nothing, debug_mode=false,
     )
 
-The forward-rule harness: reuse (no state corruption across calls), interface (types /
-aliasing), finite-difference correctness, and performance, all against `frule`, for the
-seeded arguments `x_ẋ`.
+The width-parameterised forward-rule harness: one entry point covering every chunk width.
+
+Unless `interface_only=true`, width 1 is checked against finite differences, even when not
+selected, together with the inner values and array wrappers of (2) below but not their
+finiteness, since a width-1 case may pin NaN or infinite partials. Selecting width 1 also
+checks reuse, types, aliasing and performance against `frule`; `interface_only=true` skips
+reuse and correctness checks.
+
+For each `N > 1` it builds the frule at chunk size `N`, seeds each argument with `N`
+independent random lane directions, runs it, and checks invariants the width-1 battery
+cannot see: a width-N path that crashes, NaN-poisons partials, corrupts an in-place primal,
+or lets an inner dual's `.value` drift from the primal. Concretely: (1) the primal result
+and arguments match the primal call; (2) every inner dual's `.value`, in the arguments and
+the result, tracks the primal (to float tolerance) with finite partials.
+
+`debug_mode=true` wraps wider rules in `DebugFRule`; width 1 uses the supplied `frule`.
+`sig` is the tuple type of the primal function and its positional arguments. Wider rules
+are rebuilt from `sig`, so a custom `frule` is honoured only at width 1.
+
+Wider checks run for primitive and derived rules; any exception fails the test.
+For inputs without wider seeds, such as raw pointers, pass `widths=(1,)`
+(`test_rule`'s `skip_chunked`).
+
+The aliasing check exempts an empty `Memory`, which Julia shares across its type, and cannot
+see storage reached only through raw pointers (`unsafe_wrap`). The finite-difference check
+preserves an object shared between arguments, but not two headers over one buffer, such as
+an `Array` beside its backing `Memory`. Nothing requires an output to alias an argument when
+the primal's output does.
 """
 function test_frule(
     rng::AbstractRNG,
-    x_ẋ::Vararg{Any,P};
-    frule,
+    x::Vararg{Any,P};
+    sig,
+    frule=Mooncake.frule!!,
+    widths=(1, 8),
     interface_only::Bool=false,
     perf_flag::Symbol=:none,
     unsafe_perturb::Bool=false,
     atol=1e-3,
     rtol=1e-3,
     max_fd_step=nothing,
+    debug_mode::Bool=false,
 ) where {P}
-    @nospecialize rng x_ẋ
-    interface_only || test_frule_reuse(x_ẋ...; frule)
-    test_frule_interface(x_ẋ...; frule)
-    if !interface_only
-        test_frule_correctness(rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step)
+    @nospecialize rng x
+    # Share seeds across checks; `CoDual` arguments retain their pinned tangents.
+    if 1 in widths || !interface_only
+        # One cache preserves derivative storage shared by aliased arguments.
+        x_ẋ = _seed_lifteds(Val(1), rng, x)
+        if 1 in widths
+            interface_only || test_frule_reuse(x_ẋ...; frule)
+            test_frule_interface(x_ẋ...; frule)
+        end
+        if !interface_only
+            test_frule_correctness(
+                rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step
+            )
+        end
+        1 in widths && test_frule_performance(perf_flag, frule, x_ẋ...)
     end
-    return test_frule_performance(perf_flag, frule, x_ẋ...)
+
+    # Derived rules also run chunked checks; only the case's widths control these.
+    chunked_widths = filter(>(1), Tuple(widths))
+    (!interface_only && !isempty(chunked_widths)) || return nothing
+    base = __get_primals(x)
+    # Fresh copy for the reference primal — `f` may mutate an argument in place.
+    yp = _deepcopy_all(base)
+    y_true = yp[1](yp[2:end]...)
+    interp = get_interpreter(ForwardMode)
+    # Isolated rng so chunked seeds do not shift the reverse checks' draws.
+    chunk_rng = Xoshiro(123)
+    for N in chunked_widths
+        # Copy per width: `randn_lifted` aliases primals that the rule may mutate.
+        seeds = _seed_lifteds(Val(N), chunk_rng, _deepcopy_all(x))
+        y_ẏ = build_frule(interp, sig; chunk_size=N, debug_mode)(seeds...)
+        @test _has_equal_output(y_true, primal(y_ẏ))
+        @test has_equal_data(yp, map(primal, seeds))
+        coherent = true
+        for s in (seeds..., y_ẏ)
+            ok = _chunked_v_invariant(primal(s), tangent(s))
+            @test ok
+            coherent &= ok
+        end
+        # An incoherent value's storage cannot be walked; its failure is recorded above.
+        coherent && _forward_address_map(
+            (map(primal, seeds)..., primal(y_ẏ)), (map(tangent, seeds)..., tangent(y_ẏ))
+        )
+    end
 end
 
 """
@@ -662,6 +960,98 @@ function test_rrule(
         )
     end
     return test_rrule_performance(perf_flag, rrule, x_x̄...)
+end
+
+# Check inner values approximately: derived reductions may differ by a few ULPs.
+# The leading `===` also accepts identical garbage bits in uninitialised isbits fields,
+# including NaNs that `isapprox` rejects. Partials must still be finite above width 1:
+# a width-1 case may pin NaN or infinite partials.
+_chunked_v_approx(a, b) = a === b || isapprox(a, b; atol=1e-8, rtol=1e-6)
+# Cycles pass through mutable V nodes, so only those entries need guarding.
+_chunked_v_invariant(p, v) = _chunked_v_invariant(p, v, IdDict{Any,Nothing}())
+function _chunked_v_invariant(
+    p::Base.IEEEFloat, v::Mooncake.Nfwd.NDual{<:Any,N}, ::IdDict
+) where {N}
+    return _chunked_v_approx(v.value, p) && (N == 1 || all(isfinite, v.partials))
+end
+function _chunked_v_invariant(
+    p::Complex{<:Base.IEEEFloat}, v::Complex{<:Mooncake.Nfwd.NDual}, c::IdDict
+)
+    return _chunked_v_invariant(real(p), real(v), c) &&
+           _chunked_v_invariant(imag(p), imag(v), c)
+end
+# A copied primal would detach in-place writes through the V from the primal array.
+function _chunked_v_invariant(
+    p::AbstractArray, v::Mooncake.Nfwd.NDualArray{<:Any,N}, ::IdDict
+) where {N}
+    return v.primal === p &&
+           (N == 1 || all(lane -> all(isfinite, lane), Mooncake.Nfwd._lane_views(v)))
+end
+function _chunked_v_invariant(p::Tuple, v::Tuple, c::IdDict)
+    # `map` truncates mismatched tuples, so check arity first.
+    length(p) == length(v) || return false
+    return all(map((a, b) -> _chunked_v_invariant(a, b, c), p, v))
+end
+function _chunked_v_invariant(p::NamedTuple, v::NamedTuple, c::IdDict)
+    keys(p) == keys(v) || return false
+    return all(n -> _chunked_v_invariant(getfield(p, n), getfield(v, n), c), keys(v))
+end
+function _chunked_v_invariant(p, v::Mooncake.ImmutableDual, c::IdDict)
+    return _struct_v_invariant(p, v.fields, c)
+end
+function _chunked_v_invariant(p, v::Mooncake.MutableDual, c::IdDict)
+    haskey(c, (p, v)) && return true
+    c[(p, v)] = nothing
+    return _struct_v_invariant(p, v.fields, c)
+end
+# An undefined primal field (partial `:new`) has no value to shadow — skip it.
+function _struct_v_invariant(p, nt::NamedTuple, c::IdDict)
+    all(
+        n -> !isdefined(p, n) || _chunked_v_invariant(getfield(p, n), getfield(nt, n), c),
+        keys(nt),
+    )
+end
+function _chunked_v_invariant(p, v::Mooncake.PossiblyUninitTangent, c::IdDict)
+    return !Mooncake.is_init(v) || _chunked_v_invariant(p, Mooncake.val(v), c)
+end
+# Guard both slots: isbits V elements (e.g. NoDual) are always assigned even when
+# the primal buffer is sparse, as in Dict keys/vals.
+for P in (AbstractArray, Core.SimpleVector)
+    shape_check =
+        P === Core.SimpleVector ? :(length(p) == length(v)) : :(size(p) == size(v))
+    @eval function _chunked_v_invariant(p::$P, v::AbstractArray, c::IdDict)
+        $shape_check || return false
+        haskey(c, (p, v)) && return true
+        c[(p, v)] = nothing
+        return all(
+            i ->
+                !isassigned(v, i) ||
+                !isassigned(p, i) ||
+                _chunked_v_invariant(p[i], v[i], c),
+            eachindex(v),
+        )
+    end
+end
+
+# These shapes carry no inner value: sentinels are non-differentiable and NDualRef
+# holds only partials. Memory itself is an AbstractArray and is checked above.
+_chunked_v_invariant(_p, ::Union{NoDual,NoTangent,Mooncake.Nfwd.NDualRef}, ::IdDict) = true
+# PointerDual carries addresses and layout metadata, without an inner primal value.
+_chunked_v_invariant(_p::Ptr, ::Mooncake.PointerDual, ::IdDict) = true
+# As for `NDualArray`, a copied primal would detach writes through the V.
+@static if isdefined(Mooncake.Nfwd, :NDualMemoryRef)
+    function _chunked_v_invariant(p, v::Mooncake.Nfwd.NDualMemoryRef, ::IdDict)
+        return getfield(v, :primal) === p
+    end
+end
+
+# Unknown shapes must fail loudly rather than silently escape invariant checking.
+function _chunked_v_invariant(@nospecialize(p), @nospecialize(v), ::IdDict)
+    error(
+        "the chunked inner-value invariant has no method for a forward value of type " *
+        "$(typeof(v)) over a primal of type $(typeof(p)); add one, or add it to the " *
+        "shapes above that have no inner value to check",
+    )
 end
 
 # Assumes that the interface has been tested, and we can simply check for numerical issues.
@@ -779,6 +1169,11 @@ get_address(x) = ismutable(x) ? pointer_from_objref(x) : nothing
 
 _deepcopy(x) = deepcopy(x)
 _deepcopy(x::Module) = x
+_deepcopy(x, d::IdDict) = Base.deepcopy_internal(x, d)
+_deepcopy(x::Module, ::IdDict) = x
+
+# Share one copy cache to preserve aliases between arguments of the forward checks.
+_deepcopy_all(t::Tuple) = (d=IdDict(); map(x -> _deepcopy(x, d), t))
 
 rrule_output_type(::Type{Ty}) where {Ty} = Tuple{Mooncake.fcodual_type(Ty),Any}
 
@@ -790,20 +1185,30 @@ function test_frule_reuse(x_ẋ...; frule)
     # Snapshot every observable at the same point in each cycle. Without snapshots,
     # an aliased mutable buffer would let call B overwrite call A's data; snapshotting
     # only one side would compare different temporal points if a rule mutates inputs.
-    # Skip the deepcopy when tangent is NoTangent: such primals (e.g. Module-containing
-    # types like Core.TypeName) can't safely be deepcopied and can't be mutated either.
+    # Skip the deepcopy for a non-differentiable output: such primals (e.g.
+    # Module-containing types like Core.TypeName) can't safely be deepcopied and can't
+    # be mutated either. Reverse mode marks these `NoTangent`; forward mode marks them
+    # `NoDual` (`tangent(::Lifted)` returns the `NoDual` V), so guard on both.
     y_ẏ_a = frule(x_ẋ_a...)
-    y_primal_a = tangent(y_ẏ_a) isa NoTangent ? primal(y_ẏ_a) : _deepcopy(primal(y_ẏ_a))
-    ẏ_a = _deepcopy(tangent(y_ẏ_a))
+    y_primal_a = if tangent(y_ẏ_a) isa Union{NoTangent,NoDual}
+        primal(y_ẏ_a)
+    else
+        _deepcopy(primal(y_ẏ_a))
+    end
+    ẏ_a = _snapshot_forward_tangent(y_ẏ_a)
     ẋ_a = map(_deepcopy ∘ tangent, x_ẋ_a)
 
     y_ẏ_b = frule(x_ẋ_b...)
-    y_primal_b = tangent(y_ẏ_b) isa NoTangent ? primal(y_ẏ_b) : _deepcopy(primal(y_ẏ_b))
-    ẏ_b = _deepcopy(tangent(y_ẏ_b))
+    y_primal_b = if tangent(y_ẏ_b) isa Union{NoTangent,NoDual}
+        primal(y_ẏ_b)
+    else
+        _deepcopy(primal(y_ẏ_b))
+    end
+    ẏ_b = _snapshot_forward_tangent(y_ẏ_b)
     ẋ_b = map(_deepcopy ∘ tangent, x_ẋ_b)
 
-    @test has_equal_data(y_primal_a, y_primal_b)
-    @test has_equal_data(ẏ_a, ẏ_b)
+    @test _has_equal_output(y_primal_a, y_primal_b)
+    @test _has_equal_output(ẏ_a, ẏ_b)
     @test all(map(has_equal_data, ẋ_a, ẋ_b))
 end
 
@@ -879,7 +1284,7 @@ function test_frule_interface(x_ẋ...; frule)
 
     # Check that input types are valid.
     for x_ẋ_component in x_ẋ
-        @test Mooncake.verify_dual_type(x_ẋ_component)
+        @test Mooncake.verify_lifted_type(x_ẋ_component)
     end
 
     # Run the frule, check it has output a thing of the correct type, and extract results.
@@ -890,9 +1295,8 @@ function test_frule_interface(x_ẋ...; frule)
         throw(ArgumentError("rule does not run, signature is $(_typeof(x_ẋ))."))
     end
 
-    # Check that returned fdata type is correct.
-    @test y_ẏ isa Dual
-    @test Mooncake.verify_dual_type(y_ẏ)
+    @test y_ẏ isa Lifted
+    @test Mooncake.verify_lifted_type(y_ẏ)
 end
 
 function test_rrule_interface(f_f̄, x_x̄...; rrule)
@@ -1081,7 +1485,7 @@ function test_rrule_performance(
     end
 end
 
-__get_primals(xs) = map(x -> x isa Union{Dual,CoDual} ? primal(x) : x, xs)
+__get_primals(xs) = map(x -> x isa Union{Lifted,CoDual} ? primal(x) : x, xs)
 
 # TEST_MODE restricts rule tests to "forward" or "reverse"; unset runs both.
 function _test_mode_filter()
@@ -1091,6 +1495,27 @@ function _test_mode_filter()
     isempty(m) ||
         throw(ArgumentError("TEST_MODE must be forward or reverse; got $(repr(m))"))
     return nothing
+end
+
+# `nothing` means unspecified: every registry row passes it.
+# An explicit width above 1 contradicts `skip_chunked` and must be refused.
+function _fwd_widths(
+    skip_chunked::Bool, chunk_size::Union{Nothing,Int}, interface_only::Bool=false
+)
+    isnothing(chunk_size) && return skip_chunked ? (1,) : (1, 8)
+    chunk_size >= 1 || throw(ArgumentError("`chunk_size` must be positive"))
+    if interface_only && chunk_size > 1
+        throw(ArgumentError("`interface_only=true` requires `chunk_size=1`"))
+    end
+    if skip_chunked && chunk_size > 1
+        throw(
+            ArgumentError(
+                "`skip_chunked=true` and `chunk_size=$chunk_size` are contradictory: the " *
+                "case declares it cannot be lane-compared above chunk width 1.",
+            ),
+        )
+    end
+    return (chunk_size,)
 end
 
 """
@@ -1110,6 +1535,7 @@ end
         frule=nothing,
         rrule=nothing,
         max_fd_step::Union{Nothing,Real}=nothing,
+        skip_chunked::Bool=false,
     )
 
 Run standardised tests on the `rule` for `x`.
@@ -1168,10 +1594,13 @@ signature associated to `x` corresponds to a primitive, a hand-written rule will
 - `rrule=nothing`: if provided, use this callable as the reverse rule instead of building one
     from the interpreter. Useful for testing a hand-written `rrule!!` directly.
 - `max_fd_step::Union{Nothing,Real}=nothing`: cap on finite-difference step sizes; only
-    `ε ≤ max_fd_step` are used. Each argument's tangent is unit-normalised independently,
-    so each argument is perturbed by at most `max_fd_step` in L2 norm. Set this for
-    domain-restricted functions (`log`, `sqrt`, `cholesky`) to keep perturbations inside
-    the domain. The FD grid ends at `1e-8`; the smallest usable cap is `1e-7`.
+    `ε ≤ max_fd_step` are used. Tangents are unit-normalised, jointly in forward mode and
+    per argument in reverse, so each argument is perturbed by at most `max_fd_step` in L2
+    norm. Set this for domain-restricted functions (`log`, `sqrt`, `cholesky`) to keep
+    perturbations inside the domain. The FD grid ends at `1e-8`; the smallest usable cap
+    is `1e-7`.
+- `skip_chunked::Bool=false`: skip the width-`N>1` chunked forward-mode check. Use this
+    for inputs without wider seeds, such as raw pointers.
 
 # Limitations
 
@@ -1213,6 +1642,11 @@ when *any* single `ε` on the grid agrees, which is what lets several things thr
 
 For cases outside finite differences, `oracle(mode, f, args...)` must return a Boolean
 checking an analytic reference. It replaces the ordinary rule checks.
+
+# Additional keywords
+
+- `chunk_size=nothing`: pin the forward chunk width instead of testing widths 1 and 8.
+- `print_results::Bool=true`: show the sub-testset output rather than discarding it.
 """
 function test_rule(
     rng::AbstractRNG,
@@ -1230,15 +1664,25 @@ function test_rule(
     frule=nothing,
     rrule=nothing,
     max_fd_step::Union{Nothing,Real}=nothing,
+    skip_chunked::Bool=false,
     oracle=nothing,
+    chunk_size::Union{Nothing,Int}=nothing,
 )
     isnothing(oracle) || return @test oracle(mode, deepcopy(x)...)
-    # Independently seeded arguments require independent primal copies.
-    d = IdDict()
-    x = map(x -> x isa CoDual ? Base.deepcopy_internal(x, d) : _deepcopy(x), x)
+    # Malformed calls must raise before the testset can record them as assertion failures.
+    fwd_widths = _fwd_widths(skip_chunked, chunk_size, interface_only)
+
+    # Forward seeds one cache across the arguments, so their copies share one too; reverse
+    # seeds each argument independently, so its copies must not alias.
+    x_rvs = let d = IdDict()
+        map(x -> x isa CoDual ? Base.deepcopy_internal(x, d) : _deepcopy(x), x)
+    end
+    x = _deepcopy_all(x)
 
     # Construct the rule.
     sig = _typeof(__get_primals(x))
+    # As in `build_frule(f, x...)`: `_typeof` would sharpen tuple and `NamedTuple` fields.
+    fwd_sig = Tuple{map(Base._stable_typeof, __get_primals(x))...}
     # `TEST_MODE` (`forward` or `reverse`) further restricts which modes run; unset ⇒ both.
     _filter = _test_mode_filter()
     test_fwd = mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
@@ -1248,7 +1692,7 @@ function test_rule(
     frule = if !isnothing(frule)
         frule
     elseif test_fwd
-        build_frule(fwd_interp, sig; debug_mode)
+        build_frule(fwd_interp, fwd_sig; debug_mode)
     else
         missing
     end
@@ -1271,24 +1715,25 @@ function test_rule(
         !ismissing(rvs_interp) &&
         @test rrule == (debug_mode ? DebugRRule(rrule!!) : rrule!!)
 
-    # Generate random tangents for anything that is not already a CoDual.
-    x_ẋ = map(x -> x isa CoDual ? Dual(primal(x), tangent(x)) : randn_dual(rng, x), x)
-
     redirector = print_results ? ((f, x) -> f()) : redirect_stdout
     ts = redirector(devnull) do
         @testset "$(typeof(x))" begin
+            # Reverse-only recursive primals may not have a `dual_type`.
             @testset "Forward" begin
                 if test_fwd
                     test_frule(
                         rng,
-                        x_ẋ...;
+                        x...;
+                        sig=fwd_sig,
                         frule,
+                        widths=fwd_widths,
                         interface_only,
                         perf_flag,
                         unsafe_perturb,
                         atol,
                         rtol,
                         max_fd_step,
+                        debug_mode,
                     )
                 end
             end
@@ -1297,7 +1742,7 @@ function test_rule(
                 if test_rvs
                     test_rrule(
                         rng,
-                        x...;
+                        x_rvs...;
                         rrule,
                         interface_only,
                         perf_flag,
@@ -1314,8 +1759,10 @@ function test_rule(
             @testset "Caching" begin
                 if test_fwd && !ismissing(fwd_interp)
                     C_fwd = Mooncake.context_type(fwd_interp)
-                    if !Mooncake.is_primitive(C_fwd, ForwardMode, sig, fwd_interp.world)
-                        cache_key = (sig, debug_mode, :forward)
+                    if !Mooncake.is_primitive(C_fwd, ForwardMode, fwd_sig, fwd_interp.world)
+                        # `:forward` rules are keyed by chunk width too; `test_rule` builds
+                        # the default width-1 rule.
+                        cache_key = (fwd_sig, debug_mode, :forward, 1)
                         k = Mooncake.ClosureCacheKey(fwd_interp.world, cache_key)
                         @test haskey(fwd_interp.oc_cache, k)
                     end
@@ -1335,6 +1782,9 @@ function test_rule(
     return ts
 end
 
+# A NamedTuple in the third registry field carries per-case test_rule options.
+_case_skip_chunked(opts) = opts isa NamedTuple ? get(opts, :skip_chunked, false) : false
+
 """
     test_rule_throws(
         rng::AbstractRNG, f, x...;
@@ -1342,6 +1792,7 @@ end
         msg::Union{Nothing,AbstractString,Regex}=nothing,
         mode::Union{Nothing,Type{ForwardMode},Type{ReverseMode}}=nothing,
         primal::Bool=false,
+        chunk_size::Int=1,
     )
 
 Assert that differentiating `f(x...)` throws, in both modes unless `mode` names one. Use it
@@ -1355,12 +1806,20 @@ while failing `err`, so pin the type only where the rule throws it directly.
 `primal=true` also requires `f(x...)` itself to throw, separating a call that is already
 invalid before AD sees it from one whose primal is fine and which only AD refuses.
 
-Forward-mode tangents come from `rng`, not from `zero_tangent`: a guard that fires only when
-an argument carries a derivative -- a keyword the rule treats as constant, say -- sees
-nothing to refuse in a zero seed and would let the case pass while asserting nothing.
-Reverse mode seeds its inputs itself and has no such tangent to offer, so name
-`mode=ForwardMode` for a guard only a nonzero tangent reaches.
+Forward mode uses random tangents so guards on nonzero derivatives are exercised.
+For such guards, set `mode=ForwardMode`: reverse mode has no input tangent to offer.
+
+`chunk_size` sets the forward seed and rule width. Pair `chunk_size > 1` with
+`mode=ForwardMode`, since reverse mode has no width.
 """
+# Ready-made slots reach guards that seeding cannot, such as incoherent pointer lanes.
+_throws_slot(rng::AbstractRNG, ::Val{N}, x::Lifted, ::IdDict) where {N} = x
+function _throws_slot(rng::AbstractRNG, w::Val{N}, x::P, c::IdDict) where {N,P}
+    return Lifted{P,N}(x, Mooncake._randn_dual_internal(w, rng, x, c))
+end
+_throws_primal(x::Lifted) = primal(x)
+_throws_primal(x) = x
+
 function test_rule_throws(
     rng::AbstractRNG,
     f,
@@ -1369,6 +1828,7 @@ function test_rule_throws(
     msg::Union{Nothing,AbstractString,Regex}=nothing,
     mode::Union{Nothing,Type{ForwardMode},Type{ReverseMode}}=nothing,
     primal::Bool=false,
+    chunk_size::Int=1,
 )
     if isnothing(err) && isnothing(msg)
         throw(
@@ -1379,18 +1839,21 @@ function test_rule_throws(
         )
     end
     primal && _test_throws(err, msg) do
-        f(x...)
+        f(map(_throws_primal, x)...)
     end
     _filter = _test_mode_filter()  # `TEST_MODE` fwd/rvs split; unset ⇒ both.
     if mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
+        px = map(_throws_primal, x)
         _test_throws(err, msg) do
-            Mooncake.value_and_gradient!!(build_rrule(f, x...), f, x...)
+            Mooncake.value_and_gradient!!(build_rrule(f, px...), f, px...)
         end
     end
     if mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
-        duals = map(v -> randn_dual(rng, v), (f, x...))
+        c = IdDict{Any,Any}()
+        slots = map(v -> _throws_slot(rng, Val(chunk_size), v, c), (f, x...))
+        pf, px = _throws_primal(f), map(_throws_primal, x)
         _test_throws(err, msg) do
-            Mooncake.value_and_derivative!!(build_frule(f, x...), duals...)
+            Mooncake.value_and_derivative!!(build_frule(pf, px...; chunk_size), slots...)
         end
     end
     return nothing
