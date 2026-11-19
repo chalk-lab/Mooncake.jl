@@ -1850,8 +1850,10 @@ end
         ArgumentError(
             "The forward derivative storage covers $(entries ÷ N) elements but the array " *
             "now has $len: it was resized outside differentiated code after its " *
-            "derivative storage was built (e.g. a global resized between calls). Rebuild " *
-            "the rule or cache.",
+            "derivative storage was built (e.g. a global resized between calls). Prepare " *
+            "the cache with `config=Mooncake.Config(empty_cache=true)`; for a rule built " *
+            "directly, call `Mooncake.empty_mooncake_caches!()` before rebuilding it, " *
+            "as a rebuilt rule otherwise reuses this storage.",
         ),
     )
 end

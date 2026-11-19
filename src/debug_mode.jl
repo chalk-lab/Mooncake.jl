@@ -2,16 +2,13 @@
     DebugFRule(rule)
 
 Construct a callable equivalent to `rule` but with additional type checking for forward-mode
-AD. Checks:
-- Each `Dual` argument has tangent type matching `tangent_type(typeof(primal))`
-- The returned `Dual` has a correctly-typed tangent
-- Deep structural validation (array sizes, field types, etc.)
+AD. Checks that every argument and the returned value is a `Lifted` of one width, and that
+each of its lanes is a valid tangent for the primal, recursively.
 
 Forward-mode counterpart to [`DebugRRule`](@ref).
 
 *Note:* Debug mode significantly slows execution (10-100x) and should only be used for
 diagnosing problems, not production runs.
-```
 """
 struct DebugFRule{Trule}
     rule::Trule
@@ -21,11 +18,11 @@ end
 _copy(x::P) where {P<:DebugFRule} = P(_copy(x.rule))
 
 """
-    (rule::DebugFRule)(x::Vararg{Dual,N}) where {N}
+    (rule::DebugFRule)(x::Vararg{Lifted,N}) where {N}
 
 Apply pre- and post-condition type checking. See [`DebugFRule`](@ref).
 """
-@noinline function (rule::DebugFRule)(x::Vararg{Dual,N}) where {N}
+@noinline function (rule::DebugFRule)(x::Vararg{Lifted,N}) where {N}
     verify_args(rule.rule, x)
     verify_dual_inputs(x)
     y = __call_rule(rule.rule, x)
@@ -34,43 +31,31 @@ Apply pre- and post-condition type checking. See [`DebugFRule`](@ref).
 end
 
 @noinline function verify_dual_inputs(@nospecialize(x::Tuple))
-    try
-        for _x in x
-            _x isa Dual || error("Expected Dual, got $(typeof(_x))")
-            verify_dual_value(_x)
-        end
-    catch e
-        error("Error in inputs to rule with input types $(_typeof(x))")
+    for _x in x
+        _x isa Lifted ||
+            error("Expected Lifted, got $(typeof(_x)); input types $(_typeof(x))")
+        _lifted_width(_x) == _lifted_width(first(x)) ||
+            error("Forward-rule inputs must have the same chunk width.")
+        verify_lane_tangents(_x)
     end
 end
 
 @noinline function verify_dual_output(@nospecialize(x), @nospecialize(y))
-    try
-        y isa Dual || error("frule!! must return a Dual, got $(typeof(y))")
-        verify_dual_value(y)
-    catch e
-        error("Error in outputs of rule with input types $(_typeof(x))")
-    end
+    y isa Lifted ||
+        error("frule!! must return a Lifted, got $(typeof(y)); input types $(_typeof(x))")
+    _lifted_width(y) == _lifted_width(first(x)) ||
+        error("Forward-rule output must have the same chunk width as its inputs.")
+    return verify_lane_tangents(y)
 end
 
-@noinline function verify_dual_value(d::Dual{P,T}) where {P,T}
-    # Fast path: type-level check using the Dual type parameters to enforce T == tangent_type(P)
-    T_expected = tangent_type(P)
-    if T !== T_expected
-        throw(
-            InvalidFDataException(
-                "Dual tangent type mismatch: primal $P requires tangent type " *
-                "$T_expected, but got $T",
-            ),
-        )
+@noinline function verify_lane_tangents(x::Lifted{P,N,V}) where {P,N,V}
+    # The constructor checks `V`, but says nothing about the elements of an `Any`-typed
+    # container, so validate each lane recursively as the reverse tangent it materialises to.
+    for k in 1:N
+        t = tangent(x, k)
+        verify_fdata_value(primal(x), fdata(t))
+        verify_rdata_value(primal(x), rdata(t))
     end
-
-    # Slow path: deep structural validation
-    p, t = primal(d), tangent(d)
-    # We validate fdata and rdata separately so these helpers stay in sync with reverse-mode checks.
-    verify_fdata_value(p, fdata(t))
-    verify_rdata_value(p, rdata(t))
-
     return nothing
 end
 
