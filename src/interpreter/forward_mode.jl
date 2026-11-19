@@ -26,10 +26,32 @@ function _contains_bottom_type(T, seen::Base.IdSet{Any})
     end
 end
 
-function build_frule(args...; debug_mode=false, silence_debug_messages=true)
-    sig = _typeof(TestUtils.__get_primals(args))
+function build_frule(args...; debug_mode=false, silence_debug_messages=true, chunk_size=1)
+    fx = TestUtils.__get_primals(args)
+    for (i, x) in enumerate(fx)
+        _check_representable_input(Base._stable_typeof(x), i - 1)
+    end
+    # `_typeof` would sharpen a type-valued tuple element or an abstract or type-valued
+    # `NamedTuple` field to a type the value does not inhabit.
+    sig = Tuple{map(Base._stable_typeof, fx)...}
     interp = get_interpreter(ForwardMode)
-    return build_frule(interp, sig; debug_mode, silence_debug_messages)
+    return build_frule(interp, sig; debug_mode, silence_debug_messages, chunk_size)
+end
+
+function _check_representable_input(@nospecialize(P::Type), i::Int)
+    isconcretetype(P) || return nothing
+    T = eltype(P)
+    # A union of float types, such as `Union{Float32,Float64}`, has no block storage.
+    if P <: Array && T !== Union{} && T <: IEEEFloat && !isconcretetype(T)
+        throw(
+            ArgumentError(
+                "Argument $i has type `$P`. Forward mode requires a concrete numeric " *
+                "element type for top-level real Arrays; use e.g. `Array{Float32}` or " *
+                "`Array{Float64}`.",
+            ),
+        )
+    end
+    return nothing
 end
 
 struct DualRuleInfo
@@ -45,10 +67,13 @@ end
         debug_mode=false,
         silence_debug_messages=true,
         skip_world_age_check=false,
+        chunk_size=1,
     ) where {C}
 
 Returns a function which performs forward-mode AD for `sig_or_mi`. Will derive a rule if
 `sig_or_mi` is not a primitive.
+
+`chunk_size` is ignored for primitive signatures, whose default rule is `frule!!`.
 
 Set `skip_world_age_check=true` when the interpreter's world age is intentionally older
 than the current world (e.g. when building rules for a MistyClosure, which uses its own
@@ -60,6 +85,7 @@ function build_frule(
     debug_mode=false,
     silence_debug_messages=true,
     skip_world_age_check=false,
+    chunk_size::Int=1,
 ) where {C}
     @nospecialize sig_or_mi
 
@@ -91,12 +117,18 @@ function build_frule(
     try
         # If we've already derived the OpaqueClosures and info, do not re-derive, just
         # create a copy and pass in new shared data.
-        oc_cache_key = ClosureCacheKey(interp.world, (sig_or_mi, debug_mode, :forward))
+        oc_cache_key = ClosureCacheKey(
+            interp.world, (sig_or_mi, debug_mode, :forward, chunk_size)
+        )
         if haskey(interp.oc_cache, oc_cache_key)
+            # Copy mutable captures (DynamicFRule.cache and LazyFRule.rule) to prevent
+            # races between builds, as in reverse-mode build_derived_rrule.
             return _copy(interp.oc_cache[oc_cache_key])
         else
             # Derive forward-pass IR, and shove in a `MistyClosure`.
-            dual_ir, captures, info = generate_dual_ir(interp, sig_or_mi; debug_mode)
+            dual_ir, captures, info = generate_dual_ir(
+                interp, sig_or_mi; debug_mode, chunk_size
+            )
             dual_oc = misty_closure(
                 info.dual_ret_type, dual_ir, captures...; do_compile=true
             )
@@ -118,7 +150,7 @@ struct DerivedFRule{primal_sig,Tfwd_oc,isva,nargs}
 end
 
 @inline function (fwd::DerivedFRule{P,sig,isva,nargs})(
-    args::Vararg{Dual,N}
+    args::Vararg{Lifted,N}
 ) where {P,sig,N,isva,nargs}
     return __call_rule(fwd.fwd_oc, __unflatten_dual_varargs(isva, args, Val(nargs)))
 end
@@ -133,27 +165,32 @@ _nargs(::DerivedFRule{P,T,isva,nargs}) where {P,T,isva,nargs} = nargs
 
 # Extends functionality defined in debug_mode.jl.
 function verify_args(r::DerivedFRule{sig}, x) where {sig}
-    Tx = Tuple{
-        map(_typeof ∘ primal, __unflatten_dual_varargs(_isva(r), x, Val(_nargs(r))))...
-    }
+    # Build `Tx` as `sig` was built: `_typeof` would sharpen tuple and `NamedTuple` fields.
+    Tx = flatten_va_sig(Tuple{map(Base._stable_typeof ∘ primal, x)...}, _isva(r), _nargs(r))
     Tx <: sig && return nothing
     throw(ArgumentError("Arguments with sig $Tx do not subtype rule signature, $sig"))
 end
 
+@inline _lifted_width(::Lifted{P,N}) where {P,N} = N
+
 """
     __unflatten_dual_varargs(isva::Bool, args, ::Val{nargs}) where {nargs}
 
-If isva and nargs=2, then inputs `(Dual(5.0, 0.0), Dual(4.0, 0.0), Dual(3.0, 0.0))`
-are transformed into `(Dual(5.0, 0.0), Dual((5.0, 4.0), (0.0, 0.0)))`.
+If isva and nargs=2, then inputs `(lift(5.0, 0.0), lift(4.0, 0.0), lift(3.0, 0.0))`
+are transformed into `(lift(5.0, 0.0), lift((4.0, 3.0), (0.0, 0.0)))` (each a `Lifted`).
 """
 function __unflatten_dual_varargs(isva::Bool, args, ::Val{nargs}) where {nargs}
     isva || return args
+    # All slots, including the vararg group, must share the rule's chunk width.
+    W = _lifted_width(first(args))
     group_primal = map(primal, args[nargs:end])
-    if tangent_type(_typeof(group_primal)) == NoTangent
-        grouped_args = zero_dual(group_primal)
-    else
-        grouped_args = Dual(group_primal, map(tangent, args[nargs:end]))
-    end
+    # _typeof sharpens type-valued tuples to Tuple{Type{X},…}, which their runtime
+    # Tuple{DataType,…} cannot inhabit. typeof keeps the Lifted slot instance-valid.
+    GP = typeof(group_primal)
+    # Empty/non-differentiable groups require one NoDual, not Tuple{NoDual,…},
+    # to match the canonical V and the rule's slot typeassert.
+    group_v = dual_type(Val(W), GP) === NoDual ? NoDual() : map(tangent, args[nargs:end])
+    grouped_args = Lifted{GP,W}(group_primal, group_v)
     return (args[1:(nargs - 1)]..., grouped_args)
 end
 
@@ -162,6 +199,9 @@ struct DualInfo
     interp::MooncakeInterpreter
     is_used::Vector{Bool}
     debug_mode::Bool
+    # Every slot and constant in the dual IR has this chunk width.
+    chunk_size::Int
+    constants::Vector{Any}
 end
 
 function generate_dual_ir(
@@ -170,6 +210,7 @@ function generate_dual_ir(
     debug_mode=false,
     do_inline=true,
     do_optimize=true,
+    chunk_size::Int=1,
 )
     # Reset id count. This ensures that the IDs generated are the same each time this
     # function runs.
@@ -184,7 +225,7 @@ function generate_dual_ir(
     end
     nargs = length(primal_ir.argtypes)
     # Match frule_type before normalisation can refine invoke return types.
-    Treturn = dual_ret_type(primal_ir)
+    Treturn = dual_ret_type(primal_ir, Val(chunk_size))
 
     # Reject before normalise! runs: Julia 1.12+ lowers non-const global writes
     # (`global x = y`) to Base.setglobal! on 1.12 and Core.setglobal! on 1.13+. CC.verify_ir
@@ -212,9 +253,9 @@ function generate_dual_ir(
 
     # Modify dual argument types:
     # - add one for the captures in the first position, with placeholder type for now
-    # - convert the rest to dual types
+    # - convert the rest to lifted types (`Lifted{P, chunk_size, V}` per arg)
     for (a, P) in enumerate(primal_ir.argtypes)
-        dual_ir.argtypes[a] = dual_type(CC.widenconst(P))
+        dual_ir.argtypes[a] = lifted_type(Val(chunk_size), CC.widenconst(P))
     end
     pushfirst!(dual_ir.argtypes, Any)
 
@@ -226,10 +267,15 @@ function generate_dual_ir(
     captures = Any[]
 
     is_used = characterised_used_ssas(stmt(primal_ir.stmts))
-    info = DualInfo(primal_ir, interp, is_used, debug_mode)
+    info = DualInfo(primal_ir, interp, is_used, debug_mode, chunk_size, Any[])
     for (n, inst) in enumerate(dual_ir.stmts)
         ssa = SSAValue(n)
         modify_fwd_ad_stmts!(stmt(inst), dual_ir, ssa, captures, info)
+    end
+
+    if !isempty(info.constants)
+        refresh = Expr(:call, _refresh_constants!, (info.constants...,))
+        CC.insert_node!(dual_ir, SSAValue(1), new_inst(refresh), ATTACH_BEFORE)
     end
 
     # Process new nodes etc.
@@ -251,24 +297,32 @@ end
 @inline get_capture(captures::T, n::Int) where {T} = captures[n]
 
 """
-    const_dual!(captures::Vector{Any}, stmt)::Union{Dual,Int}
+    const_lifted!(v, info::DualInfo)
 
-Build a `Dual` from `stmt`, with zero / uninitialised tangent. If the resulting `Dual` is
-a bits type, then it is returned. If it is not, then the `Dual` is put into captures,
-and its location in `captures` returned.
-
-Whether or not the value is a literal, or an index into the captures, can be determined from
-the return type.
+Build a width-`info.chunk_size` constant slot with zero tangent; uninitialised storage would
+leak garbage into operations reading it. Register structural vector constants for
+length refresh before each rule call.
 """
-function const_dual!(captures::Vector{Any}, stmt)::Union{Dual,Int}
+function const_lifted!(v, info::DualInfo)
+    x = zero_lifted(Val(info.chunk_size), v)
+    v isa Vector && tangent(x) isa Vector && push!(info.constants, x)
+    return x
+end
+
+"""
+    const_lifted_or_index!(captures::Vector{Any}, stmt, info::DualInfo)::Union{Lifted,Int}
+
+Return a constant slot directly when safe as an IR literal; otherwise capture it and
+return its index in `captures`.
+"""
+function const_lifted_or_index!(
+    captures::Vector{Any}, stmt, info::DualInfo
+)::Union{Lifted,Int}
     v = get_const_primal_value(stmt)
-    x = uninit_dual(v)
-    if safe_for_literal(v)
-        return x
-    else
-        push!(captures, x)
-        return length(captures)
-    end
+    x = const_lifted!(v, info)
+    safe_for_literal(v) && return x
+    push!(captures, x)
+    return length(captures)
 end
 
 ## Modification of IR nodes
@@ -293,26 +347,27 @@ function modify_fwd_ad_stmts!(
 end
 
 function modify_fwd_ad_stmts!(
-    stmt::GlobalRef, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, ::DualInfo
+    stmt::GlobalRef, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, info::DualInfo
 )
     if isconst(stmt)
-        d = const_dual!(captures, stmt)
+        d = const_lifted_or_index!(captures, stmt, info)
         if d isa Int
             Mooncake.replace_call!(dual_ir, ssa, Expr(:call, get_capture, Argument(1), d))
         else
             Mooncake.replace_call!(dual_ir, ssa, Expr(:call, identity, d))
         end
     else
+        # Non-const globals are re-read and zero-lifted per call, so a rebinding is seen.
         new_ssa = CC.insert_node!(dual_ir, ssa, new_inst(stmt), ATTACH_BEFORE)
-        zero_dual_call = Expr(:call, Mooncake.zero_dual, new_ssa)
-        Mooncake.replace_call!(dual_ir, ssa, zero_dual_call)
+        zero_lifted_call = Expr(:call, Mooncake.zero_lifted, Val(info.chunk_size), new_ssa)
+        Mooncake.replace_call!(dual_ir, ssa, zero_lifted_call)
     end
 
     return nothing
 end
 
 function modify_fwd_ad_stmts!(
-    stmt::ReturnNode, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, ::DualInfo
+    stmt::ReturnNode, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, info::DualInfo
 )
     # undefined `val` field means that stmt is unreachable.
     isdefined(stmt, :val) || return nothing
@@ -324,7 +379,7 @@ function modify_fwd_ad_stmts!(
     end
 
     # stmt is a const, so we have to turn it into a dual.
-    d = const_dual!(captures, stmt.val)
+    d = const_lifted_or_index!(captures, stmt.val, info)
     if d isa Int
         get_dual = Expr(:call, get_capture, Argument(1), d)
         get_dual_ssa = CC.insert_node!(dual_ir, ssa, new_inst(get_dual), ATTACH_BEFORE)
@@ -340,38 +395,50 @@ function modify_fwd_ad_stmts!(
     dual_ir::IRCode,
     ssa::SSAValue,
     captures::Vector{Any},
-    ::DualInfo,
+    info::DualInfo,
 )
     for n in eachindex(stmt.values)
         isassigned(stmt.values, n) || continue
         stmt.values[n] isa Union{Argument,SSAValue} && continue
-        stmt.values[n] = uninit_dual(get_const_primal_value(stmt.values[n]))
+        stmt.values[n] = const_lifted!(get_const_primal_value(stmt.values[n]), info)
     end
     set_stmt!(dual_ir, ssa, inc_args(stmt))
-    set_ir!(dual_ir, ssa, :type, dual_type(CC.widenconst(get_ir(dual_ir, ssa, :type))))
+    set_ir!(
+        dual_ir,
+        ssa,
+        :type,
+        lifted_type(Val(info.chunk_size), CC.widenconst(get_ir(dual_ir, ssa, :type))),
+    )
     return nothing
 end
 
 function modify_fwd_ad_stmts!(
-    stmt::PiNode, dual_ir::IRCode, ssa::SSAValue, ::Vector{Any}, ::DualInfo
+    stmt::PiNode, dual_ir::IRCode, ssa::SSAValue, ::Vector{Any}, info::DualInfo
 )
     if stmt.val isa Union{Argument,SSAValue}
         v = __inc(stmt.val)
     else
-        v = uninit_dual(get_const_primal_value(stmt.val))
+        v = const_lifted!(get_const_primal_value(stmt.val), info)
     end
-    replace_call!(dual_ir, ssa, PiNode(v, dual_type(CC.widenconst(stmt.typ))))
+    replace_call!(
+        dual_ir, ssa, PiNode(v, lifted_type(Val(info.chunk_size), CC.widenconst(stmt.typ)))
+    )
     return nothing
 end
 
 function modify_fwd_ad_stmts!(
-    stmt::UpsilonNode, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, ::DualInfo
+    stmt::UpsilonNode, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, info::DualInfo
 )
     if !(stmt.val isa Union{Argument,SSAValue})
-        stmt = UpsilonNode(uninit_dual(get_const_primal_value(stmt.val)))
+        stmt = UpsilonNode(const_lifted!(get_const_primal_value(stmt.val), info))
     end
     set_stmt!(dual_ir, ssa, inc_args(stmt))
-    set_ir!(dual_ir, ssa, :type, dual_type(CC.widenconst(get_ir(dual_ir, ssa, :type))))
+    set_ir!(
+        dual_ir,
+        ssa,
+        :type,
+        lifted_type(Val(info.chunk_size), CC.widenconst(get_ir(dual_ir, ssa, :type))),
+    )
     return nothing
 end
 
@@ -385,17 +452,14 @@ end
 
 ## Modification of IR nodes - expressions
 
-__get_primal(x::Dual) = primal(x)
+__get_primal(x::Lifted) = primal(x)
 
 function modify_fwd_ad_stmts!(
     stmt::Expr, dual_ir::IRCode, ssa::SSAValue, captures::Vector{Any}, info::DualInfo
 )
     if isexpr(stmt, :gc_preserve_begin) || isexpr(stmt, :gc_preserve_end)
-        # Forward AD inserts a captures argument before the original arguments.
-        # Without shifting its argument references, gc_preserve_begin would preserve
-        # the wrong values. inc_args shifts them by one to refer to the intended Duals.
-        # gc_preserve_end refers to the result of its matching begin, not an argument
-        # position, so inc_args leaves that reference unchanged. See PR #1305.
+        # Shift gc_preserve_begin arguments past the added captures slot to preserve
+        # the intended Lifted values; gc_preserve_end's SSA reference stays unchanged.
         replace_call!(dual_ir, ssa, inc_args(stmt))
     elseif isexpr(stmt, :invoke) || isexpr(stmt, :call)
         raw_args = isexpr(stmt, :invoke) ? stmt.args[2:end] : stmt.args
@@ -426,10 +490,10 @@ function modify_fwd_ad_stmts!(
             return nothing
         end
 
-        # Dual-ise arguments.
+        # Lift arguments.
         dual_args = map(args) do arg
             arg isa Union{Argument,SSAValue} && return arg
-            return uninit_dual(get_const_primal_value(arg))
+            return const_lifted!(get_const_primal_value(arg), info)
         end
 
         interp = info.interp
@@ -450,23 +514,30 @@ function modify_fwd_ad_stmts!(
             # `Trule` mismatch of #1218 one level down.
             w = interp.world
             push!(
-                captures, isexpr(stmt, :invoke) ? LazyFRule(mi, dm, w) : DynamicFRule(dm, w)
+                captures,
+                if isexpr(stmt, :invoke)
+                    LazyFRule(mi, dm, info.chunk_size, w)
+                else
+                    DynamicFRule(dm, info.chunk_size, w)
+                end,
             )
             get_rule = Expr(:call, get_capture, Argument(1), length(captures))
             rule_ssa = CC.insert_node!(dual_ir, ssa, new_inst(get_rule), ATTACH_BEFORE)
             replace_call!(dual_ir, ssa, Expr(:call, rule_ssa, dual_args...))
         end
     elseif isexpr(stmt, :boundscheck)
-        # Keep the boundscheck, but put it in a Dual.
+        # Keep the boundscheck, but wrap it in a width-`info.chunk_size` Lifted.
         inst = CC.NewInstruction(get_ir(info.primal_ir, ssa))
         bc_ssa = CC.insert_node!(dual_ir, ssa, inst, ATTACH_BEFORE)
-        replace_call!(dual_ir, ssa, Expr(:call, zero_dual, bc_ssa))
+        replace_call!(dual_ir, ssa, Expr(:call, zero_lifted, Val(info.chunk_size), bc_ssa))
     elseif isexpr(stmt, :code_coverage_effect)
         replace_call!(dual_ir, ssa, nothing)
     elseif Meta.isexpr(stmt, :copyast)
         new_copyast_inst = CC.NewInstruction(get_ir(info.primal_ir, ssa))
         new_copyast_ssa = CC.insert_node!(dual_ir, ssa, new_copyast_inst, ATTACH_BEFORE)
-        replace_call!(dual_ir, ssa, Expr(:call, zero_dual, new_copyast_ssa))
+        replace_call!(
+            dual_ir, ssa, Expr(:call, zero_lifted, Val(info.chunk_size), new_copyast_ssa)
+        )
     elseif Meta.isexpr(stmt, :loopinfo) || Meta.isexpr(stmt, :meta)
         # Leave this node alone.
     elseif isexpr(stmt, :throw_undef_if_not)
@@ -503,20 +574,27 @@ end
 mutable struct LazyFRule{primal_sig,Trule}
     debug_mode::Bool
     mi::Core.MethodInstance
+    chunk_size::Int
     world::UInt
     rule::Trule
-    function LazyFRule(mi::Core.MethodInstance, debug_mode::Bool, world::UInt)
+    function LazyFRule(
+        mi::Core.MethodInstance, debug_mode::Bool, chunk_size::Int, world::UInt
+    )
         interp = get_interpreter(ForwardMode, world)
-        return new{mi.specTypes,frule_type(interp, mi;debug_mode)}(debug_mode, mi, world)
+        return new{mi.specTypes,frule_type(interp, mi;debug_mode,chunk_size=chunk_size)}(
+            debug_mode, mi, chunk_size, world
+        )
     end
     function LazyFRule{Tprimal_sig,Trule}(
-        mi::Core.MethodInstance, debug_mode::Bool, world::UInt
+        mi::Core.MethodInstance, debug_mode::Bool, chunk_size::Int, world::UInt
     ) where {Tprimal_sig,Trule}
-        return new{Tprimal_sig,Trule}(debug_mode, mi, world)
+        return new{Tprimal_sig,Trule}(debug_mode, mi, chunk_size, world)
     end
 end
 
-_copy(x::P) where {P<:LazyFRule} = P(x.mi, x.debug_mode, x.world)
+function _copy(x::P) where {P<:LazyFRule}
+    return P(x.mi, x.debug_mode, x.chunk_size, x.world)
+end
 
 @inline function (rule::LazyFRule)(args::Vararg{Any,N}) where {N}
     return isdefined(rule, :rule) ? __call_rule(rule.rule, args) : _build_rule!(rule, args)
@@ -527,17 +605,21 @@ end
 @noinline function _build_rule!(rule::LazyFRule{sig,Trule}, args) where {sig,Trule}
     interp = get_interpreter(ForwardMode, rule.world)
     rule.rule = build_frule(
-        interp, rule.mi; debug_mode=rule.debug_mode, skip_world_age_check=true
+        interp,
+        rule.mi;
+        debug_mode=rule.debug_mode,
+        chunk_size=rule.chunk_size,
+        skip_world_age_check=true,
     )
     return __call_rule(rule.rule, args)
 end
 
-function dual_ret_type(primal_ir::IRCode)
-    return dual_type(compute_ir_rettype(primal_ir))
+function dual_ret_type(primal_ir::IRCode, ::Val{N}) where {N}
+    return lifted_type(Val(N), compute_ir_rettype(primal_ir))
 end
 
 function frule_type(
-    interp::MooncakeInterpreter{C}, mi::CC.MethodInstance; debug_mode
+    interp::MooncakeInterpreter{C}, mi::CC.MethodInstance; debug_mode, chunk_size::Int=1
 ) where {C}
     sig = _get_sig(mi)
     if is_primitive(C, ForwardMode, sig, interp.world)
@@ -551,8 +633,8 @@ function frule_type(
     isva, _ = is_vararg_and_sparam_names(mi)
     arg_types = map(CC.widenconst, ir.argtypes)
     sig = Tuple{arg_types...}
-    dual_args_type = Tuple{map(dual_type, arg_types)...}
-    closure_type = RuleMC{dual_args_type,dual_ret_type(ir)}
+    dual_args_type = Tuple{map(T -> lifted_type(Val(chunk_size), T), arg_types)...}
+    closure_type = RuleMC{dual_args_type,dual_ret_type(ir, Val(chunk_size))}
     Tderived_rule = DerivedFRule{sig,closure_type,isva,nargs}
     return debug_mode ? DebugFRule{Tderived_rule} : Tderived_rule
 end
@@ -560,16 +642,19 @@ end
 struct DynamicFRule{V}
     cache::V
     debug_mode::Bool
+    chunk_size::Int
     world::UInt
 end
 
-function DynamicFRule(debug_mode::Bool, world::UInt)
-    return DynamicFRule(Dict{Any,Any}(), debug_mode, world)
+function DynamicFRule(debug_mode::Bool, chunk_size::Int, world::UInt)
+    return DynamicFRule(Dict{Any,Any}(), debug_mode, chunk_size, world)
 end
 
-_copy(x::P) where {P<:DynamicFRule} = P(Dict{Any,Any}(), x.debug_mode, x.world)
+function _copy(x::P) where {P<:DynamicFRule}
+    return P(Dict{Any,Any}(), x.debug_mode, x.chunk_size, x.world)
+end
 
-function (dynamic_rule::DynamicFRule)(args::Vararg{Dual,N}) where {N}
+function (dynamic_rule::DynamicFRule)(args::Vararg{Lifted,N}) where {N}
     # `Base._stable_typeof` must be used here, rather than `typeof` or `Mooncake._typeof`.
     # See DynamicDerivedRule for details, the same reasoning applies.
     sig = Tuple{map(Base._stable_typeof ∘ primal, args)...}
@@ -578,7 +663,11 @@ function (dynamic_rule::DynamicFRule)(args::Vararg{Dual,N}) where {N}
         # Build at this rule's creation world, not the current one; see _build_rule! (#1218)
         interp = get_interpreter(ForwardMode, dynamic_rule.world)
         rule = build_frule(
-            interp, sig; debug_mode=dynamic_rule.debug_mode, skip_world_age_check=true
+            interp,
+            sig;
+            debug_mode=dynamic_rule.debug_mode,
+            chunk_size=dynamic_rule.chunk_size,
+            skip_world_age_check=true,
         )
         dynamic_rule.cache[sig] = rule
     end
