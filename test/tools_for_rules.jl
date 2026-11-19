@@ -53,6 +53,16 @@ zero_tester_forward_only(x) = 0
 zero_tester_reverse_only(x) = 0
 @zero_derivative MinimalCtx Tuple{typeof(zero_tester_reverse_only),Float64} ReverseMode
 
+# A primitive with a type-valued (DataType) argument; see the regression test below.
+datatype_arg_zero_tester(::DataType) = 0
+@zero_derivative MinimalCtx Tuple{typeof(datatype_arg_zero_tester),DataType}
+
+# Widen the kind bound even when a `where` bound names it; leave S unchanged.
+datatype_arg_zero_tester_param(::DataType, ::S) where {S<:Union{Real,DataType}} = 0
+@zero_derivative MinimalCtx Tuple{
+    typeof(datatype_arg_zero_tester_param),DataType,S
+} where {S<:Union{Real,DataType}}
+
 # Test case with isbits data.
 
 bleh(x::Float64, y::Int) = x * y
@@ -274,6 +284,23 @@ end
             is_primitive=true,
             perf_flag=:stability_and_allocs,
         )
+
+        @testset "type-valued (DataType) argument" begin
+            # The existential must dispatch without inferring `unreachable` (Base.padding
+            # on Julia 1.12); Lifted invariance requires widening the kind bound to Type.
+            existential = Mooncake.Lifted{Type{_A},1,Mooncake.NoDual} where {_A}
+            s_slot = Mooncake.Lifted{Float64,1,Mooncake.Nfwd.NDual{Float64,1}}
+            # With `where`, widen DataType but keep S direct: calls involving static
+            # parameters are invalid in signature type positions.
+            f_param = ToolsForRulesResources.datatype_arg_zero_tester_param
+            for (f, slots) in (
+                (ToolsForRulesResources.datatype_arg_zero_tester, (existential,)),
+                (f_param, (existential, s_slot)),
+            )
+                f_slot = Mooncake.Lifted{typeof(f),1,Mooncake.NoDual}
+                @test hasmethod(Mooncake.frule!!, Tuple{f_slot,slots...})
+            end
+        end
 
         @test_throws(
             r"@zero_derivative: `Vararg` may only appear as the last element of",

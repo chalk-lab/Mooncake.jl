@@ -289,12 +289,54 @@ function _vararg_wrapped_type(vararg_esc_expr, wrapper)
     return :(Vararg{$wrapper{<:$T},$N})
 end
 
+# Kind-typed arguments need `Type` bounds: `Lifted{<:DataType}` excludes the inferred
+# existential `Lifted{Type{_A}} where _A`, causing an `unreachable` at runtime.
+# Share `lifted_type`'s kind set; ordinary types and reverse bounds stay unchanged.
+@inline _fwd_zd_arg_bound(::Type{T}) where {T} = _is_metatype_kind(T) ? Type : T
+
+# Widening maps declarations for several kinds to one `frule!!` signature, and redefining
+# a method is an error during precompilation. Only widened signatures are checked, so an
+# ordinary declaration that duplicates a hand-written rule still fails loudly.
+_has_method(f, sig) = any(m -> m.sig == sig, methods(f, Base.tuple_type_tail(sig)))
+
+# Find static-parameter references, including inside escaped and nested expressions.
+_collect_expr_symbols!(acc::Set{Symbol}, e::Symbol) = (push!(acc, e); acc)
+function _collect_expr_symbols!(acc::Set{Symbol}, e::Expr)
+    (foreach(a -> _collect_expr_symbols!(acc, a), e.args); acc)
+end
+_collect_expr_symbols!(acc::Set{Symbol}, ::Any) = acc
+
+# The name a `where` parameter binds, without its bounds: `T` in `T<:B`, `T>:B`, `A<:T<:B`.
+_where_param_name(s::Symbol) = s
+function _where_param_name(e::Expr)
+    e.head === :escape && return _where_param_name(e.args[1])
+    return e.head === :comparison ? e.args[3] : e.args[1]
+end
+
 function _zero_derivative_impl(ctx, sig, mode)
 
     # Parse the signature, and construct the rule definition. If it is a vararg definition,
     # then the last argument requires special treatment.
     arg_type_symbols, where_params = parse_signature_expr(sig)
     arg_names = map(n -> Symbol("x_$n"), eachindex(arg_type_symbols))
+
+    # Widen kind bounds unless the argument mentions a static parameter: function calls
+    # involving static parameters are invalid in method-signature type positions.
+    where_syms = if where_params === nothing
+        Set{Symbol}()
+    else
+        Set{Symbol}(map(_where_param_name, where_params))
+    end
+    # Type widening is limited to fixed arguments; Vararg{DataType} and
+    # @from_chainrules type arguments retain their narrow bounds.
+    widenable(t) = isdisjoint(_collect_expr_symbols!(Set{Symbol}(), t), where_syms)
+    _lifted_bound = function (t)
+        if widenable(t)
+            return :(Mooncake.Lifted{<:Mooncake._fwd_zd_arg_bound($t)})
+        else
+            return :(Mooncake.Lifted{<:$t})
+        end
+    end
 
     # Detect Vararg in a non-last position, which is invalid Julia and would silently
     # produce a broken rule. Return a throw expression (rather than throwing here) so that
@@ -311,7 +353,7 @@ function _zero_derivative_impl(ctx, sig, mode)
     is_vararg = _is_vararg_expr(arg_type_symbols[end])
     if is_vararg
         arg_types_lifted = vcat(
-            map(t -> :(Mooncake.Lifted{<:$t}), arg_type_symbols[1:(end - 1)]),
+            map(_lifted_bound, arg_type_symbols[1:(end - 1)]),
             _vararg_wrapped_type(arg_type_symbols[end], :(Mooncake.Lifted)),
         )
         arg_types_adjoint = vcat(
@@ -323,7 +365,7 @@ function _zero_derivative_impl(ctx, sig, mode)
         body_deriv = Expr(:call, Mooncake.zero_derivative, tmp..., splat_symbol)
         body_adjoint = Expr(:call, Mooncake.zero_adjoint, tmp..., splat_symbol)
     else
-        arg_types_lifted = map(t -> :(Mooncake.Lifted{<:$t}), arg_type_symbols)
+        arg_types_lifted = map(_lifted_bound, arg_type_symbols)
         arg_types_adjoint = map(t -> :(Mooncake.CoDual{<:$t}), arg_type_symbols)
         body_deriv = Expr(:call, Mooncake.zero_derivative, arg_names...)
         body_adjoint = Expr(:call, Mooncake.zero_adjoint, arg_names...)
@@ -349,6 +391,15 @@ function _zero_derivative_impl(ctx, sig, mode)
     frule_lifted_ex = construct_frule_def(
         arg_names, arg_types_lifted, where_params, body_deriv
     )
+    frule_sig = :(Tuple{typeof(Mooncake.frule!!),$(arg_types_lifted...)})
+    where_params === nothing || (frule_sig = Expr(:where, frule_sig, where_params...))
+    fixed_args = is_vararg ? arg_type_symbols[1:(end - 1)] : arg_type_symbols
+    widened = :(any(Mooncake._is_metatype_kind, ($(filter(widenable, fixed_args)...),)))
+    frule_lifted_ex = quote
+        if !($widened && Mooncake._has_method(Mooncake.frule!!, $frule_sig))
+            $frule_lifted_ex
+        end
+    end
     rrule_ex = construct_rrule_def(arg_names, arg_types_adjoint, where_params, body_adjoint)
 
     return Expr(:block, is_primitive_ex, frule_lifted_ex, rrule_ex)
