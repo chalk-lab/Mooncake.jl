@@ -70,9 +70,9 @@ DispatchDoctor.register_macro!(
 function _foreigncall_ end
 
 """
-    frule!!(f::Dual, x::Dual...)
+    frule!!(f::Lifted, x::Lifted...)
 
-Performs AD in forward mode, possibly modifying the inputs, and returns a `Dual`.
+Performs AD in forward mode, possibly modifying the inputs, and returns a `Lifted`.
 """
 function frule!! end
 

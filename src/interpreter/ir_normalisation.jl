@@ -12,7 +12,7 @@ unchanged, but makes AD more straightforward. In particular, replace
 7. `gc_preserve_begin` / `gc_preserve_end` exprs so that memory release is delayed.
 
 With `preserve_gc=true`, leave native GC preservation scopes intact for forward AD,
-which maps the preserved owners to `Dual`s to retain both primal and tangent storage.
+which maps the preserved owners to `Lifted` slots to retain both primal and tangent storage.
 
 `spnames` are the names associated to the static parameters of `ir`. These are needed when
 handling `:foreigncall` expressions, in which it is not necessarily the case that all
@@ -356,7 +356,9 @@ until the pullback that it returns is run.
 
 @is_primitive MinimalCtx Tuple{typeof(gc_preserve),Vararg{Any,N}} where {N}
 
-frule!!(::Dual{typeof(gc_preserve)}, ::Vararg{Dual,N}) where {N} = zero_dual(nothing)
+function frule!!(::Lifted{typeof(gc_preserve),Nw}, ::Vararg{Lifted}) where {Nw}
+    return zero_lifted(Val(Nw), nothing)
+end
 function rrule!!(f::CoDual{typeof(gc_preserve)}, xs::CoDual...)
     pb = NoPullback(f, xs...)
     gc_preserve_pb!!(::NoRData) = GC.@preserve xs pb(NoRData())
