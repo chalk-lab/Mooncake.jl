@@ -1010,6 +1010,16 @@ end
 
 __get_primals(xs) = map(x -> x isa Union{Dual,CoDual} ? primal(x) : x, xs)
 
+# TEST_MODE restricts rule tests to "forward" or "reverse"; unset runs both.
+function _test_mode_filter()
+    m = get(ENV, "TEST_MODE", "")
+    m == "forward" && return ForwardMode
+    m == "reverse" && return ReverseMode
+    isempty(m) ||
+        throw(ArgumentError("TEST_MODE must be forward or reverse; got $(repr(m))"))
+    return nothing
+end
+
 """
     test_rule(
         rng::AbstractRNG,
@@ -1156,8 +1166,10 @@ function test_rule(
 
     # Construct the rule.
     sig = _typeof(__get_primals(x))
-    test_fwd = mode in [nothing, ForwardMode]
-    test_rvs = mode in [nothing, ReverseMode]
+    # `TEST_MODE` (`forward` or `reverse`) further restricts which modes run; unset ⇒ both.
+    _filter = _test_mode_filter()
+    test_fwd = mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
+    test_rvs = mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
     fwd_interp = (test_fwd && isnothing(frule)) ? get_interpreter(ForwardMode) : missing
     rvs_interp = (test_rvs && isnothing(rrule)) ? get_interpreter(ReverseMode) : missing
     frule = if !isnothing(frule)
@@ -1316,12 +1328,13 @@ function test_rule_throws(
     primal && _test_throws(err, msg) do
         f(x...)
     end
-    if mode in [nothing, ReverseMode]
+    _filter = _test_mode_filter()  # `TEST_MODE` fwd/rvs split; unset ⇒ both.
+    if mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
         _test_throws(err, msg) do
             Mooncake.value_and_gradient!!(build_rrule(f, x...), f, x...)
         end
     end
-    if mode in [nothing, ForwardMode]
+    if mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
         duals = map(v -> randn_dual(rng, v), (f, x...))
         _test_throws(err, msg) do
             Mooncake.value_and_derivative!!(build_frule(f, x...), duals...)
@@ -1378,11 +1391,12 @@ function run_derived_rule_test_cases(rng_ctor, v::Val, mode::Type{<:Mode})
 end
 
 function run_rule_test_cases(rng_ctor, v::Val, mode=nothing)
-    if mode in [nothing, ForwardMode]
+    _filter = _test_mode_filter()  # `TEST_MODE` fwd/rvs split; unset ⇒ both.
+    if mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
         run_hand_written_rule_test_cases(rng_ctor, v, ForwardMode)
         run_derived_rule_test_cases(rng_ctor, v, ForwardMode)
     end
-    if mode in [nothing, ReverseMode]
+    if mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
         run_hand_written_rule_test_cases(rng_ctor, v, ReverseMode)
         run_derived_rule_test_cases(rng_ctor, v, ReverseMode)
     end
