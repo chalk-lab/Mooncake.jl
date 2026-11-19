@@ -129,6 +129,7 @@ using Mooncake:
     randn_lifted,
     zero_lifted,
     uninit_lifted,
+    basis_lifted!!,
     randn_dual,
     zero_dual,
     uninit_dual,
@@ -1516,7 +1517,10 @@ Forward-mode analogue of [`test_tangent`](@ref): check the `Lifted` representati
 each chunk width in `widths`. The seed factories must return a slot of type
 `lifted_type(Val(N), typeof(p))` whose primal aliases `p` and whose partials use no more
 storages than `zero_tangent(p)`. Every lane read `tangent(slot, lane)` must materialise a
-`tangent_type(typeof(p))`. A reverse tangent must round-trip through `unlift(lift(p, ẋ))`
+`tangent_type(typeof(p))`, and a `basis_lifted!!` seed must keep the slot's type, each lane
+reading as the width-1 seed of its direction. Those directions must be nonzero and
+distinct, with the next direction zero. Shared headers must be refused by `tangent_dim`
+and `basis_lifted!!`. A reverse tangent must round-trip through `unlift(lift(p, ẋ))`
 without gaining partial storages: a lift that fails to thread its aliasing cache gives two
 positions over one array independent partials.
 
@@ -1551,6 +1555,31 @@ function test_lifted(rng::AbstractRNG, p; widths=(1, 8), cache_free::Bool=true)
         end
         if N > 1 && !has_equal_data(tangent(r, 1), tangent(z, 1))
             @test !has_equal_data(tangent(r, 1), tangent(r, 2))
+        end
+        if Mooncake._shares_headers(p)
+            @test_throws ArgumentError Mooncake.tangent_dim(p)
+            @test_throws ArgumentError basis_lifted!!(z, ntuple(_ -> 1, N))
+        else
+            d = Mooncake.tangent_dim(p)
+            zlane = tangent(zero_lifted(Val(1), p), 1)
+            lanes = map(1:d) do s
+                tangent(basis_lifted!!(zero_lifted(Val(1), p), (s,)), 1)
+            end
+            @test all(lane -> !has_equal_data(lane, zlane), lanes)
+            @test all(
+                !has_equal_data(lanes[i], lanes[j]) for i in eachindex(lanes) for
+                j in 1:(i - 1)
+            )
+            past = basis_lifted!!(zero_lifted(Val(1), p), (d + 1,))
+            @test has_equal_data(tangent(past, 1), zlane)
+            if d > 0
+                slots = ntuple(k -> mod1(k, d), N)
+                b = basis_lifted!!(zero_lifted(Val(N), p), slots)
+                @test typeof(b) === typeof(z)
+                for k in 1:N
+                    @test has_equal_data(tangent(b, k), lanes[slots[k]])
+                end
+            end
         end
 
         if cache_free
