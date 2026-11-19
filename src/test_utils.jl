@@ -663,6 +663,7 @@ function test_frule_correctness(
     rtol=1e-3,
     atol=1e-3,
     max_fd_step::Union{Nothing,Real}=nothing,
+    oracle=nothing,
 )
     @nospecialize rng x_ẋ
 
@@ -691,6 +692,10 @@ function test_frule_correctness(
             ),
         )
     end
+    # Only a derivative reference replaces finite differences; a value-only oracle still
+    # needs the sweep to validate the derivative.
+    use_fd = isnothing(oracle) || !haskey(oracle, :deriv)
+    use_fd || empty!(ε_list)
     fd_results = Vector{Any}(undef, length(ε_list))
     for (n, ε) in enumerate(ε_list)
         x′_l = _add_to_primal(x, _scale(ε, ẋ), unsafe_perturb)
@@ -747,7 +752,7 @@ function test_frule_correctness(
             atol=atol,
         )
     end
-    if !any(isapprox_results)
+    if use_fd && !any(isapprox_results)
         vals = map(fd_results) do result
             ẏ_fd, ẋ_fd = result
             (
@@ -757,7 +762,10 @@ function test_frule_correctness(
         end
         display(vals)
     end
-    @test any(isapprox_results)
+    # The reference replaces the finite-difference comparison and nothing else: the input,
+    # output-primal and aliasing checks above hold either way.
+    use_fd && @test any(isapprox_results)
+    return nothing
 end
 
 # Only allow lane tangents that lift back to width-1 seeds and compare with
@@ -869,16 +877,16 @@ end
         rng::AbstractRNG, x...;
         sig, frule=Mooncake.frule!!, widths=(1, 8),
         interface_only=false, perf_flag=:none, unsafe_perturb=false,
-        atol=1e-3, rtol=1e-3, max_fd_step=nothing, debug_mode=false,
+        atol=1e-3, rtol=1e-3, max_fd_step=nothing, debug_mode=false, oracle=nothing,
     )
 
 The width-parameterised forward-rule harness: one entry point covering every chunk width.
 
-Unless `interface_only=true`, width 1 is checked against finite differences, even when not
-selected, together with the inner values and array wrappers of (2) below but not their
-finiteness, since a width-1 case may pin NaN or infinite partials. Selecting width 1 also
-checks reuse, types, aliasing and performance against `frule`; `interface_only=true` skips
-reuse and correctness checks.
+Unless `interface_only=true`, width 1 is checked against finite differences or `oracle`,
+even when not selected, together with the inner values and array wrappers of (2) below but
+not their finiteness, since a width-1 case may pin NaN or infinite partials; every width is
+checked for aliasing. Selecting width 1 also checks reuse, types and performance against
+`frule`; `interface_only=true` skips reuse, correctness and aliasing checks.
 
 For each `N > 1` it builds the frule at chunk size `N`, seeds each argument with `N`
 independent random lane directions, runs it, and checks invariants the width-1 battery
@@ -922,6 +930,7 @@ function test_frule(
     rtol=1e-3,
     max_fd_step=nothing,
     debug_mode::Bool=false,
+    oracle=nothing,
 ) where {P}
     @nospecialize rng x
     # Wider lanes use the validated width-one rule as their oracle.
@@ -934,8 +943,9 @@ function test_frule(
         end
         if !interface_only
             test_frule_correctness(
-                rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step
+                rng, x_ẋ...; frule, unsafe_perturb, atol, rtol, max_fd_step, oracle
             )
+            isnothing(oracle) || test_frule_oracle(x_ẋ...; frule, oracle)
         end
         1 in widths && test_frule_performance(perf_flag, frule, x_ẋ...)
     end
@@ -1063,6 +1073,7 @@ function test_rrule(
     atol=1e-3,
     rtol=1e-3,
     max_fd_step=nothing,
+    oracle=nothing,
 ) where {P}
     @nospecialize rng x
     x_x̄ = map(z -> if z isa CoDual
@@ -1077,8 +1088,17 @@ function test_rrule(
     test_rrule_interface(x_x̄...; rrule)
     if !interface_only
         test_rrule_correctness(
-            rng, x_x̄...; rrule, unsafe_perturb, output_tangent, atol, rtol, max_fd_step
+            rng,
+            x_x̄...;
+            rrule,
+            unsafe_perturb,
+            output_tangent,
+            atol,
+            rtol,
+            max_fd_step,
+            oracle,
         )
+        isnothing(oracle) || test_rrule_oracle(x_x̄...; rrule, oracle, output_tangent)
     end
     return test_rrule_performance(perf_flag, rrule, x_x̄...)
 end
@@ -1176,6 +1196,72 @@ function _chunked_v_invariant(@nospecialize(p), @nospecialize(v), ::IdDict)
 end
 
 # Assumes that the interface has been tested, and we can simply check for numerical issues.
+_oracle_cmp(oracle) = haskey(oracle, :cmp) ? oracle.cmp : isequal
+
+# Reject misspelled or empty references that would let a case assert nothing.
+const _ORACLE_FIELDS = (:value, :deriv, :cmp)
+function _check_oracle(oracle)
+    oracle isa NamedTuple || throw(
+        ArgumentError(
+            "`oracle` must be a NamedTuple of $(_ORACLE_FIELDS); got $(typeof(oracle))."
+        ),
+    )
+    unknown = filter(k -> !(k in _ORACLE_FIELDS), keys(oracle))
+    isempty(unknown) || throw(
+        ArgumentError(
+            "`oracle` has unknown field(s) $(unknown); expected $(_ORACLE_FIELDS)."
+        ),
+    )
+    haskey(oracle, :value) ||
+        haskey(oracle, :deriv) ||
+        throw(
+            ArgumentError(
+                "`oracle` names neither `value` nor `deriv`, so it asserts nothing."
+            ),
+        )
+    return nothing
+end
+# A case tested in both modes may need distinct JVP and VJP references.
+_oracle_deriv(d, key::Symbol) = d isa NamedTuple && haskey(d, key) ? d[key] : d
+
+function test_frule_oracle(x_ẋ::Vararg{Any,P}; frule, oracle) where {P}
+    @nospecialize x_ẋ
+    out = frule(_deepcopy_all(x_ẋ)...)
+    cmp = _oracle_cmp(oracle)
+    haskey(oracle, :value) && @test cmp(primal(out), oracle.value)
+    # Checks the output only, so an in-place rule's wrong argument derivative passes.
+    haskey(oracle, :deriv) && @test cmp(tangent(out, 1), _oracle_deriv(oracle.deriv, :fwd))
+    return nothing
+end
+
+# `deriv` is compared against the pullback's whole return, the function's own cotangent
+# included, so a closure's captured state is not silently dropped from the comparison.
+function test_rrule_oracle(x_x̄::Vararg{Any,P}; rrule, oracle, output_tangent) where {P}
+    @nospecialize x_x̄
+    # `to_fwds` as everywhere else: the rule takes fdata, and the seeds carry full tangents.
+    out, pb!! = rrule(map(to_fwds ∘ _deepcopy, x_x̄)...)
+    cmp = _oracle_cmp(oracle)
+    haskey(oracle, :value) && @test cmp(primal(out), oracle.value)
+    haskey(oracle, :deriv) || return nothing
+    isnothing(output_tangent) && throw(
+        ArgumentError(
+            "a reverse-mode `oracle` carrying `deriv` needs `output_tangent`: without " *
+            "one the cotangent seed is random, which leaves `deriv` unpinned.",
+        ),
+    )
+    # `deriv` replaces finite differences but is compared with rdata only.
+    all(x -> fdata(tangent(x)) isa NoFData, x_x̄) || throw(
+        ArgumentError(
+            "a reverse-mode `oracle` `deriv` is compared with the pullback's rdata only, " *
+            "so it cannot pin the derivative of an argument carrying fdata.",
+        ),
+    )
+    # Seed the output's fdata as well as its rdata, as the correctness check does.
+    ȳ = increment!!(set_to_zero!!(zero_tangent(primal(out), tangent(out))), output_tangent)
+    @test cmp(pb!!(Mooncake.rdata(ȳ)), _oracle_deriv(oracle.deriv, :rvs))
+    return nothing
+end
+
 function test_rrule_correctness(
     rng::AbstractRNG,
     x_x̄...;
@@ -1185,6 +1271,7 @@ function test_rrule_correctness(
     rtol=1e-3,
     atol=1e-3,
     max_fd_step::Union{Nothing,Real}=nothing,
+    oracle=nothing,
 )
     @nospecialize rng x_x̄
 
@@ -1214,6 +1301,9 @@ function test_rrule_correctness(
             ),
         )
     end
+    # Only a derivative reference replaces finite differences, as in the forward check.
+    use_fd = isnothing(oracle) || !haskey(oracle, :deriv)
+    use_fd || empty!(ε_list)
     fd_results = Vector{Any}(undef, length(ε_list))
     for (n, ε) in enumerate(ε_list)
         x′_l = _add_to_primal(x, _scale(ε, ẋ), unsafe_perturb)
@@ -1275,7 +1365,7 @@ function test_rrule_correctness(
             atol=atol,
         )
     end
-    if !any(isapprox_results)
+    if use_fd && !any(isapprox_results)
         vals = map(fd_results) do result
             ẏ, ẋ_post = result
             (_dot(ȳ_delta, ẏ) + _dot(x̄_delta, ẋ_post), _dot(x̄, ẋ))
@@ -1283,7 +1373,8 @@ function test_rrule_correctness(
         display(vals)
         println()
     end
-    @test any(isapprox_results)
+    # The reference replaces the finite-difference comparison and nothing else.
+    use_fd && @test any(isapprox_results)
 end
 
 get_address(x) = ismutable(x) ? pointer_from_objref(x) : nothing
@@ -1657,6 +1748,10 @@ end
         rrule=nothing,
         max_fd_step::Union{Nothing,Real}=nothing,
         skip_chunked::Bool=false,
+        oracle=nothing,
+        throws=nothing,
+        chunk_size::Union{Nothing,Int}=nothing,
+        primal_throws::Bool=false,
     )
 
 Run standardised tests on the `rule` for `x`.
@@ -1761,11 +1856,27 @@ when *any* single `ε` on the grid agrees, which is what lets several things thr
     both are subgradients, so a disagreement is not evidence of a defect, and an agreement
     is not evidence of correctness.
 
-For cases outside finite differences, `oracle(mode, f, args...)` must return a Boolean
-checking an analytic reference. It replaces the ordinary rule checks.
+`oracle` closes the first two: a case that supplies a reference derivative has it compared
+against that instead of against finite differences, which are inapplicable there by
+definition. See the keyword below.
 
 # Additional keywords
 
+- `oracle=nothing`: a `NamedTuple` pinning the expected result where finite differences
+    cannot — `value`, `deriv`, or both, and an optional `cmp` comparator (`isequal` by
+    default, which is what separates a NaN or a signed zero). Only `deriv` replaces the
+    finite-difference comparison; a value-only oracle retains that derivative check.
+    Input, output-primal and aliasing checks always run, including with a derivative-only
+    oracle. A forward `deriv` pins the output tangent only: the argument tangents an
+    in-place rule writes are not compared with it. A reverse-mode `deriv` also needs
+    `output_tangent` to pin the cotangent seed. A function `oracle(mode, f, args...)`
+    instead returns a Boolean checking an analytic reference, and replaces the ordinary rule
+    checks.
+- `throws=nothing`: assert the rule fails loudly — an exception type, a message fragment, or
+    a `(type, message)` tuple, which is what `@test_throws` alone cannot express. It checks
+    only the refusal, so it refuses `interface_only`, `perf_flag`, `oracle` and
+    `skip_chunked`.
+- `primal_throws::Bool=false`: also check the primal against the `throws` expectation.
 - `chunk_size=nothing`: pin the forward chunk width instead of testing widths 1 and 8.
 - `print_results::Bool=true`: show the sub-testset output rather than discarding it.
 """
@@ -1787,11 +1898,47 @@ function test_rule(
     max_fd_step::Union{Nothing,Real}=nothing,
     skip_chunked::Bool=false,
     oracle=nothing,
+    throws=nothing,
     chunk_size::Union{Nothing,Int}=nothing,
+    primal_throws::Bool=false,
 )
-    isnothing(oracle) || return @test oracle(mode, deepcopy(x)...)
     # Malformed calls must raise before the testset can record them as assertion failures.
+    _filter = _test_mode_filter()
+    if !isnothing(throws)
+        if interface_only || perf_flag !== :none || !isnothing(oracle) || skip_chunked
+            throw(
+                ArgumentError(
+                    "`throws` checks only the refusal; it takes no `interface_only`, " *
+                    "`perf_flag`, `oracle` or `skip_chunked`.",
+                ),
+            )
+        end
+        _fwd_widths(false, chunk_size)
+        # Build inside the assertion because a refused call may throw during rule construction.
+        err, msg = _throwing_case_expectation(throws)
+        return test_rule_throws(
+            rng,
+            x...;
+            err,
+            msg,
+            mode,
+            primal=primal_throws,
+            chunk_size=something(chunk_size, 1),
+        )
+    end
+
     fwd_widths = _fwd_widths(skip_chunked, chunk_size, interface_only)
+    if oracle isa Function
+        # The function replaces the rule checks, which `interface_only` would switch off.
+        interface_only && throw(
+            ArgumentError(
+                "a function `oracle` checks results; `interface_only` forbids that"
+            ),
+        )
+        isnothing(mode) || isnothing(_filter) || mode === _filter || return nothing
+        return @test oracle(something(mode, _filter, Some(nothing)), deepcopy(x)...)
+    end
+    isnothing(oracle) || _check_oracle(oracle)
 
     # Forward seeds one cache across the arguments, so their copies share one too; reverse
     # seeds each argument independently, so its copies must not alias.
@@ -1805,7 +1952,6 @@ function test_rule(
     # As in `build_frule(f, x...)`: `_typeof` would sharpen tuple and `NamedTuple` fields.
     fwd_sig = Tuple{map(Base._stable_typeof, __get_primals(x))...}
     # `TEST_MODE` (`forward` or `reverse`) further restricts which modes run; unset ⇒ both.
-    _filter = _test_mode_filter()
     test_fwd = mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
     test_rvs = mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
     fwd_interp = (test_fwd && isnothing(frule)) ? get_interpreter(ForwardMode) : missing
@@ -1855,6 +2001,7 @@ function test_rule(
                         rtol,
                         max_fd_step,
                         debug_mode,
+                        oracle,
                     )
                 end
             end
@@ -1872,6 +2019,7 @@ function test_rule(
                         atol,
                         rtol,
                         max_fd_step,
+                        oracle,
                     )
                 end
             end
@@ -1904,7 +2052,43 @@ function test_rule(
 end
 
 # A NamedTuple in the third registry field carries per-case test_rule options.
-_case_skip_chunked(opts) = opts isa NamedTuple ? get(opts, :skip_chunked, false) : false
+# skip_forward/skip_reverse allow cases representable or primitive in only one mode.
+# Fold mode into skip predicates so every consumer, including benchmarks, honours it.
+function _case_skip_forward(opts)
+    opts isa NamedTuple || return false
+    return get(opts, :skip_forward, false) || _case_mode(opts) === ReverseMode
+end
+function _case_skip_reverse(opts)
+    opts isa NamedTuple || return false
+    return get(opts, :skip_reverse, false) || _case_mode(opts) === ForwardMode
+end
+# Every option but the bounds and skips is a `test_rule` keyword (`atol`, `oracle`, …).
+function _case_kwargs(opts)
+    excluded = (:lb, :ub, :skip_forward, :skip_reverse)
+    return opts isa NamedTuple ? Base.structdiff(opts, NamedTuple{excluded}) : (;)
+end
+_case_mode(opts) = opts isa NamedTuple ? get(opts, :mode, nothing) : nothing
+
+# Ready-made slots reach guards that seeding cannot, such as incoherent pointer lanes.
+_throws_slot(rng::AbstractRNG, ::Val{N}, x::Lifted, ::IdDict) where {N} = x
+function _throws_slot(rng::AbstractRNG, w::Val, x::CoDual, c::IdDict)
+    return get!(() -> _pin_lanes(w, x), c, x)
+end
+function _throws_slot(rng::AbstractRNG, w::Val{N}, x::P, c::IdDict) where {N,P}
+    return Lifted{P,N}(x, Mooncake._randn_dual_internal(w, rng, x, c))
+end
+_throws_primal(x::Union{Lifted,CoDual}) = primal(x)
+_throws_primal(x) = x
+
+# A `throws` expectation is an exception type, a message, or both. Pinning both is what
+# `@test_throws` cannot express, and it keeps the diagnostic itself under test.
+_throwing_case_expectation(E::Type) = (E, nothing)
+_throwing_case_expectation(msg::Union{AbstractString,Regex}) = (nothing, msg)
+function _throwing_case_expectation(
+    E::Tuple{Union{Nothing,Type},Union{Nothing,AbstractString,Regex}}
+)
+    E
+end
 
 """
     test_rule_throws(
@@ -1933,14 +2117,6 @@ For such guards, set `mode=ForwardMode`: reverse mode has no input tangent to of
 `chunk_size` sets the forward seed and rule width. Pair `chunk_size > 1` with
 `mode=ForwardMode`, since reverse mode has no width.
 """
-# Ready-made slots reach guards that seeding cannot, such as incoherent pointer lanes.
-_throws_slot(rng::AbstractRNG, ::Val{N}, x::Lifted, ::IdDict) where {N} = x
-function _throws_slot(rng::AbstractRNG, w::Val{N}, x::P, c::IdDict) where {N,P}
-    return Lifted{P,N}(x, Mooncake._randn_dual_internal(w, rng, x, c))
-end
-_throws_primal(x::Lifted) = primal(x)
-_throws_primal(x) = x
-
 function test_rule_throws(
     rng::AbstractRNG,
     f,
@@ -1972,6 +2148,7 @@ function test_rule_throws(
     if mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
         c = IdDict{Any,Any}()
         slots = map(v -> _throws_slot(rng, Val(chunk_size), v, c), (f, x...))
+        _check_pinned_storage((f, x...), slots)
         pf, px = _throws_primal(f), map(_throws_primal, x)
         _test_throws(err, msg) do
             Mooncake.value_and_derivative!!(build_frule(pf, px...; chunk_size), slots...)
@@ -1994,48 +2171,38 @@ function _test_throws(thunk, err, msg)
     return nothing
 end
 
-function run_hand_written_rule_test_cases(rng_ctor, v::Val, mode::Type{<:Mode})
-    test_cases, memory = test_hook(Mooncake.hand_written_rule_test_cases, rng_ctor, v) do
-        Mooncake.hand_written_rule_test_cases(rng_ctor, v)
+# Hand-written cases require primitives; derived cases exercise the AD transform.
+function run_rule_test_cases(rng_ctor, v::Val, mode::Type{<:Mode}, derived::Bool)
+    test_cases, memory = if derived
+        test_hook(Mooncake.derived_rule_test_cases, rng_ctor, v, mode) do
+            Mooncake.derived_rule_test_cases(rng_ctor, v)
+        end
+    else
+        test_hook(Mooncake.hand_written_rule_test_cases, rng_ctor, v) do
+            Mooncake.hand_written_rule_test_cases(rng_ctor, v)
+        end
     end
     # GC.@preserve keeps backing objects alive for tests involving pointer-backed
     # types: without it, the GC may collect them mid-test.
-    GC.@preserve memory @testset "$f, $(_typeof(x))" for (
-        interface_only, perf_flag, options, f, x...
+    GC.@preserve memory @testset "$mode, $f, $(_typeof(x))" for (
+        interface_only, perf_flag, opts, f, x...
     ) in test_cases
 
-        opts =
-            options isa NamedTuple ? Base.structdiff(options, NamedTuple{(:lb, :ub)}) : (;)
-        get(opts, :mode, mode) === mode || continue
-        test_rule(rng_ctor(123), f, x...; interface_only, perf_flag, mode, opts...)
-    end
-end
-
-function run_derived_rule_test_cases(rng_ctor, v::Val, mode::Type{<:Mode})
-    test_cases, memory = test_hook(Mooncake.derived_rule_test_cases, rng_ctor, v, mode) do
-        Mooncake.derived_rule_test_cases(rng_ctor, v)
-    end
-    # GC.@preserve keeps backing objects alive for tests involving pointer-backed
-    # types: without it, the GC may collect them mid-test.
-    GC.@preserve memory @testset "$mode, $f, $(typeof(x))" for (
-        interface_only, perf_flag, _, f, x...
-    ) in test_cases
-
-        test_rule(
-            rng_ctor(123), f, x...; interface_only, perf_flag, is_primitive=false, mode
-        )
+        mode === ForwardMode && _case_skip_forward(opts) && continue
+        mode === ReverseMode && _case_skip_reverse(opts) && continue
+        # A derived row is never tested as a primitive.
+        kw = _case_kwargs(opts)
+        derived && (kw = merge(kw, (; is_primitive=false)))
+        test_rule(rng_ctor(123), f, x...; interface_only, perf_flag, mode, kw...)
     end
 end
 
 function run_rule_test_cases(rng_ctor, v::Val, mode=nothing)
     _filter = _test_mode_filter()  # `TEST_MODE` fwd/rvs split; unset ⇒ both.
-    if mode in [nothing, ForwardMode] && _filter in [nothing, ForwardMode]
-        run_hand_written_rule_test_cases(rng_ctor, v, ForwardMode)
-        run_derived_rule_test_cases(rng_ctor, v, ForwardMode)
-    end
-    if mode in [nothing, ReverseMode] && _filter in [nothing, ReverseMode]
-        run_hand_written_rule_test_cases(rng_ctor, v, ReverseMode)
-        run_derived_rule_test_cases(rng_ctor, v, ReverseMode)
+    for m in (mode === nothing ? (ForwardMode, ReverseMode) : (mode,))
+        (_filter === nothing || _filter === m) || continue
+        run_rule_test_cases(rng_ctor, v, m, false)
+        run_rule_test_cases(rng_ctor, v, m, true)
     end
     return nothing
 end

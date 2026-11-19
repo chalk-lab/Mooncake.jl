@@ -498,6 +498,68 @@ function pi_node_tester(y::Ref{Any})
     return isa(x, Int) ? sin(x) : x
 end
 
+# try/catch shapes, forward mode only (reverse refuses the construct). `try_finally_tester`
+# keeps a throwing statement in the try block so the optimiser cannot elide the construct
+# before Mooncake sees it.
+function try_catch_arg_tester(x)
+    y = 0.0
+    try
+        x > 0 && error("")
+        y = x
+    catch
+        y = 2x
+    end
+    return y
+end
+
+function try_catch_computed_tester(x)
+    y = x
+    try
+        x > 0 && error("")
+        y = y * 2
+    catch
+        y = y * 3
+    end
+    return y
+end
+
+function try_finally_tester(x, v)
+    y = x
+    try
+        y = y * v[1]
+    finally
+        y = y + 1
+    end
+    return y
+end
+
+function try_catch_rethrow_tester(x, v)
+    y = x
+    try
+        y = y * v[1]
+    catch
+        y = y * 3
+        y < 0 && rethrow()
+    end
+    return y
+end
+
+# An unassigned `y` makes the catch block's entry carry an undefined `UpsilonNode`.
+function try_catch_undef_tester(x, b)
+    local y
+    try
+        b && (y = x * 2)
+        x > 0 && error("")
+    catch
+        y = (@isdefined y) ? y * 3 : 0.0
+    end
+    return y
+end
+
+# `_typeof` would sharpen the field, or a type-valued tuple element, to `Type{Float64}`,
+# which the argument does not inhabit. Reverse mode still signs its rule that way.
+type_namedtuple_tester(x, t) = t.T(x) * 2
+
 Base.@nospecializeinfer arg_in_pi_node(@nospecialize(x)) = x isa Bool ? x : false
 
 function avoid_throwing_path_tester(x)
@@ -904,6 +966,56 @@ function generate_test_functions()
         (false, :allocs, nothing, phi_const_bool_tester, -5.0),
         (false, :allocs, nothing, phi_node_with_undefined_value, true, 4.0),
         (false, :allocs, nothing, phi_node_with_undefined_value, false, 4.0),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_arg_tester, 5.0),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_arg_tester, -5.0),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_computed_tester, 1.5),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_computed_tester, -1.5),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_finally_tester, 1.5, [2.0]),
+        (
+            false,
+            :none,
+            (throws=BoundsError, primal_throws=true, mode=Mooncake.ForwardMode),
+            try_finally_tester,
+            1.5,
+            Float64[],
+        ),
+        (
+            false,
+            :none,
+            (mode=Mooncake.ForwardMode,),
+            try_catch_rethrow_tester,
+            1.5,
+            Float64[],
+        ),
+        (
+            false,
+            :none,
+            (throws=BoundsError, primal_throws=true, mode=Mooncake.ForwardMode),
+            try_catch_rethrow_tester,
+            -1.5,
+            Float64[],
+        ),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_undef_tester, 1.5, true),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_undef_tester, 1.5, false),
+        (false, :none, (mode=Mooncake.ForwardMode,), try_catch_undef_tester, -1.5, true),
+        (
+            false,
+            :none,
+            (mode=Mooncake.ForwardMode,),
+            type_namedtuple_tester,
+            2.0,
+            (T=Float64,),
+        ),
+        (
+            false,
+            :none,
+            (
+                throws=(ArgumentError, "concrete numeric element type"),
+                mode=Mooncake.ForwardMode,
+            ),
+            sum,
+            Union{Float32,Float64}[1.0, 2.0f0],
+        ),
         (false, :allocs, nothing, test_multiple_phinode_block, 3.0, 3),
         (
             false,

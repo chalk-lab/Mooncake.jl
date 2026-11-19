@@ -1,4 +1,4 @@
-# Capture harness assertion failures so a test can count them.
+# Registry `throws` cases cannot capture harness assertion failures.
 struct OracleTestSet <: Test.AbstractTestSet
     results::Vector{Any}
 end
@@ -111,6 +111,17 @@ function Mooncake.frule!!(
 ) where {N}
     primal(a)[1] = primal(v)
     tangent(a)[1] = tangent(v)
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+# Throws exactly when its arguments share partials.
+_shared_partials(a, b) = nothing
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_shared_partials),Vector{Float64},Vector{Float64}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_shared_partials),N}, a::Lifted, b::Lifted
+) where {N}
+    tangent(a) === tangent(b) && throw(ArgumentError("shared partials"))
     return Mooncake.zero_lifted(Val(N), nothing)
 end
 
@@ -499,6 +510,9 @@ end
         )
         @test length(seen) == (TestUtils._test_mode_filter() === ReverseMode ? 0 : 1)
         @test all(p && t for (p, t) in seen)
+        TestUtils.test_rule_throws(
+            StableRNG(123), _shared_partials, z, z; msg="shared partials", mode=ForwardMode
+        )
         # Every check, finite differences and width-one lane runs included, sees the alias.
         if TestUtils._test_mode_filter() in (nothing, ForwardMode)
             TestUtils.test_rule(StableRNG(123), _alias_add!, x, (x,); mode=ForwardMode)
@@ -525,6 +539,14 @@ end
                 end
                 @test oracle_result_count(captured, refused) == 1
             end
+            @test_throws "same `CoDual`" TestUtils.test_rule_throws(
+                StableRNG(123),
+                _shared_partials,
+                z,
+                x;
+                msg="shared partials",
+                mode=ForwardMode,
+            )
         end
     end
 
@@ -551,6 +573,68 @@ end
         @test TestUtils._lane_reads_equal(
             fill(Mooncake.NoDual(), 3), fill(Mooncake.NoDual(), 3)
         )
+    end
+
+    @testset "oracle validation" begin
+        # Malformed references must not let a case assert nothing.
+        f(x, y) = x * y
+        run(o) = TestUtils.test_rule(
+            Xoshiro(1),
+            f,
+            2.0,
+            3.0;
+            is_primitive=false,
+            mode=Mooncake.ForwardMode,
+            print_results=false,
+            oracle=o,
+        )
+        for oracle in ((;), (vlaue=6.0,), (value=6.0, extra=1), 6.0)
+            @test_throws ArgumentError run(oracle)
+        end
+        # A value-only reference still validates derivatives by finite differences.
+        run((value=6.0,))
+        bad_frule(args...) = Lifted{Float64,1}(
+            4.0, Mooncake.Nfwd.NDual{Float64,1}(4.0, (0.0,))
+        )
+        bad_rrule(args...) = (zero_fcodual(4.0), dy -> (NoRData(), 0.0 * dy))
+        for (mode, kwargs) in (
+            (ForwardMode, (; frule=bad_frule)),
+            (ReverseMode, (; rrule=bad_rrule, output_tangent=1.0)),
+        )
+            TestUtils._test_mode_filter() in (nothing, mode) || continue
+            captured = @testset OracleTestSet "partial oracle" begin
+                test_rule(
+                    Xoshiro(1),
+                    x -> x^2,
+                    2.0;
+                    mode,
+                    print_results=false,
+                    perf_flag=:none,
+                    is_primitive=false,
+                    oracle=(value=4.0,),
+                    kwargs...,
+                )
+            end
+            @test oracle_result_count(captured, Test.Fail) == 1
+            @test oracle_result_count(captured, Test.Error) == 0
+        end
+        # A reverse `deriv` cannot see an argument's fdata, so it is refused there.
+        if TestUtils._test_mode_filter() in (nothing, ReverseMode)
+            captured = @testset OracleTestSet "fdata oracle" begin
+                test_rule(
+                    Xoshiro(1),
+                    x -> sum(x),
+                    [2.0, 3.0];
+                    mode=ReverseMode,
+                    is_primitive=false,
+                    print_results=false,
+                    oracle=(value=5.0, deriv=(NoRData(), NoRData())),
+                    output_tangent=1.0,
+                )
+            end
+            refused(r) = r isa Test.Error && occursin("carrying fdata", r.value)
+            @test oracle_result_count(captured, refused) == 1
+        end
     end
 
     if TestUtils._test_mode_filter() in (nothing, ForwardMode)
@@ -589,6 +673,44 @@ end
         end
     end
 
+    if TestUtils._test_mode_filter() in (nothing, ReverseMode)
+        @testset "reverse restoration and output seeding" begin
+            # Restoring a wrapper's input includes the parent's unused triangle.
+            function corrupt_rrule(f, x)
+                pb = Mooncake.NoPullback(f, x)
+                return zero_fcodual(0.0), dy -> (parent(primal(x))[2, 1]=999.0; pb(dy))
+            end
+            captured = @testset OracleTestSet "corrupt parent" begin
+                test_rule(
+                    Xoshiro(1),
+                    x -> 0.0,
+                    Symmetric([1.0 2.0; 3.0 4.0]);
+                    rrule=corrupt_rrule,
+                    mode=ReverseMode,
+                    print_results=false,
+                )
+            end
+            @test oracle_result_count(captured, Test.Fail) > 0
+            # The pullback must receive the output's fdata seed.
+            for (deriv, fails) in ((1.0, 0), (0.0, 1))
+                captured = @testset OracleTestSet "array output" begin
+                    test_rule(
+                        Xoshiro(1),
+                        x -> [x],
+                        2.0;
+                        mode=ReverseMode,
+                        is_primitive=false,
+                        print_results=false,
+                        oracle=(value=[2.0], deriv=(NoRData(), deriv)),
+                        output_tangent=[1.0],
+                    )
+                end
+                @test oracle_result_count(captured, Test.Fail) == fails
+                @test oracle_result_count(captured, Test.Error) == 0
+            end
+        end
+    end
+
     @testset "forward chunk widths" begin
         # `chunk_size === nothing` is "unspecified", not "pin to 1" — `run_rule_test_cases`
         # passes it for every row, so conflating the two would run every case at width 1.
@@ -602,10 +724,17 @@ end
             ((interface_only=true, chunk_size=8), "`interface_only=true`"),
             ((chunk_size=0,), "`chunk_size` must be positive"),
             ((chunk_size=-1,), "`chunk_size` must be positive"),
+            ((throws=ArgumentError, chunk_size=-1), "`chunk_size` must be positive"),
+            ((throws=ArgumentError, skip_chunked=true), "checks only the refusal"),
+            ((oracle=(_...) -> true, chunk_size=0), "`chunk_size` must be positive"),
+            ((oracle=(_...) -> true, interface_only=true), "function `oracle`"),
         )
             TestUtils._test_throws(ArgumentError, msg) do
                 test_rule(Xoshiro(1), sin, 1.0; opts...)
             end
         end
+        # A function `oracle` without `mode` runs once, whether or not `TEST_MODE` is set.
+        result = test_rule(Xoshiro(1), sin, 1.0; oracle=(_, f, x) -> f(x) == sin(x))
+        @test result isa Test.Pass
     end
 end
