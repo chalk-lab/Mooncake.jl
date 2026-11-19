@@ -44,6 +44,25 @@ Mooncake.rrule!!
 Mooncake.build_primitive_rrule
 ```
 
+## Adding methods to `frule!!` and `build_primitive_frule`
+
+A new primitive generally needs both a reverse rule and a forward rule. A signature
+declared primitive in only one mode is transformed in the other, which requires
+its implementation to use operations supported by that mode.
+
+Declare forward coverage explicitly, for example with
+`@is_primitive MinimalCtx ForwardMode Tuple{typeof(f),P}`, then implement one of:
+
+```@docs; canonical=false
+Mooncake.frule!!
+Mooncake.build_primitive_frule
+```
+
+A forward rule takes and returns [`Mooncake.Lifted`](@ref) slots. Write it for a
+general lane count `N`. For a primal result `y`, return the representation specified
+by `dual_type(Val(N), typeof(y))`. Use `zero_lifted(Val(N), y)` for a zero-derivative
+slot; `zero_dual(Val(N), y)` gives only its representation.
+
 ## Canonicalising Tangent Types
 
 For some differentiation rules, Mooncake performs an explicit canonicalisation step inside `frule!!`/`rrule!!` that collapses heterogeneous array and tangent types into a small set of canonical representations. By canonicalising at the rule boundary, a single implementation can support many combinations of argument and tangent types without duplicating logic or relying on complex dispatch. This allows the remainder of the rule to assume a single, well-defined tangent representation.
