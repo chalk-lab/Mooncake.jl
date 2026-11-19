@@ -522,7 +522,7 @@ function test_frule_correctness(
         length(ε_list) ≥ 2 || throw(
             ArgumentError(
                 "max_fd_step=$max_fd_step leaves fewer than two FD steps; the fixed " *
-                "grid ends at 1e-7, so the smallest usable cap is 1e-6.",
+                "grid ends at 1e-8, so the smallest usable cap is 1e-7.",
             ),
         )
     end
@@ -626,7 +626,7 @@ function test_rrule_correctness(
         length(ε_list) ≥ 2 || throw(
             ArgumentError(
                 "max_fd_step=$max_fd_step leaves fewer than two FD steps; the fixed " *
-                "grid ends at 1e-7, so the smallest usable cap is 1e-6.",
+                "grid ends at 1e-8, so the smallest usable cap is 1e-7.",
             ),
         )
     end
@@ -1088,7 +1088,7 @@ signature associated to `x` corresponds to a primitive, a hand-written rule will
     `ε ≤ max_fd_step` are used. Each argument's tangent is unit-normalised independently,
     so each argument is perturbed by at most `max_fd_step` in L2 norm. Set this for
     domain-restricted functions (`log`, `sqrt`, `cholesky`) to keep perturbations inside
-    the domain. The FD grid ends at `1e-7`; the smallest usable cap is `1e-6`.
+    the domain. The FD grid ends at `1e-8`; the smallest usable cap is `1e-7`.
 
 # Limitations
 
@@ -1422,7 +1422,8 @@ on the effects system in Julia.
 """
 function is_foldable(f, types)::Bool
     effects = Base.infer_effects(f, types)
-    tmp = VERSION > v"1.11" ? effects.noub == CC.ALWAYS_TRUE && effects.nortcall : true
+    # noub and nortcall exist from 1.11.0, inclusively.
+    tmp = VERSION >= v"1.11" ? effects.noub == CC.ALWAYS_TRUE && effects.nortcall : true
     return effects.consistent == CC.ALWAYS_TRUE &&
            effects.effect_free == CC.ALWAYS_TRUE &&
            effects.terminates &&
