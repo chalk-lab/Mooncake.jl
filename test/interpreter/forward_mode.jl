@@ -1,31 +1,3 @@
-function foo(x)
-    y = 0.0
-    try
-        if x > 0
-            error("")
-        end
-        y = x
-    catch
-        y = 2x
-    end
-    return y
-end
-
-# `y` is unassigned at `try` entry; the `catch` reads the exception and may rethrow it.
-function try_rethrow(x)
-    local y
-    try
-        y = 2x
-        x > 1 && error("")
-        x > 0 && throw(DomainError(x))
-    catch e
-        x > 2 && rethrow(e)
-        e isa ErrorException && rethrow()
-        x > 0.7 && return e.val
-    end
-    return y
-end
-
 # Helpers for the world-advance staleness test below (issue #1218).
 # `stale_fwd_lazy` uses LazyFRule; `stale_fwd_dyn` uses DynamicFRule.
 stale_fwd_inner(x) = Float32(x) * 2.0f0
@@ -108,17 +80,15 @@ end
     test_cases = collect(enumerate(TestResources.generate_test_functions()))
     @testset "$n - $(_typeof((fx)))" for (n, (int_only, pf, opts, fx...)) in test_cases
         @info "$n: $(_typeof(fx))"
-        rng = Xoshiro(123546)
-        mode = ForwardMode
-        skip_chunked = TestUtils._case_skip_chunked(opts)
+        TestUtils._case_skip_forward(opts) && continue
         TestUtils.test_rule(
-            rng,
+            Xoshiro(123546),
             fx...;
             perf_flag=pf,
             interface_only=int_only,
+            mode=ForwardMode,
+            TestUtils._case_kwargs(opts)...,
             is_primitive=false,
-            mode,
-            skip_chunked,
         )
     end
 
@@ -131,26 +101,13 @@ end
         end
     end
 
-    # Try try-catch statements.
-    @testset "try-catch" begin
-        rng = StableRNG(123)
-        perf_flag = :none
-        interface_only = false
-        is_primitive = false
-        mode = ForwardMode
-        TestUtils.test_rule(rng, foo, 5.0; perf_flag, interface_only, is_primitive, mode)
-        TestUtils.test_rule(
-            rng, try_rethrow, 0.5; perf_flag, interface_only, is_primitive, mode
-        )
-        TestUtils.test_rule_throws(rng, try_rethrow, 3.0; err=ErrorException, mode)
-        TestUtils.test_rule_throws(rng, try_rethrow, 2.0; err=ErrorException, mode)
-        @testset "NaN derivative from a caught exception, width $N" for N in (1, 8)
-            rule = Mooncake.build_frule(try_rethrow, 0.8; chunk_size=N)
-            f = Mooncake.zero_lifted(Val(N), try_rethrow)
-            x = Mooncake.randn_lifted(Val(N), rng, 0.8)
-            y = rule(f, x)
-            @test all(k -> isnan(tangent(y, k)), 1:N)
-        end
+    # The chunked harness requires finite partials, so no registry row can pin this NaN.
+    @testset "caught exception derivative is NaN, width $N" for N in (1, 8)
+        f = TestResources.try_catch_exception_tester
+        rule = Mooncake.build_frule(f, 0.8; chunk_size=N)
+        x = Mooncake.randn_lifted(Val(N), StableRNG(123), 0.8)
+        y = rule(Mooncake.zero_lifted(Val(N), f), x)
+        @test all(k -> isnan(tangent(y, k)), 1:N)
     end
 
     @testset "capture in ReturnNode regression test" begin
