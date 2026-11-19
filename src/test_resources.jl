@@ -10,7 +10,6 @@ module TestResources
 using ..Mooncake
 using ..Mooncake:
     CoDual,
-    Dual,
     Tangent,
     MutableTangent,
     NoTangent,
@@ -669,6 +668,13 @@ test_struct_partial_init(a::Float64) = StructFoo(a).a
 
 test_mutable_partial_init(a::Float64) = MutableFoo(a).a
 
+# Returning the array exercises per-element lane materialisation of mutable structs.
+function test_mutable_struct_array(a::Float64)
+    return [
+        TypeStableMutableStruct{Float64}(a, 2a), TypeStableMutableStruct{Float64}(3a, 4a)
+    ]
+end
+
 function test_naive_mat_mul!(C::Matrix{T}, A::Matrix{T}, B::Matrix{T}) where {T<:Real}
     for p in 1:size(C, 1)
         for q in 1:size(C, 2)
@@ -723,8 +729,11 @@ end
 @noinline edge_case_tester(x::Int) = 10
 @noinline edge_case_tester(x::String) = "hi"
 @is_primitive MinimalCtx Tuple{typeof(edge_case_tester),Float64}
-function Mooncake.frule!!(::Dual{typeof(edge_case_tester)}, x::Dual{Float64})
-    return Dual(5 * primal(x), 5 * tangent(x))
+function Mooncake.frule!!(
+    ::Mooncake.Lifted{typeof(edge_case_tester),Nw},
+    x::Mooncake.Lifted{Float64,Nw,Mooncake.Nfwd.NDual{Float64,Nw}},
+) where {Nw}
+    return Mooncake.Lifted{Float64,Nw}(5 * Mooncake.primal(x), 5 * Mooncake.tangent(x))
 end
 function Mooncake.rrule!!(::CoDual{typeof(edge_case_tester)}, x::CoDual{Float64})
     edge_case_tester_pb!!(dy) = Mooncake.NoRData(), 5 * dy
@@ -1004,6 +1013,7 @@ function generate_test_functions()
         (false, :none, (lb=1e-3, ub=500), test_mutable_struct, 5.0),
         (false, :none, nothing, test_struct_partial_init, 3.5),
         (false, :none, nothing, test_mutable_partial_init, 3.3),
+        (false, :none, nothing, test_mutable_struct_array, 3.1),
         (
             false,
             :allocs,
@@ -1076,7 +1086,14 @@ function generate_test_functions()
         (false, :allocs, nothing, inplace_invoke!, randn(1_024)),
         (false, :allocs, nothing, highly_nested_tuple, 5.0),
         (false, :none, nothing, sig_argcount_mismatch, ones(4)),
-        (false, :allocs, (lb=2, ub=1500), large_tuple_inference, Tuple(zeros(1_000))),
+        # Wider `NTuple{1000,NDual{Float64,N}}` seeds reach Julia's tuple-recursion limit.
+        (
+            false,
+            :allocs,
+            (lb=2, ub=1500, skip_chunked=true),
+            large_tuple_inference,
+            Tuple(zeros(1_000)),
+        ),
         (false, :none, nothing, regression_319, randn(3)),
     ]
 end
