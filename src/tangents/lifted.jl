@@ -1290,9 +1290,17 @@ end
     @inline _lane_end(p::Array) =
         _storage_offset(p) + max(length(p), _storage_offset(p) > 1) - 1
     @inline _lane_end(p::Memory) = _storage_offset(p) + length(p) - 1
-    @inline _lane_over(p::Array, m) = Base.wrap(
-        Array, _memoryref_at(m, _storage_offset(p)), size(p)
-    )
+    @inline function _lane_over(p::Array, m)
+        @static if VERSION < v"1.12-"
+            # Guard 1.11 Base.wrap union slices of non-vectors over longer Memory.
+            if ndims(p) != 1 && length(p) != length(m)
+                return Base.wrap(
+                    Array, _tangent_memory_window(getfield(p, :ref).mem, m), size(p)
+                )
+            end
+        end
+        return Base.wrap(Array, _memoryref_at(m, _storage_offset(p)), size(p))
+    end
     @inline _lane_over(p::Memory, m) = _structural_dual_shell(p, m)
     @inline _new_lane(p, ::Type{T}) where {T} = _lane_over(
         p, Memory{T}(undef, _lane_end(p))
