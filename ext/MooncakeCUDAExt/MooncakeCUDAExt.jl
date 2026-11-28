@@ -2845,8 +2845,7 @@ function rrule!!(::CoDual{typeof(vcat)}, args::CoDual{<:CuMaybeWrappedArray}...)
     return CoDual(out, dy_out), pb!!
 end
 
-# Base's `reduce(vcat, xs)` method fills its output with GPU kernels AD cannot trace, so
-# give it the same rule as the vararg `vcat` above.
+# Base's `reduce(vcat, xs)` fills its output with GPU kernels, which AD cannot trace.
 @is_primitive MinimalCtx Tuple{typeof(reduce),typeof(vcat),Vector{<:CuMaybeComplexVec}}
 function frule!!(
     ::Dual{typeof(reduce)}, ::Dual{typeof(vcat)}, xs::Dual{<:Vector{<:CuMaybeComplexVec}}

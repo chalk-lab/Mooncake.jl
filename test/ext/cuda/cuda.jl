@@ -1318,6 +1318,10 @@ end
             case(_vcat_cu_sum, _rand(rng, Float32, 8, 3), _rand(rng, Float32, 4, 3)),
             case(_vcat_cu_sum, _rand(rng, Float64, 6), _rand(rng, Float64, 6)),
             primitive_case(reduce, vcat, [_rand(rng, Float64, 4), _rand(rng, Float64, 2)]),
+            primitive_case(reduce, vcat, [_rand(rng, ComplexF64, n) for n in (3, 2)]),
+            let x = _rand(rng, Float64, 3)  # a repeated chunk receives every slice
+                primitive_case(reduce, vcat, [x, _rand(rng, Float64, 2), x])
+            end,
             # hcat on CuArrays
             case(_hcat_cu_sum, _rand(rng, Float32, 4, 3), _rand(rng, Float32, 4, 2)),
             case(_hcat_cu_sum, _rand(rng, Float64, 4, 3), _rand(rng, Float64, 4, 2)),
