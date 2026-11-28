@@ -1,3 +1,97 @@
+# Capture harness assertion failures so a test can count them.
+struct OracleTestSet <: Test.AbstractTestSet
+    results::Vector{Any}
+end
+OracleTestSet(description) = OracleTestSet(Any[])
+Test.record(ts::OracleTestSet, result) = push!(ts.results, result)
+function Test.finish(ts::OracleTestSet)
+    parent = Test.get_testset()
+    parent isa OracleTestSet && Test.record(parent, ts)
+    return ts
+end
+function oracle_result_count(ts, T)
+    sum(ts.results; init=0) do result
+        result isa Test.AbstractTestSet && return oracle_result_count(result, T)
+        return T isa Type ? result isa T : T(result)
+    end
+end
+
+# Expose unchecked width-one results and wrong lanes written only into arguments.
+_bad_square(x::Float64) = x * x
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_square),Float64}
+function Mooncake.frule!!(::Lifted{typeof(_bad_square),N}, x::Lifted{Float64,N}) where {N}
+    y = primal(x)^2
+    return Lifted{Float64,N}(
+        y, Mooncake.Nfwd.NDual{Float64,N}(y, 99 .* tangent(x).partials)
+    )
+end
+_bad_square(x::Mooncake.TestResources.Foo) = x.x^2
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_square),Mooncake.TestResources.Foo
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_square),N}, x::Lifted{Mooncake.TestResources.Foo,N}
+) where {N}
+    y = primal(x).x^2
+    d = getfield(tangent(x), :fields).x
+    return Lifted{typeof(y),N}(
+        y, Mooncake.Nfwd.NDual(y, ntuple(_ -> 2 * primal(x).x * d.partials[1], Val(N)))
+    )
+end
+# A second argument, comparable or not, must not switch the lane comparison off.
+_bad_square(x::Float64, ::Any) = x * x
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_square),Float64,Any}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_square),N}, x::Lifted{Float64,N}, ::Lifted
+) where {N}
+    y = primal(x)^2
+    d = tangent(x).partials[1]
+    return Lifted{Float64,N}(
+        y, Mooncake.Nfwd.NDual{Float64,N}(y, ntuple(_ -> 2 * primal(x) * d, Val(N)))
+    )
+end
+# Store into an unassigned slot, whose seed lanes read equal, broadcasting lane 1.
+_bad_setany!(v::Vector{Any}, x::Float64) = (v[1]=x; nothing)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_setany!),Vector{Any},Float64
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_setany!),N}, v::Lifted{Vector{Any},N}, x::Lifted{Float64,N}
+) where {N}
+    primal(v)[1] = primal(x)
+    d = tangent(x).partials[1]
+    tangent(v)[1] = Mooncake.Nfwd.NDual{Float64,N}(primal(x), ntuple(_ -> d, Val(N)))
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+_bad_double!(r::Base.RefValue{Float64}) = (r[] *= 2; nothing)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_bad_double!),Base.RefValue{Float64}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_double!),N}, r::Lifted{Base.RefValue{Float64},N}
+) where {N}
+    primal(r)[] *= 2
+    d = getfield(tangent(r), :partials)
+    d[] = ntuple(k -> (k == 1 ? 2 : 99) * d[][k], Val(N))
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+
+# Wide results of the wrong width, or of a non-canonical forward value.
+_bad_wide_width(x::Float64) = x
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_wide_width),Float64}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_bad_wide_width),N}, x::Lifted{Float64,N}
+) where {N}
+    N == 1 && return x
+    d = Mooncake.Nfwd.NDual(primal(x), (tangent(x).partials..., 0.0))
+    return Lifted{Float64,N + 1}(primal(x), d)
+end
+_bad_wide_vec(x::Float64) = Any[x]
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_wide_vec),Float64}
+function Mooncake.frule!!(::Lifted{typeof(_bad_wide_vec),N}, x::Lifted{Float64,N}) where {N}
+    p = Any[primal(x)]
+    return Lifted{typeof(p),N}(p, N == 1 ? Any[tangent(x)] : [tangent(x)])
+end
 # A correct rule whose second argument holds the first.
 _alias_add!(a, b) = (a[1] += b[1][1]; nothing)
 Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
@@ -5,6 +99,18 @@ Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
 }
 function Mooncake.frule!!(::Lifted{typeof(_alias_add!),N}, a::Lifted, b::Lifted) where {N}
     tangent(a)[1] += tangent(b)[1][1]
+    return Mooncake.zero_lifted(Val(N), nothing)
+end
+# A correct rule whose first two arguments may be one direction-free array.
+_set1!(a, b, v) = (a[1]=v; nothing)
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(_set1!),Vector{Vector{Float64}},Vector{Vector{Float64}},Vector{Float64}
+}
+function Mooncake.frule!!(
+    ::Lifted{typeof(_set1!),N}, a::Lifted, b::Lifted, v::Lifted
+) where {N}
+    primal(a)[1] = primal(v)
+    tangent(a)[1] = tangent(v)
     return Mooncake.zero_lifted(Val(N), nothing)
 end
 
@@ -89,24 +195,6 @@ function Mooncake.frule!!(
 ) where {N}
     t = tangent(x)
     return Lifted{Vector{Vector{Float64}},N}(copy(primal(x)), vec(reshape(t, 1, length(t))))
-end
-
-# Capture harness assertion failures so a test can count them.
-struct OracleTestSet <: Test.AbstractTestSet
-    results::Vector{Any}
-end
-OracleTestSet(description) = OracleTestSet(Any[])
-Test.record(ts::OracleTestSet, result) = push!(ts.results, result)
-function Test.finish(ts::OracleTestSet)
-    parent = Test.get_testset()
-    parent isa OracleTestSet && Test.record(parent, ts)
-    return ts
-end
-function oracle_result_count(ts, T)
-    sum(ts.results; init=0) do result
-        result isa Test.AbstractTestSet && return oracle_result_count(result, T)
-        return T isa Type ? result isa T : T(result)
-    end
 end
 
 @testset "test_utils" begin
@@ -414,6 +502,8 @@ end
         # Every check, finite differences and width-one lane runs included, sees the alias.
         if TestUtils._test_mode_filter() in (nothing, ForwardMode)
             TestUtils.test_rule(StableRNG(123), _alias_add!, x, (x,); mode=ForwardMode)
+            A = Vector{Vector{Float64}}(undef, 1)
+            TestUtils.test_rule(StableRNG(123), _set1!, A, A, [2.0]; mode=ForwardMode)
             # A pin may share storage only with itself. The refusal is the harness's own,
             # raised while seeding, which a `throws` row cannot express.
             aliased = Any[(z, x)]
@@ -434,6 +524,67 @@ end
                     )
                 end
                 @test oracle_result_count(captured, refused) == 1
+            end
+        end
+    end
+
+    @testset "a pinned tangent spreads over distinct lanes" begin
+        # Identical directions would let broadcasting lane 1 pass the per-lane oracle.
+        lanes(z, N) = Mooncake.tangent(TestUtils._pin_lanes(Val(N), z))
+        p = lanes(CoDual(2.0, 1.5), 8).partials
+        @test p[1] == 1.5                      # lane 1 is the pin exactly
+        @test length(unique(p)) == 8           # ...and no two lanes agree
+        @test lanes(CoDual(2.0, 1.5), 1).partials == (1.5,)
+        # Zero pins must still reach BLAS iszero(dα) paths at every width.
+        @test all(iszero, lanes(CoDual(2.0, 0.0), 8).partials)
+        c = lanes(CoDual(2.0 + 0.0im, 1.0 + 2.0im), 8)
+        @test real(c).partials[1] == 1.0
+        @test imag(c).partials[1] == 2.0
+        @test length(unique(real(c).partials)) == 8
+    end
+
+    @testset "lane relevance is decided exactly" begin
+        # Tolerance must not erase small nonzero directions when substituting zero seeds.
+        @test !TestUtils._lane_reads_equal(3.31826f-4, 6.63652f-4)
+        # Zero and non-differentiable reads still qualify as direction-free.
+        @test TestUtils._lane_reads_equal(0.0f0, 0.0f0)
+        @test TestUtils._lane_reads_equal(
+            fill(Mooncake.NoDual(), 3), fill(Mooncake.NoDual(), 3)
+        )
+    end
+
+    if TestUtils._test_mode_filter() in (nothing, ForwardMode)
+        @testset "chunked lanes are validated" begin
+            cycle = Mooncake.MutableDual{NamedTuple{(:next,),Tuple{Any}}}()
+            cycle.fields = (next=cycle,)
+            @test TestUtils._chunk_lane_checkable(cycle)
+            @test !TestUtils._chunk_lane_checkable((cycle, nothing))
+            v = tangent(Mooncake.zero_lifted(Val(2), [[1.0], [2.0]]))
+            @test TestUtils._chunk_lane_checkable(v)
+            for (f, x, chunk_size, skipped) in (
+                (_bad_square, (2.0,), 8, 0),
+                (_bad_double!, (Ref(1.0),), nothing, 0),
+                (_bad_setany!, (Vector{Any}(undef, 1), 2.0), nothing, 0),
+                (_bad_square, (Mooncake.TestResources.Foo(2.0),), nothing, 0),
+                (_bad_square, (2.0, [[1.0], [2.0]]), nothing, 0),
+                (_bad_square, (2.0, TestResources.MutableFoo(2.0)), nothing, 0),
+                (_bad_wide_width, (2.0,), 8, 0),
+                (_bad_wide_vec, (2.0,), 8, 0),
+            )
+                captured = @testset OracleTestSet "$f" begin
+                    test_rule(
+                        Xoshiro(1),
+                        f,
+                        x...;
+                        mode=ForwardMode,
+                        chunk_size,
+                        print_results=false,
+                        perf_flag=:none,
+                    )
+                end
+                @test oracle_result_count(captured, Test.Fail) > 0
+                @test oracle_result_count(captured, Test.Error) == 0
+                @test oracle_result_count(captured, Test.Broken) == skipped
             end
         end
     end
