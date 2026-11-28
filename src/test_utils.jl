@@ -760,14 +760,54 @@ function test_frule_correctness(
     @test any(isapprox_results)
 end
 
+# Only allow lane tangents that lift back to width-1 seeds and compare with
+# `has_equal_data`. Other shapes skip the lane oracle, visibly, not the invariant check.
+_chunk_lane_checkable(v) = _chunk_lane_checkable(v, IdDict{Any,Nothing}())
+_chunk_lane_checkable(::Mooncake.Nfwd.NDual, ::IdDict) = true
+_chunk_lane_checkable(::Mooncake.Nfwd.NDualArray, ::IdDict) = true
+_chunk_lane_checkable(::Complex{<:Mooncake.Nfwd.NDual}, ::IdDict) = true
+_chunk_lane_checkable(::NoDual, ::IdDict) = true
+_chunk_lane_checkable(::Mooncake.Nfwd.NDualRef, ::IdDict) = true
+_chunk_lane_checkable(v::Tuple, c::IdDict) = all(x -> _chunk_lane_checkable(x, c), v)
+_chunk_lane_checkable(v::NamedTuple, c::IdDict) = _chunk_lane_checkable(values(v), c)
+function _chunk_lane_checkable(v::Mooncake.ImmutableDual, c::IdDict)
+    _chunk_lane_checkable(v.fields, c)
+end
+function _chunk_lane_checkable(v::Mooncake.MutableDual, c::IdDict)
+    haskey(c, v) && return true
+    c[v] = nothing
+    return _chunk_lane_checkable(v.fields, c)
+end
+function _chunk_lane_checkable(
+    v::(VERSION >= v"1.11-rc4" ? Union{Array,Memory} : Array), c::IdDict
+)
+    haskey(c, v) && return true
+    c[v] = nothing
+    return all(i -> !isassigned(v, i) || _chunk_lane_checkable(v[i], c), eachindex(v))
+end
+function _chunk_lane_checkable(v::Mooncake.PossiblyUninitTangent, c::IdDict)
+    return !is_init(v) || _chunk_lane_checkable(val(v), c)
+end
+@static if VERSION >= v"1.11-rc4"
+    _chunk_lane_checkable(::Mooncake.Nfwd.NDualMemoryRef, ::IdDict) = true
+end
+_chunk_lane_checkable(@nospecialize(_v), ::IdDict) = false
+
 # Seed an argument tuple for a forward rule: a `CoDual` argument carries its pinned tangent
 # across the bridge, everything else is seeded through ONE cache so aliased arguments share
-# their partial storage.
-function _seed_lifteds(::Val{N}, rng::AbstractRNG, x::Tuple) where {N}
+# their partial storage. `zeroed` arguments get zero partials.
+function _seed_lifteds(
+    ::Val{N}, rng::AbstractRNG, x::Tuple, zeroed=map(_ -> false, x)
+) where {N}
     c = IdDict{Any,Any}()
-    slots = Mooncake.tuple_map(x) do z
+    slots = Mooncake.tuple_map(x, zeroed) do z, zero
         z isa CoDual && return get!(() -> _pin_lanes(Val(N), z), c, z)
-        return Lifted{typeof(z),N}(z, Mooncake._randn_dual_internal(Val(N), rng, z, c))
+        v = if zero
+            Mooncake._zero_dual_internal(Val(N), z, c)
+        else
+            Mooncake._randn_dual_internal(Val(N), rng, z, c)
+        end
+        return Lifted{typeof(z),N}(z, v)
     end
     _check_pinned_storage(x, slots)
     return slots
@@ -816,11 +856,12 @@ function _pin_lanes(::Val{N}, z::CoDual) where {N}
     throw(ArgumentError(msg))
 end
 
-# Every lane carries the pin, so a zero pin still reaches the BLAS `iszero(dαs[k])` paths
-# at every width.
+# Lane k carries k times the pin: scaling preserves zero-ness, sign, NaN/Inf and
+# ratios between pins, while distinct lanes expose accidental broadcasting of lane 1.
+# Zero pins must still reach the BLAS `iszero(dαs[k])` paths at every width.
 _replicate_lanes(::Val, ::Any, ::Any) = nothing
 function _replicate_lanes(::Val{N}, p::P, t::P) where {N,P<:Mooncake.FloatOrComplex}
-    return Mooncake._lift_from_lanes(p, ntuple(_ -> t, Val(N)))
+    return Mooncake._lift_from_lanes(p, ntuple(k -> k * t, Val(N)))
 end
 
 """
@@ -841,10 +882,18 @@ reuse and correctness checks.
 
 For each `N > 1` it builds the frule at chunk size `N`, seeds each argument with `N`
 independent random lane directions, runs it, and checks invariants the width-1 battery
-cannot see: a width-N path that crashes, NaN-poisons partials, corrupts an in-place primal,
-or lets an inner dual's `.value` drift from the primal. Concretely: (1) the primal result
-and arguments match the primal call; (2) every inner dual's `.value`, in the arguments and
-the result, tracks the primal (to float tolerance) with finite partials.
+cannot see: a width-N path that crashes, NaN-poisons partials, corrupts an
+in-place primal, lets an inner dual's `.value` drift from the primal, or computes a
+wrong-but-finite partial in some lane (the classic chunked-indexing bug: broadcasting lane 1
+across all lanes). Concretely: (1) the primal result and arguments match the primal call;
+(2) every inner dual's `.value`, in the arguments and the result, tracks the primal (to
+float tolerance), every array's dual wraps the primal array itself, and partials are
+finite; (3) each lane's output and argument partials match what the width-1 frule produces
+when seeded with *that lane's* direction — the width-1 path being validated above, so it is
+the trusted per-lane oracle. A value of a shape the comparison does not support is recorded
+as a skipped test. An argument of that kind is zero-seeded for a second wide call, checked
+like the first, so the other values can still be compared; any value that call cannot
+compare either is recorded as skipped too.
 
 `debug_mode=true` wraps wider rules in `DebugFRule`; width 1 uses the supplied `frule`.
 `sig` is the tuple type of the primal function and its positional arguments. Wider rules
@@ -875,7 +924,7 @@ function test_frule(
     debug_mode::Bool=false,
 ) where {P}
     @nospecialize rng x
-    # Share seeds across checks; `CoDual` arguments retain their pinned tangents.
+    # Wider lanes use the validated width-one rule as their oracle.
     if 1 in widths || !interface_only
         # One cache preserves derivative storage shared by aliased arguments.
         x_ẋ = _seed_lifteds(Val(1), rng, x)
@@ -902,21 +951,93 @@ function test_frule(
     # Isolated rng so chunked seeds do not shift the reverse checks' draws.
     chunk_rng = Xoshiro(123)
     for N in chunked_widths
+        rule = build_frule(interp, sig; chunk_size=N, debug_mode)
         # Copy per width: `randn_lifted` aliases primals that the rule may mutate.
         seeds = _seed_lifteds(Val(N), chunk_rng, _deepcopy_all(x))
-        y_ẏ = build_frule(interp, sig; chunk_size=N, debug_mode)(seeds...)
-        @test _has_equal_output(y_true, primal(y_ẏ))
-        @test has_equal_data(yp, map(primal, seeds))
-        coherent = true
-        for s in (seeds..., y_ẏ)
-            ok = _chunked_v_invariant(primal(s), tangent(s))
-            @test ok
-            coherent &= ok
+        irrelevant, unchecked = _lane_status(seeds)
+        skipped = map(_ -> false, seeds)
+        if any(unchecked)
+            last(_test_wide_call(rule, seeds, yp, y_true)) || continue
+            relevant = map(!, irrelevant)
+            # Zero the lanes no width-one seed can carry; the other lanes stay comparable.
+            seeds = _seed_lifteds(Val(N), chunk_rng, _deepcopy_all(x), unchecked)
+            irrelevant, unchecked = _lane_status(seeds)
+            # Zero seeds also reach storage another argument shares, and a value still
+            # unsupported stops the comparison: record each argument left untested.
+            skipped = map((r, z) -> any(unchecked) || (r && z), relevant, irrelevant)
+            for i in findall(skipped)
+                @test_skip _chunk_lane_checkable(tangent(seeds[i]))
+            end
         end
-        # An incoherent value's storage cannot be walked; its failure is recorded above.
-        coherent && _forward_address_map(
-            (map(primal, seeds)..., primal(y_ẏ)), (map(tangent, seeds)..., tangent(y_ẏ))
-        )
+        lane_seeds =
+            any(unchecked) ? nothing : _width_one_lane_seeds(Val(N), seeds, irrelevant)
+        y_ẏ, coherent = _test_wide_call(rule, seeds, yp, y_true)
+        # The lanes of an incoherent value cannot be read; its failure is recorded above.
+        coherent || continue
+        if any(unchecked)
+            @test_skip _chunk_lane_checkable(tangent(y_ẏ))
+            continue
+        end
+        out_checkable = _chunk_lane_checkable(tangent(y_ẏ))
+        out_checkable || @test_skip _chunk_lane_checkable(tangent(y_ẏ))
+        # Compare arguments seeded with no direction too: an in-place rule can write one.
+        compared = map(s -> _chunk_lane_checkable(tangent(s)), seeds)
+        for i in eachindex(seeds)
+            compared[i] || skipped[i] || @test_skip _chunk_lane_checkable(tangent(seeds[i]))
+        end
+        frule1 = build_frule(interp, sig; chunk_size=1)
+        for k in 1:N
+            y1 = frule1(lane_seeds[k]...)
+            out_checkable && @test _has_equal_output(tangent(y_ẏ, k), tangent(y1, 1))
+            # An in-place rule's lanes land in its arguments, not only its output.
+            for i in findall(compared)
+                @test _has_equal_output(tangent(seeds[i], k), tangent(lane_seeds[k][i], 1))
+            end
+        end
+    end
+end
+
+# Check a wide call's primals, inner values and aliasing; also return whether every value is
+# coherent, so that its lanes can be read.
+function _test_wide_call(rule, seeds::Tuple, yp, y_true)
+    # A rule inlined here could carry fast-math flags into the NaN-tolerant checks below:
+    # LLVM then folds `isnan` of `sqrt_llvm_fast`'s NaN result to false.
+    @nospecialize rule seeds
+    y_ẏ = rule(seeds...)
+    N = Mooncake._lifted_width(seeds[1])
+    @test y_ẏ isa Lifted{<:Any,N} && Mooncake.verify_lifted_type(y_ẏ)
+    @test _has_equal_output(y_true, primal(y_ẏ))
+    @test has_equal_data(yp, map(primal, seeds))
+    coherent = true
+    for s in (seeds..., y_ẏ)
+        ok = _chunked_v_invariant(primal(s), tangent(s))
+        @test ok
+        coherent &= ok
+    end
+    # An incoherent value's storage cannot be walked; its failure is recorded above.
+    coherent && _forward_address_map(
+        (map(primal, seeds)..., primal(y_ẏ)), (map(tangent, seeds)..., tangent(y_ẏ))
+    )
+    return y_ẏ, coherent
+end
+
+# Equal lane reads need no lane comparison, even for unsupported representations.
+function _lane_status(seeds::Tuple)
+    irrelevant = map(s -> _lane_reads_equal(tangent(s, 1), tangent(s, 2)), seeds)
+    unchecked = map(
+        (s, skip) -> !skip && !_chunk_lane_checkable(tangent(s)), seeds, irrelevant
+    )
+    return irrelevant, unchecked
+end
+
+# Snapshot before mutation; direction-free, unliftable lanes need zero seeds. One copy
+# and one cache over all arguments keep the storage they share, as in `_seed_lifteds`.
+function _width_one_lane_seeds(::Val{N}, seeds::Tuple, irrelevant) where {N}
+    return map(1:N) do k
+        d = IdDict{Any,Any}()
+        map(_deepcopy(map(primal, seeds)), seeds, irrelevant) do p, s, skip
+            lift(p, skip ? zero_tangent(p) : _deepcopy(tangent(s, k)), d)
+        end
     end
 end
 
@@ -2040,6 +2161,46 @@ else
     Union{Lifted,Mooncake.NDualArray,Mooncake.NDualRef}
 end
 const _Memory = @static VERSION >= v"1.11-rc4" ? Memory : Union{}
+
+# Exact comparison: equal reads replace the seed with zero, so a tolerance would erase small
+# directions (e.g. Float32 symm! dβ).
+function _lane_reads_equal(a, b)
+    return _lane_equal(_lane_read_value(a), _lane_read_value(b), Base.IdSet{Any}())
+end
+_lane_equal(a, b, seen) = false
+function _lane_equal(a::T, b::T, seen) where {T}
+    a === b && return true
+    ismutable(a) && (a in seen ? (return true) : push!(seen, a))
+    if a isa AbstractArray
+        size(a) == size(b) || return false
+        # Whole-array `isequal` keeps GPU arrays off scalar indexing.
+        isbitstype(eltype(a)) && return isequal(a, b)
+        return all(eachindex(a)) do i
+            isassigned(a, i) == isassigned(b, i) || return false
+            return !isassigned(a, i) || _lane_equal(a[i], b[i], seen)
+        end
+    end
+    (isbitstype(T) || nfields(a) == 0) && return isequal(a, b)
+    return all(1:nfields(a)) do i
+        isdefined(a, i) == isdefined(b, i) || return false
+        return !isdefined(a, i) || _lane_equal(getfield(a, i), getfield(b, i), seen)
+    end
+end
+@static if VERSION >= v"1.11-rc4"
+    # Lane reads point into fresh memories, so compare the offset, not the raw address.
+    function _lane_equal(a::T, b::T, seen) where {T<:MemoryRef}
+        Core.memoryrefoffset(a) == Core.memoryrefoffset(b) || return false
+        return _lane_equal(a.mem, b.mem, seen)
+    end
+end
+# Materialise stride views so same-type comparison accepts them beside plain arrays.
+function _lane_read_value(x::AbstractArray)
+    # Check isbits first to avoid scalar indexing on GPU arrays.
+    # Preserve arrays with undefined slots: collect cannot copy them, has_equal_data can.
+    isbitstype(eltype(x)) && return collect(x)
+    return all(i -> isassigned(x, i), eachindex(x)) ? collect(x) : x
+end
+_lane_read_value(@nospecialize(x)) = x
 
 # Draws `abs(randn)`, so every coordinate of a `randn_tangent` drawn from it is positive.
 struct _PositiveRandn{R<:AbstractRNG} <: AbstractRNG
