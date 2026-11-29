@@ -1048,6 +1048,19 @@ const NDAC_VecC64 = NDualArray{
             end
         end
 
+        # Bespoke: `test_lifted` bounds storages, and an emptied header's lane has a storage
+        # of its own. No owner `Memory` may share a seed with another or an empty primal.
+        @static if VERSION >= v"1.11-rc4"
+            a, b = empty!([(1.0,), (2.0,)]), empty!([(3.0,), (4.0,)])
+            @testset "emptied header $(length(x))" for x in (
+                (a, a.ref.mem, b, b.ref.mem),
+                (Memory{Tuple{Float64}}(undef, 0), a, a.ref.mem),
+            )
+                ẋ = randn_tangent(Xoshiro(123456), x)
+                @test TestUtils.has_equal_data(last(unlift(lift(x, ẋ))), ẋ)
+            end
+        end
+
         @testset "test_lifted Ref fields $(typeof(p))" for p in (
             Ref(3.0), LiftedTest_RefContainer(Ref(2.5))
         )

@@ -449,7 +449,7 @@ function _materialise_lane_elementwise(
         key, first = _extent_key(p, key, cache)
         if first !== nothing
             first isa tangent_type(P) && _same_window(first, p) && return first
-            hkey = _header_key(p, key, first, tangent_type(eltype(P)))
+            hkey = _header_key(p, key)
             haskey(cache, hkey) && return cache[hkey]::tangent_type(P)
             t = _shared_lane(p, first, tangent_type(eltype(P)))::tangent_type(P)
             cache[hkey] = t
@@ -1219,9 +1219,9 @@ end
         m = (first isa Memory ? first : getfield(getfield(first, :ref), :mem))::Memory{T}
         return _storage_id(m)::Memory{T}
     end
-    # The primal owner is already the storage key; register its header under the tangent owner.
-    @inline _header_key(x, key, first, ::Type{T}) where {T} =
-        x === key ? (key isa Array ? key : _owner_memory(first, T)) : x
+    # An owner `Memory` keys the first header's representation, so its own goes under
+    # `(key,)`, not a tangent `Memory`: `Memory{T}(undef, 0)` is one shared object.
+    @inline _header_key(x, key) = x === key ? (key isa Array ? key : (key,)) : x
     # `x`'s representation over `m`, the representation of its owning storage. A backing as
     # long as the owner covers all of it, so `m` itself serves.
     @inline function _structural_dual_shell(x::Array{P,D}, m::Memory{T}) where {P,D,T}
@@ -1265,7 +1265,7 @@ else
         )
         return iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) ? x : (_storage_id(x),)
     end
-    @inline _header_key(x, key, first, ::Type) = x === key ? key : x
+    @inline _header_key(x, key) = x === key ? key : x
     @inline function _new_shared_shell(x::Array{P,D}, ::Type{T}, key) where {P,D,T}
         key === x && return _structural_dual_shell(x, T)
         # A shared V must not own its buffer: Julia 1.10 cannot resize a shared owner.
@@ -1311,7 +1311,7 @@ for C in _STRUCTURAL_CONTAINERS
         else
             first = first::Lifted
             primal(first) === x && return first::Lifted{typeof(x),1,V}
-            hkey = _header_key(x, key, tangent(first), eltype(V))
+            hkey = _header_key(x, key)
             haskey(d, hkey) && return d[hkey]::Lifted{typeof(x),1,V}
             v = _shared_shell(x, tangent(first), eltype(V))::V
         end
@@ -1730,14 +1730,14 @@ for (factory, internal) in (
             if first !== nothing
                 # A seed has no primal field, so register each header explicitly. Distinct
                 # headers over one window get distinct V wrappers over the shared partials.
-                hkey = _header_key(x, key, first, eltype(V))
+                hkey = _header_key(x, key)
                 haskey(d, hkey) && return d[hkey]::V
                 shell = _shared_shell(x, first, eltype(V))::V
                 d[hkey] = shell
             else
                 shell = _new_shared_shell(x, eltype(V), key)::V
                 d[key] = shell
-                hkey = _header_key(x, key, shell, eltype(V))
+                hkey = _header_key(x, key)
                 hkey === key || (d[hkey] = shell)
             end
             @inbounds for i in eachindex(x)
