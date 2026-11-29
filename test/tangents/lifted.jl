@@ -1027,7 +1027,7 @@ const NDAC_VecC64 = NDualArray{
         # Headers over one storage, not in `tangent_test_cases`: reverse checks there fail
         # (1.10's `deepcopy` splits reshapes; `increment!!` dispatches on `Any` elements).
         @testset "test_lifted shared storage $(eltype(a))" for a in (
-            [(3.0,), (4.0,)], Any[(3.0,), (4.0,)]
+            [(3.0,), (4.0,)], Any[(3.0,), (4.0,)], [3, 4]
         )
             p = (a, reshape(a, 1, 2), view(a, 1:1))
             # 1.10's reverse seeds give reshaped headers independent tangents, so the round

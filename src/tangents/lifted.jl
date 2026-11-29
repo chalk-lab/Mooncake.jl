@@ -432,14 +432,8 @@ end
         return _memoryref_at(mem, Core.memoryrefoffset(p))
     end
 end
-# An all-NoDual representation is a leaf only if its elements have NoTangent too.
-@inline function _materialise_lane(
-    x::Lifted{P,N,<:AbstractArray{NoDual}}, lane::Integer, cache::IdDict
-) where {P,N}
-    tangent_type(eltype(P)) === NoTangent &&
-        return _register_leaf(primal(x), tangent(x, lane), cache)
-    return _materialise_lane_elementwise(x, lane, cache)
-end
+# All-`NoDual` arrays too: registering each header as a leaf splits a `reshape` that reverse
+# and cached `lift` give one storage.
 function _materialise_lane(
     x::Lifted{P,N,V}, lane::Integer, cache::IdDict
 ) where {P,N,V<:AbstractArray}
@@ -456,7 +450,7 @@ function _materialise_lane_elementwise(
         if first !== nothing
             first isa tangent_type(P) && _same_window(first, p) && return first
             hkey = _header_key(p, key, first, tangent_type(eltype(P)))
-            haskey(cache, hkey) && return cache[hkey]
+            haskey(cache, hkey) && return cache[hkey]::tangent_type(P)
             t = _shared_lane(p, first, tangent_type(eltype(P)))::tangent_type(P)
             cache[hkey] = t
         else
@@ -468,6 +462,9 @@ function _materialise_lane_elementwise(
         t = similar(p, tangent_type(eltype(P)))
         cache[p] = t
     end
+    # Elements without a tangent need no walk: `t` already holds them, and walking would
+    # register every `String` or `Symbol` element in `cache`.
+    tangent_type(eltype(P)) === NoTangent && return t
     # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
     _map_if_assigned!(
         (pe, ve) -> _materialise_lane(Lifted{typeof(pe),N}(pe, ve), lane, cache),
