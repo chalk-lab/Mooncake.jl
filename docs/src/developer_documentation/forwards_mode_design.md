@@ -94,12 +94,11 @@ its `Memory`) use shared partial storage while keeping their own shapes. Seed wr
 are registered by header as well, so a header's V object remains stable when another
 header uses the same window. `lift` refuses two seeds that differ where they reach one
 storage, since the shared partials can hold only one of them. Without a cache, it builds
-storage whose elements are all `NoDual` afresh at each visit; a cached `lift` gives a
-repeated header one such array, so a resize through one slot reaches the others. Lane
-materialisation shares a representation when the first header's allocated window reaches
-the later header; callers should put the widest header first when that sharing is
-required. A lane is allocated up to the end of its header's window, not to the owner's
-capacity.
+storage whose elements are all `NoDual` afresh at each visit; a cached `lift` shares one
+such storage among the positions of the slot that reach it. Lane materialisation shares
+a representation when the first header's allocated window reaches the later header;
+callers should put the widest header first when that sharing is required. A lane is
+allocated up to the end of its header's window, not to the owner's capacity.
 
 Array, Memory, MemoryRef, and Ref factories select numeric or structural storage
 through `_storage_kind` before dispatching to their implementations.
