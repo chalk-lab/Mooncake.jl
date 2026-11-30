@@ -1510,6 +1510,17 @@ else
 end
 const _Memory = @static VERSION >= v"1.11-rc4" ? Memory : Union{}
 
+# Draws `abs(randn)`, so every coordinate of a `randn_tangent` drawn from it is positive.
+struct _PositiveRandn{R<:AbstractRNG} <: AbstractRNG
+    rng::R
+end
+# `Random`'s own signature: a `Type{<:IEEEFloat}` method would be ambiguous with it.
+function Random.randn(
+    r::_PositiveRandn, T::Union{Type{Float16},Type{Float32},Type{Float64}}
+)
+    return abs(randn(r.rng, T))
+end
+
 """
     test_lifted(rng, p; widths=(1, 8), cache_free=true)
 
@@ -1519,10 +1530,13 @@ each chunk width in `widths`. The seed factories must return a slot of type
 storages than `zero_tangent(p)`. Every lane read `tangent(slot, lane)` must materialise a
 `tangent_type(typeof(p))`, also through a slot typed `Any` or by the bare type name. A
 `basis_lifted!!` seed must keep the slot's type, each lane reading as the width-1 seed of
-its direction. Those directions must be nonzero and distinct, with the next direction zero.
-Shared headers must be refused by `tangent_dim` and `basis_lifted!!`. A reverse tangent must
-round-trip through `unlift(lift(p, ẋ))` without gaining partial storages: a lift that fails
-to thread its aliasing cache gives two positions over one array independent partials.
+its direction. Those directions must be orthonormal, also when one seed is reseeded, have a
+positive inner product with a tangent whose coordinates are all positive, and be followed by
+a zero direction. This pins each lane's norm, orthogonality and sign, but not the order of
+the directions. Shared headers must be refused by `tangent_dim` and `basis_lifted!!`. A
+reverse tangent must round-trip through `unlift(lift(p, ẋ))` without gaining partial
+storages: a lift that fails to thread its aliasing cache gives two positions over one array
+independent partials.
 
 `cache_free=false` skips the cache-free factories `zero_dual`/`uninit_dual`/`randn_dual`,
 which cannot seed a self-referential primal.
@@ -1568,15 +1582,19 @@ function test_lifted(rng::AbstractRNG, p; widths=(1, 8), cache_free::Bool=true)
         else
             d = Mooncake.tangent_dim(p)
             zlane = tangent(zero_lifted(Val(1), p), 1)
-            lanes = map(1:d) do s
-                tangent(basis_lifted!!(zero_lifted(Val(1), p), (s,)), 1)
+            # Reseed one slot, so a direction left behind by the previous seed shows too.
+            seed = zero_lifted(Val(1), p)
+            lanes = Any[]
+            pos = randn_tangent(_PositiveRandn(rng), p)
+            for s in 1:d
+                seed = basis_lifted!!(seed, (s,))
+                lane = tangent(seed, 1)
+                @test _dot(lane, lane) == 1
+                @test all(prev -> _dot(lane, prev) == 0, lanes)
+                @test _dot(lane, pos) > 0
+                push!(lanes, lane)
             end
-            @test all(lane -> !has_equal_data(lane, zlane), lanes)
-            @test all(
-                !has_equal_data(lanes[i], lanes[j]) for i in eachindex(lanes) for
-                j in 1:(i - 1)
-            )
-            past = basis_lifted!!(zero_lifted(Val(1), p), (d + 1,))
+            past = basis_lifted!!(seed, (d + 1,))
             @test has_equal_data(tangent(past, 1), zlane)
             if d > 0
                 slots = ntuple(k -> mod1(k, d), N)
