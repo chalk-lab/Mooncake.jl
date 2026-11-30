@@ -347,6 +347,11 @@ const NDAC_VecC64 = NDualArray{
         @test dual_type(Val(2), Core.SimpleVector) === NTuple{2,Vector{Any}}
         if isdefined(Core, :BFloat16)
             @test dual_type(Val(2), Core.BFloat16) === NTuple{2,Core.BFloat16}
+            # A pair of such leaves has the same V type, but entries per element, not lane.
+            b = Base.Fix1(reinterpret, Core.BFloat16)
+            x = (b(0x3f80), b(0x4000))
+            v = ((b(0x0001), b(0x0002)), (b(0x0003), b(0x0004)))
+            @test tangent(Lifted{typeof(x),2}(x, v), 1) === (b(0x0001), b(0x0003))
         end
         # Only a union of non-differentiable members splits into its members' slots.
         @test lifted_type(Val(2), Union{Int,Nothing}) ===
@@ -656,29 +661,12 @@ const NDAC_VecC64 = NDualArray{
     end
 
     @testset "lanes use the runtime primal type" begin
-        a = [1.0, 2.0]
-        values = Any[
-            [a, a],
-            (a, a),
-            (a=a,),
-            Ref(1.0),
-            LiftedTest_Aliased(a, a),
-            LiftedTest_RefContainer(Ref(1.0)),
-            Ptr{Float64}(0),
-        ]
-        @static if VERSION >= v"1.11-rc4"
-            push!(values, memoryref(a.ref.mem), memoryref(Memory{Vector{Float64}}([a, a])))
-        end
-        for p in values
-            x = randn_lifted(Val(2), Xoshiro(123), p)
-            lane = tangent(Lifted{Any,2}(p, tangent(x)), 2)
-            @test lane isa tangent_type(typeof(p))
-            @test TestUtils.has_equal_data(lane, tangent(x, 2))
-        end
         for P in (Any, Real, Float64)
             @test_throws ArgumentError tangent(Lifted{P,1}(3.0, NoDual()), 1)
+            @test_throws ArgumentError tangent(Lifted{P,1,Any}(3.0, NoDual()), 1)
         end
-        @test_throws ArgumentError tangent(Lifted{Any,1}(Ptr{Float64}(0), NoDual()), 1)
+        @test tangent(Lifted{Any,1,Any}(3, NoDual()), 1) === NoTangent()
+        @test_throws "`NoDual`" tangent(Lifted{Any,1}(Ptr{Float64}(0), NoDual()), 1)
     end
 
     @testset "lane bounds" begin

@@ -1517,12 +1517,12 @@ Forward-mode analogue of [`test_tangent`](@ref): check the `Lifted` representati
 each chunk width in `widths`. The seed factories must return a slot of type
 `lifted_type(Val(N), typeof(p))` whose primal aliases `p` and whose partials use no more
 storages than `zero_tangent(p)`. Every lane read `tangent(slot, lane)` must materialise a
-`tangent_type(typeof(p))`, and a `basis_lifted!!` seed must keep the slot's type, each lane
-reading as the width-1 seed of its direction. Those directions must be nonzero and
-distinct, with the next direction zero. Shared headers must be refused by `tangent_dim`
-and `basis_lifted!!`. A reverse tangent must round-trip through `unlift(lift(p, ẋ))`
-without gaining partial storages: a lift that fails to thread its aliasing cache gives two
-positions over one array independent partials.
+`tangent_type(typeof(p))`, also through a slot typed `Any` or by the bare type name. A
+`basis_lifted!!` seed must keep the slot's type, each lane reading as the width-1 seed of
+its direction. Those directions must be nonzero and distinct, with the next direction zero.
+Shared headers must be refused by `tangent_dim` and `basis_lifted!!`. A reverse tangent must
+round-trip through `unlift(lift(p, ẋ))` without gaining partial storages: a lift that fails
+to thread its aliasing cache gives two positions over one array independent partials.
 
 `cache_free=false` skips the cache-free factories `zero_dual`/`uninit_dual`/`randn_dual`,
 which cannot seed a self-referential primal.
@@ -1555,6 +1555,12 @@ function test_lifted(rng::AbstractRNG, p; widths=(1, 8), cache_free::Bool=true)
         end
         if N > 1 && !has_equal_data(tangent(r, 1), tangent(z, 1))
             @test !has_equal_data(tangent(r, 1), tangent(r, 2))
+        end
+        # A slot typed `Any` or by the bare type name (`Ptr`) must read as its runtime type.
+        for S in (Any, Base.typename(P).wrapper), lane in 1:N
+            @test has_equal_data(
+                tangent(Lifted{S,N}(p, tangent(r)), lane), tangent(r, lane)
+            )
         end
         if Mooncake._shares_headers(p)
             @test_throws ArgumentError Mooncake.tangent_dim(p)

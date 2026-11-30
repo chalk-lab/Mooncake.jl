@@ -26,6 +26,10 @@ end
         rng = sr(123)
         test_tangent_interface(rng, P(1.5))
         test_tangent_splitting(rng, P(1.5))
+        # `dual_type` gives a fieldless `P` one tangent per lane in a plain tuple.
+        v = (P(1), P(2))
+        @test Mooncake.tangent(Mooncake.Lifted{P,2}(P(1.5), v), 2) === P(2)
+        @test Mooncake.tangent(Mooncake.Lifted{Any,2}(P(1.5), v), 2) === P(2)
     end
 
     @testset "cache gradients ($prepare)" for prepare in (

@@ -284,7 +284,7 @@ also requires `dual_type` and the representation operations described in
 `randn_lifted` wrappers delegate seed construction to `_zero_dual_internal`,
 `_uninit_dual_internal`, and `_randn_dual_internal`, respectively. Custom seed
 construction requires those methods and the cache-free `zero_dual`, `uninit_dual`,
-and `randn_dual` entry points, together with `lift` and lane materialisation. A
+and `randn_dual` entry points, together with `lift` and a `_lane_tangent` method reading one lane. A
 `_zero_dual_internal` method for a type that owns storage must first call
 `_visit_storage(x, d)`, or the shared-header check in `tangent_dim` and
 `basis_lifted!!` cannot see that storage. Omitting `_visit_storage` disables the

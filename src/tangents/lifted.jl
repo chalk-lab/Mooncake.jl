@@ -169,15 +169,30 @@ Materialise lane `k` as a reverse-mode tangent of `primal(slot)`.
 Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes.
 """
 @inline function tangent(x::Lifted{P,N}, lane::Integer) where {P,N}
+    1 <= lane <= N || throw(BoundsError(x, lane))
     p = primal(x)
-    concrete = Lifted{typeof(p),N}(p, tangent(x))
-    typeof(concrete) === typeof(x) && throw(MethodError(tangent, (x, lane)))
-    return tangent(concrete, lane)
+    v = tangent(x)
+    # `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from `p`.
+    # Check it before retyping, whose `Ptr` check would hide the `NoDual` refusal.
+    if v isa NoDual
+        dual_type(Val(N), typeof(p)) === NoDual ||
+            _throw_noncanonical_nodual(Val(N), typeof(p))
+        return uninit_tangent(p)
+    end
+    # Leaves may read `P`, so retype from the runtime values, keeping `v` as given.
+    t = _lane_tangent(Lifted{typeof(p),N,typeof(v)}(p, v), lane)
+    t isa _NoLaneReader && throw(MethodError(tangent, (x, lane)))
+    return t
 end
-@inline function tangent(x::Lifted{P,N,NDual{T,N}}, lane::Integer) where {P,T<:IEEEFloat,N}
+# Returned, not thrown, so `tangent` reports the caller's slot rather than the retyped one.
+struct _NoLaneReader end
+_lane_tangent(::Lifted, ::Integer) = _NoLaneReader()
+@inline function _lane_tangent(
+    x::Lifted{P,N,NDual{T,N}}, lane::Integer
+) where {P,T<:IEEEFloat,N}
     return tangent(x).partials[lane]
 end
-@inline function tangent(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
+@inline function _lane_tangent(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
     v = tangent(x)
     return copyto!(similar(getfield(v, :primal)), tangent_view(v, lane))
 end
@@ -186,7 +201,7 @@ end
 end
 # A `Ref` is a mutable struct, so its reverse tangent is a
 # `MutableTangent{@NamedTuple{x::PossiblyUninitTangent{P}}}`, NOT a bare scalar.
-@inline function tangent(
+@inline function _lane_tangent(
     x::Lifted{<:Base.RefValue{P},N,<:NDualRef}, lane::Integer
 ) where {P<:FloatOrComplex,N}
     return _materialise_lane(x, lane)
@@ -194,8 +209,9 @@ end
 # `NDualMemoryRef` / `MemoryRef` / `Core.memoryref` are 1.11+; gate to avoid an
 # `UndefVarError` at precompile on 1.10.
 @static if VERSION >= v"1.11-rc4"
-    @inline function tangent(x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer) where {P,N}
-        1 <= lane <= N || throw(BoundsError(x, lane))
+    @inline function _lane_tangent(
+        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer
+    ) where {P,N}
         # A copy into a same-length `Memory` at the same offset. Block column `j` pairs with
         # slot `o - c + j`; slots the block does not cover stay zero.
         v = tangent(x)
@@ -217,25 +233,17 @@ end
     @inline _memoryref_at(mem, offset) =
         length(mem) == 0 ? Core.memoryref(mem) : Core.memoryref(mem, offset)
     # Element-wise `MemoryRef` V: project the lane through the `.mem`, then re-`memoryref`.
-    @inline function tangent(
+    @inline function _lane_tangent(
         x::Lifted{P,N,V}, lane::Integer
     ) where {P<:MemoryRef,N,V<:MemoryRef}
         return _materialise_lane(x, lane)
     end
 end
-@inline function tangent(
+@inline function _lane_tangent(
     x::Lifted{P,N,Complex{NDual{R,N}}}, lane::Integer
 ) where {P,R<:IEEEFloat,N}
     v = tangent(x)
     return Complex(real(v).partials[lane], imag(v).partials[lane])
-end
-# NoDual means no forward partial, not necessarily NoTangent in reverse (Ptr and CUDA's
-# DataRef differ). Rebuild from the primal, but refuse a noncanonical NoDual first.
-@inline function tangent(x::Lifted{P,N,NoDual}, lane::Integer) where {P,N}
-    1 <= lane <= N || throw(BoundsError(x, lane))
-    p = primal(x)
-    dual_type(Val(N), typeof(p)) === NoDual || _throw_noncanonical_nodual(Val(N), typeof(p))
-    return uninit_tangent(p)
 end
 @noinline function _throw_noncanonical_nodual(::Val{N}, ::Type{P}) where {N,P}
     throw(
@@ -248,28 +256,39 @@ end
     )
 end
 # Rebuild the container shape even when its elements have no forward partials.
-@inline function tangent(x::Lifted{P,N,<:AbstractArray{NoDual}}, lane::Integer) where {P,N}
-    1 <= lane <= N || throw(BoundsError(x, lane))
+@inline function _lane_tangent(
+    x::Lifted{P,N,<:AbstractArray{NoDual}}, lane::Integer
+) where {P,N}
     return uninit_tangent(primal(x))
 end
 # Element-wise container V: the same-shape array of each element's lane, mirroring reverse
 # `tangent_type(Array{T}) === Array{tangent_type(T)}`; undefined slots stay undefined.
-@inline function tangent(x::Lifted{P,N,V}, lane::Integer) where {P,N,V<:AbstractArray}
+@inline function _lane_tangent(x::Lifted{P,N,V}, lane::Integer) where {P,N,V<:AbstractArray}
     return _materialise_lane(x, lane)
 end
-@inline function tangent(x::Lifted{P,N,PointerDual{N}}, lane::Integer) where {P<:Ptr,N}
+@inline function _lane_tangent(
+    x::Lifted{P,N,PointerDual{N}}, lane::Integer
+) where {P<:Ptr,N}
     return bitcast(tangent_type(P), tangent(x).lanes[lane])
 end
-@inline function tangent(x::Lifted{P,N,<:ImmutableDual}, lane::Integer) where {P,N}
+@inline function _lane_tangent(x::Lifted{P,N,<:ImmutableDual}, lane::Integer) where {P,N}
     return _materialise_lane(x, lane)
 end
-@inline function tangent(x::Lifted{P,N,<:MutableDual}, lane::Integer) where {P,N}
+@inline function _lane_tangent(x::Lifted{P,N,<:MutableDual}, lane::Integer) where {P,N}
     return _materialise_lane(x, lane)
 end
-@inline function tangent(x::Lifted{P,N,<:Tuple}, lane::Integer) where {P<:Tuple,N}
+@inline function _lane_tangent(x::Lifted{P,N,<:Tuple}, lane::Integer) where {P<:Tuple,N}
     return _materialise_lane(x, lane)
 end
-@inline function tangent(x::Lifted{<:NamedTuple,N,<:NamedTuple}, lane::Integer) where {N}
+# One tangent per lane: `dual_type` gives this to a fieldless `P` such as `BFloat16`. A
+# tuple of `N` such leaves has the same V type, so a tuple `P` is read element-wise.
+@inline function _lane_tangent(x::Lifted{P,N,NTuple{N,P}}, lane::Integer) where {P,N}
+    P <: Tuple && return _materialise_lane(x, lane)
+    return tangent(x)[lane]
+end
+@inline function _lane_tangent(
+    x::Lifted{<:NamedTuple,N,<:NamedTuple}, lane::Integer
+) where {N}
     return _materialise_lane(x, lane)
 end
 
@@ -290,11 +309,9 @@ Throw an `ArgumentError` for other widths; use [`tangent`](@ref) to read their l
     )
 end
 
-@inline function _materialise_lane(x::Lifted{P,N}, lane::Integer) where {P,N}
-    1 <= lane <= N || throw(BoundsError(x, lane))
-    p = primal(x)
-    return _materialise_lane(Lifted{typeof(p),N}(p, tangent(x)), lane, IdDict{Any,Any}())
-end
+@inline _materialise_lane(x::Lifted, lane::Integer) = _materialise_lane(
+    x, lane, IdDict{Any,Any}()
+)
 
 # Materialise reverse tangent_type(P), never a writable view. Register mutable shells
 # before recursion so cycles terminate and aliased children share one reverse tangent.
