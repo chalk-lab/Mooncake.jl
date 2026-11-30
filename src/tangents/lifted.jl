@@ -403,18 +403,18 @@ function _materialise_lane(
     _register_leaf(primal(x), tangent(x, lane), cache)
 end
 @static if VERSION >= v"1.11-rc4"
-    # ... except that reverse derives an `Array`'s tangent from its `Memory`'s, so an
-    # `Array` beside its `Memory` must share one buffer, as `_derived_array_dual` seeds it.
+    # ... except that reverse derives an `Array`'s tangent from its `Memory`'s, and a 1.11
+    # `reshape`'s slice `Memory` from its owner's, so headers over one owner share its lane.
     function _materialise_lane(
         x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
-    ) where {P<:Array,N}
+    ) where {P<:Union{Array,Memory},N}
         p = primal(x)
         haskey(cache, p) && return cache[p]::tangent_type(P)
         E = eltype(P)
-        r = getfield(p, :ref)
-        mem = r.mem
+        mem = _storage_id(p isa Array ? getfield(p, :ref).mem : p)::Memory{E}
+        p === mem && return _register_leaf(p, tangent(x, lane), cache)
         buf = getfield(getfield(getfield(tangent(x), :partials_block), :parent), :ref).mem
-        # Only a `_window_block` into the `Memory`'s `N`-scaled block has one to tie.
+        # Only a `_window_block` into the owner's `N`-scaled block has one to tie.
         len = N * length(mem)
         length(buf) == len || return _register_leaf(p, tangent(x, lane), cache)
         block = Nfwd.PartialsBlock{E,2}(
@@ -422,21 +422,23 @@ end
         )
         memv = NDualArray{E,N,1,Memory{E}}(mem, block)
         tmem = _materialise_lane(Lifted{Memory{E},N}(mem, memv), lane, cache)
-        t = Base.wrap(Array, construct_ref(r, tmem), size(p))::tangent_type(P)
+        t = _structural_dual_shell(p, tmem)::tangent_type(P)
         cache[p] = t
         return t
     end
 
-    # The `MemoryRef` half: register the materialised `Memory` when the block spans it all.
+    # The `MemoryRef` half: read through its `Memory` when the block spans it all.
     function _materialise_lane(
         x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, cache::IdDict
     ) where {P<:MemoryRef,N}
         p = primal(x)
         v = tangent(x)
-        t = tangent(x, lane)
         off = Core.memoryrefoffset(p)
-        (getfield(v, :ncols) == length(p.mem) && getfield(v, :col) == off) || return t
-        return _memoryref_at(_register_leaf(p.mem, t.mem, cache), off)
+        (getfield(v, :ncols) == length(p.mem) && getfield(v, :col) == off) ||
+            return tangent(x, lane)
+        memv = NDualArray{eltype(P),N,1,typeof(p.mem)}(p.mem, Nfwd._reconstruct_block(v))
+        mem = _materialise_lane(Lifted{typeof(p.mem),N}(p.mem, memv), lane, cache)
+        return _memoryref_at(mem, off)
     end
 end
 @static if VERSION >= v"1.11-rc4"

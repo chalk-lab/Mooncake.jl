@@ -1007,9 +1007,14 @@ const NDAC_VecC64 = NDualArray{
         end
 
         # Arrays of two lengths, a `MemoryRef` and their backing `Memory`: lane reads tie
-        # each numeric `Array` and `MemoryRef` to the `Memory`, as reverse derives them.
+        # each numeric `Array` and `MemoryRef` to the `Memory`, as reverse derives them. On
+        # 1.11, a `reshape` of a grown vector holds a slice of that vector's `Memory`.
         @static if VERSION >= v"1.11-rc4"
             test_lifted(Xoshiro(123456), TestResources.make_array_and_its_buffer())
+            @testset "grown reshape $T" for T in (Float64, ComplexF64)
+                g = push!(T[1], 2)
+                test_lifted(Xoshiro(123456), (g, reshape(g, 1, 2)))
+            end
         end
 
         # Headers over one storage, not in `tangent_test_cases`: reverse checks there fail
