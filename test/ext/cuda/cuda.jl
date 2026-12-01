@@ -905,6 +905,11 @@ end
             case(_bcast_sum_sin, _rand(rng, 8, 4)),
             case(_bcast_sum_exp, _rand(rng, 8, 4)),
             case(_bcast_sum_abs2, _rand(rng, Float32, 16)),
+            # A lazy broadcast reduced without materialising it first (#1498)
+            case(
+                x -> sum(Broadcast.instantiate(Broadcast.broadcasted(*, x, x)); dims=1),
+                _rand(rng, Float32, 8, 4),
+            ),
             # sum(f, ::CuFloatArray) — Float32 variant
             case(_sum_f_sin, _rand(rng, Float32, 16)),
             # sum(f, ::CuComplexArray) — 2-wide Duals, f:ℂ→ℝ and f:ℂ→ℂ
@@ -2299,6 +2304,13 @@ end
                     z -> sum(maximum(abs, z; dims=1)),
                     (x32,),
                     (; msg=r"not yet differentiable"),
+                ),
+                (
+                    284,
+                    "maximum of a lazy broadcast",
+                    z -> maximum(Broadcast.instantiate(Broadcast.broadcasted(*, z, z))),
+                    (x32,),
+                    (; msg=r"lazy CuArray broadcast only supports"),
                 ),
                 (
                     225,

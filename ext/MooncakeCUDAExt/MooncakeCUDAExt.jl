@@ -4298,8 +4298,8 @@ function _gpu_accumulate_jvp!(dy, flat_pargs, flat_tangents, dual_out)
     return dy
 end
 
-function _gpu_reduced_jvp(out, px, dx, y, dims)
-    meta = _gpu_leaf_slot_meta(px, 0)
+function _gpu_reduced_jvp(out, px, dx, y, dims, offset=0)
+    meta = _gpu_leaf_slot_meta(px, offset)
     if meta.dof == 1
         return sum(
             Base.broadcasted((o, t) -> Nfwd._nfwd_dual_partial(o, meta.slot1) * t, out, dx);
@@ -4356,7 +4356,7 @@ function _gpu_accum_pullback!(
                 (scalar_grads::Vector{Any})[scalar_index] = oftype(pa, sum(contrib))
                 scalar_index += 1
             else
-                if !(size(pa) == size(dy_out) && _leaf_accum_broadcast!(pa, fd, contrib))
+                if !(size(pa) == size(contrib) && _leaf_accum_broadcast!(pa, fd, contrib))
                     _leaf_accum_fdata!(pa, fd, Base.Broadcast.materialize(contrib))
                 end
             end
@@ -4376,7 +4376,7 @@ function _gpu_accum_pullback!(
                 (scalar_grads::Vector{Any})[scalar_index] = oftype(pa, sum(contrib))
                 scalar_index += 1
             else
-                if !(size(pa) == size(dy_out) && _leaf_accum_broadcast!(pa, fd, contrib))
+                if !(size(pa) == size(contrib) && _leaf_accum_broadcast!(pa, fd, contrib))
                     _leaf_accum_fdata!(pa, fd, Base.Broadcast.materialize(contrib))
                 end
             end
@@ -4506,6 +4506,110 @@ end
     function rrule!!(::CoDual{typeof(copy)}, bc::CoDual{<:Broadcasted{<:CuArrayStyle}})
         return rrule!!(CoDual(Base.Broadcast.materialize, NoFData()), bc)
     end
+end
+
+# GPUArrays reduces a lazy broadcast in host code Mooncake cannot differentiate. Running
+# `f ∘ bc.f` on NDual in one kernel reduces it with no primal temporary or its fdata.
+@is_primitive MinimalCtx Tuple{typeof(mapreduce),Any,Any,Broadcasted{<:CuArrayStyle}}
+@is_primitive MinimalCtx Tuple{
+    typeof(Core.kwcall),NamedTuple,typeof(mapreduce),Any,Any,Broadcasted{<:CuArrayStyle}
+}
+
+function _check_gpu_bcast_op(op)
+    op isa Union{typeof(+),typeof(Base.add_sum)} && return nothing
+    return _throw_gpu_argument_error(
+        "Mooncake: mapreduce over a lazy CuArray broadcast only supports op=+ or " *
+        "op=Base.add_sum; got op=$op. Materialise the broadcast first, as in " *
+        "`maximum(x .* y)`, to use the CuArray rules. " *
+        _UNIMPL_MSG,
+    )
+end
+
+function _gpu_bcast_sum(f, op, bc, td, pkw)
+    _check_reduction_identity(sum, pkw)
+    _check_gpu_sum_f(f)
+    _, flat_bc, flat_pargs, flat_td = _prepare_gpu_broadcast(bc, td)
+    out = _gpu_broadcast_dual(f ∘ flat_bc.f, flat_pargs...)
+    out isa Number && (out = CuArray(fill(out)))  # a 0-dim broadcast returns a scalar
+    # An empty reduction's value or error depends on `f`, which `out` does not carry.
+    y = if isempty(out)
+        mapreduce(f, op, bc; pkw...)
+    else
+        mapreduce(Nfwd._nfwd_dual_value, op, out; pkw...)
+    end
+    return out, flat_pargs, flat_td, y
+end
+
+function frule!!(
+    ::Dual{typeof(Core.kwcall)},
+    kw::Dual{<:NamedTuple},
+    ::Dual{typeof(mapreduce)},
+    f::Dual,
+    op::Dual,
+    bc::Dual{<:Broadcasted{<:CuArrayStyle}},
+)
+    _check_gpu_bcast_op(primal(op))
+    pkw = primal(kw)
+    _check_reduction_init(tangent(kw))
+    out, flat_pargs, flat_ts, y = _gpu_bcast_sum(
+        primal(f), primal(op), primal(bc), tangent(bc), pkw
+    )
+    tangent_type(typeof(y)) === NoTangent && return Dual(y, NoTangent())
+    dims = get(pkw, :dims, :)
+    dy, offset = zero_tangent(y), 0
+    for (pa, t) in zip(flat_pargs, flat_ts)
+        t = _leaf_effective_tangent(pa, t)
+        t === nothing || (dy = dy + _gpu_reduced_jvp(out, pa, t, y, dims, offset))
+        offset += _gpu_leaf_slot_meta(pa, offset).dof
+    end
+    return Dual(y, _kw_init_jvp(dy, _kw_init_tangent(tangent(kw)), _GPUARRAYS_12))
+end
+function frule!!(
+    m::Dual{typeof(mapreduce)}, f::Dual, op::Dual, bc::Dual{<:Broadcasted{<:CuArrayStyle}}
+)
+    kw = Dual(NamedTuple(), NoTangent())
+    return frule!!(Dual(Core.kwcall, NoTangent()), kw, m, f, op, bc)
+end
+
+function rrule!!(
+    kc::CoDual{typeof(Core.kwcall)},
+    kw::CoDual{<:NamedTuple},
+    m::CoDual{typeof(mapreduce)},
+    f::CoDual,
+    op::CoDual,
+    bc::CoDual{<:Broadcasted{<:CuArrayStyle}},
+)
+    _check_gpu_bcast_op(primal(op))
+    pkw, bc_primal = primal(kw), primal(bc)
+    out, flat_pargs, flat_fdatas, y = _gpu_bcast_sum(
+        primal(f), primal(op), bc_primal, tangent(bc), pkw
+    )
+    y = zero_fcodual(y)
+    tangent_type(typeof(primal(y))) === NoTangent &&
+        return y, NoPullback(kc, kw, m, f, op, bc)
+    scalar_map, scalar_count = _gpu_collect_scalar_map(bc_primal)
+    scalar_map = iszero(scalar_count) ? nothing : scalar_map
+    kw_rdata = zero_rdata(pkw)
+    function mapreduce_bcast_pb!!(dy)
+        dy = tangent(tangent(y), dy)
+        r_bc = _gpu_accum_pullback!(
+            flat_pargs, flat_fdatas, out, dy, bc_primal, scalar_map, scalar_count
+        )
+        dkw = _kw_init_rdata(kw_rdata, dy, _GPUARRAYS_12)
+        return NoRData(), dkw, NoRData(), NoRData(), NoRData(), r_bc
+    end
+    return y, mapreduce_bcast_pb!!
+end
+function rrule!!(
+    m::CoDual{typeof(mapreduce)},
+    f::CoDual,
+    op::CoDual,
+    bc::CoDual{<:Broadcasted{<:CuArrayStyle}},
+)
+    kw = CoDual(NamedTuple(), NoFData())
+    y, pb!! = rrule!!(CoDual(Core.kwcall, NoFData()), kw, m, f, op, bc)
+    mapreduce_pb!!(dy) = (NoRData(), NoRData(), NoRData(), last(pb!!(dy)))
+    return y, mapreduce_pb!!
 end
 
 # In-place GPU broadcast: Base.Broadcast.materialize!(dest, bc) is what
