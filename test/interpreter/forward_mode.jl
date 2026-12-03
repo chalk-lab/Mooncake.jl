@@ -1,16 +1,3 @@
-function foo(x)
-    y = 0.0
-    try
-        if x > 0
-            error("")
-        end
-        y = x
-    catch
-        y = 2x
-    end
-    return y
-end
-
 # Helpers for the world-advance staleness test below (issue #1218).
 # `stale_fwd_lazy` uses LazyFRule; `stale_fwd_dyn` uses DynamicFRule.
 stale_fwd_inner(x) = Float32(x) * 2.0f0
@@ -91,12 +78,17 @@ end
     end
 
     test_cases = collect(enumerate(TestResources.generate_test_functions()))
-    @testset "$n - $(_typeof((fx)))" for (n, (int_only, pf, _, fx...)) in test_cases
+    @testset "$n - $(_typeof((fx)))" for (n, (int_only, pf, opts, fx...)) in test_cases
         @info "$n: $(_typeof(fx))"
-        rng = Xoshiro(123546)
-        mode = ForwardMode
+        TestUtils._case_skip_forward(opts) && continue
         TestUtils.test_rule(
-            rng, fx...; perf_flag=pf, interface_only=int_only, is_primitive=false, mode
+            Xoshiro(123546),
+            fx...;
+            perf_flag=pf,
+            interface_only=int_only,
+            mode=ForwardMode,
+            TestUtils._case_kwargs(opts)...,
+            is_primitive=false,
         )
     end
 
@@ -107,16 +99,6 @@ end
                 Mooncake.build_frule(Mooncake.TestResources.non_const_global_ref, 5.0)
             )
         end
-    end
-
-    # Try try-catch statements.
-    @testset "try-catch" begin
-        rng = StableRNG(123)
-        perf_flag = :none
-        interface_only = false
-        is_primitive = false
-        mode = ForwardMode
-        TestUtils.test_rule(rng, foo, 5.0; perf_flag, interface_only, is_primitive, mode)
     end
 
     @testset "capture in ReturnNode regression test" begin

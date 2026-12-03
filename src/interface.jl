@@ -227,25 +227,24 @@ function __create_coduals(args)
 end
 
 """
-    value_and_derivative!!(rule, f::Dual, x::Dual...)
+    value_and_derivative!!(rule, f::Lifted, x::Lifted...)
     value_and_derivative!!(rule, (f, df), (x, dx), ...)
 
 Run a forward rule directly, without first constructing a `ForwardCache`.
 
-The `Dual` interface returns the rule output directly. The tuple interface returns
-`(y, dy)` using the rule's native tangent representation. Specialized rule types may
-add chunked `NTangent` support on top of this entrypoint.
+The `Lifted` interface returns the rule output directly. The tuple interface returns
+`(y, dy)` using the rule's native tangent representation.
 """
 @inline function value_and_derivative!!(rule::R) where {R}
     throw(
         ArgumentError(
             "`value_and_derivative!!(rule, ...)` expects at least the function input, " *
-            "either as `f::Dual` or `(f, df)`.",
+            "either as `f::Lifted` or `(f, df)`.",
         ),
     )
 end
 
-@inline function value_and_derivative!!(rule::R, fx::Vararg{Dual,N}) where {R,N}
+@inline function value_and_derivative!!(rule::R, fx::Vararg{Lifted,N}) where {R,N}
     return __call_rule(rule, fx)
 end
 

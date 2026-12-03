@@ -59,6 +59,7 @@ The overall target is: correct by construction where possible, aggressively test
 
 - `frule!!` takes and returns `Lifted{P,N,V}` slots carrying `N` tangent lanes, where `V = dual_type(Val(N), P)`: `NDual` for IEEE floats, `NDualArray` (primal plus an element-major partials block) for numeric arrays, and field-wise recursion for structs and tuples. Return the canonical `V`, using `zero_lifted(Val(N), y)` for a zero derivative; use `lift`/`unlift` at the width-one boundary. Details: `docs/src/developer_documentation/forwards_mode_design.md`.
 - Every entry point that chooses storage from an element type goes through `_storage_kind`; only concrete `FloatOrComplex` elements get numeric storage.
+- `test_rule` checks forward rules at widths 1 and 8, comparing each width-8 lane of the output and of every argument against a width-one run seeded with that lane. Values of a shape the comparison does not support are recorded as skipped; such an argument is zero-seeded for a second call so the rest can still be compared, and any value that call cannot compare is recorded as skipped too.
 
 ## Consistency
 
@@ -71,7 +72,7 @@ The overall target is: correct by construction where possible, aggressively test
 - Prefer constructing a minimal working example (MWE) first, then running the smallest focused test group that validates the fix, and only then broader test groups if needed.
 - Before adding a new test or test helper, check whether the behaviour is already covered; prefer extending an existing case over introducing a new one, make multiple pruning passes, and keep additions minimal.
 - Use the canonical test utilities: `Mooncake.TestUtils.test_rule` for new differentiation rules; `TestUtils.test_tangent_splitting` on a concrete value (add constructors to `src/test_resources.jl`) for tangent/fdata/rdata correctness rather than direct `@test tangent_type(...)` assertions; `TestUtils.test_data` for custom tangent type implementations.
-- For custom forward representations, run `test_lifted` alongside `test_data`; use `cache_free=false` for cyclic values.
+- For custom forward representations, run `test_lifted` alongside `test_data`; use `cache_free=false` for cyclic values. For deliberately refused rule inputs, use `test_rule_throws` or the test case's `throws` expectation to check the error.
 - Do not disable tests or weaken performance assertions just to get CI green; if that appears necessary, stop and ask for confirmation first.
 - Ensure supported primal types and their tangent types are exercised against the relevant rules for compatibility and composability.
 - Mooncake has a debug mode which is useful for testing malformed rules and diagnosing rule failures; see `docs/src/utilities/debug_mode.md`.
