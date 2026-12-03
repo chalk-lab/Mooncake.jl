@@ -53,6 +53,16 @@ zero_tester_forward_only(x) = 0
 zero_tester_reverse_only(x) = 0
 @zero_derivative MinimalCtx Tuple{typeof(zero_tester_reverse_only),Float64} ReverseMode
 
+# A primitive with a type-valued (DataType) argument; see the regression test below.
+datatype_arg_zero_tester(::DataType) = 0
+@zero_derivative MinimalCtx Tuple{typeof(datatype_arg_zero_tester),DataType}
+
+# Widen the kind bound even when a `where` bound names it; leave S unchanged.
+datatype_arg_zero_tester_param(::DataType, ::S) where {S<:Union{Real,DataType}} = 0
+@zero_derivative MinimalCtx Tuple{
+    typeof(datatype_arg_zero_tester_param),DataType,S
+} where {S<:Union{Real,DataType}}
+
 # Test case with isbits data.
 
 bleh(x::Float64, y::Int) = x * y
@@ -107,6 +117,33 @@ function CRC.rrule(::typeof(test_nothing))
 end
 
 @from_chainrules DefaultCtx Tuple{typeof(test_nothing)} false
+
+# Unlike `nothing`, a float with a CRC.NoTangent result still needs a differentiable V
+# at both width 1 (`lift`) and wider widths (`_lift_from_lanes`).
+test_nondiff_float(x::Float64) = floor(x)
+
+CRC.frule((_, _), ::typeof(test_nondiff_float), x::Float64) = (floor(x), CRC.NoTangent())
+
+function CRC.rrule(::typeof(test_nondiff_float), x::Float64)
+    test_nondiff_float_pb(::Float64) = (CRC.NoTangent(), CRC.NoTangent())
+    return floor(x), test_nondiff_float_pb
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_nondiff_float),Float64} false
+
+# The array counterpart: `NoTangent` must give zero partials, not an unwritten block.
+test_nondiff_float_array(x::Vector{Float64}) = round.(x)
+
+function CRC.frule((_, _), ::typeof(test_nondiff_float_array), x::Vector{Float64})
+    return round.(x), CRC.NoTangent()
+end
+
+function CRC.rrule(::typeof(test_nondiff_float_array), x::Vector{Float64})
+    test_nondiff_float_array_pb(_) = (CRC.NoTangent(), CRC.NoTangent())
+    return round.(x), test_nondiff_float_array_pb
+end
+
+@from_chainrules DefaultCtx Tuple{typeof(test_nondiff_float_array),Vector{Float64}} false
 
 # Test case in which ChainRulesCore returns a tangent which is of the "wrong" type from the
 # perspective of Mooncake.jl. In this instance, some kind of error should be thrown, rather
@@ -248,6 +285,23 @@ end
             perf_flag=:stability_and_allocs,
         )
 
+        @testset "type-valued (DataType) argument" begin
+            # The existential must dispatch without inferring `unreachable` (Base.padding
+            # on Julia 1.12); Lifted invariance requires widening the kind bound to Type.
+            existential = Mooncake.Lifted{Type{_A},1,Mooncake.NoDual} where {_A}
+            s_slot = Mooncake.Lifted{Float64,1,Mooncake.Nfwd.NDual{Float64,1}}
+            # With `where`, widen DataType but keep S direct: calls involving static
+            # parameters are invalid in signature type positions.
+            f_param = ToolsForRulesResources.datatype_arg_zero_tester_param
+            for (f, slots) in (
+                (ToolsForRulesResources.datatype_arg_zero_tester, (existential,)),
+                (f_param, (existential, s_slot)),
+            )
+                f_slot = Mooncake.Lifted{typeof(f),1,Mooncake.NoDual}
+                @test hasmethod(Mooncake.frule!!, Tuple{f_slot,slots...})
+            end
+        end
+
         @test_throws(
             r"@zero_derivative: `Vararg` may only appear as the last element of",
             Mooncake.@zero_derivative MinimalCtx Tuple{Vararg,typeof(zero_tester)}
@@ -316,6 +370,8 @@ end
             (ToolsForRulesResources.test_sum, ones(5)),
             (ToolsForRulesResources.test_scale, 5.0, randn(3)),
             (ToolsForRulesResources.test_nothing,),
+            (ToolsForRulesResources.test_nondiff_float, 3.7),
+            (ToolsForRulesResources.test_nondiff_float_array, randn(3)),
             (Core.kwcall, (y=true,), ToolsForRulesResources.test_kwargs, 5.0),
             (Core.kwcall, (y=false,), ToolsForRulesResources.test_kwargs, 5.0),
             (ToolsForRulesResources.test_kwargs, 5.0),
@@ -327,6 +383,16 @@ end
             test_rule(
                 sr(1), fargs...; perf_flag=:stability, is_primitive=true, mode=ReverseMode
             )
+        end
+        @testset "NoTangent array result has zero partials" begin
+            # Finite differences cannot see small garbage, so check the partials exactly.
+            g, x = ToolsForRulesResources.test_nondiff_float_array, collect(1.0:64.0)
+            for w in (1, 2)
+                y = Mooncake.frule!!(
+                    Mooncake.zero_lifted(Val(w), g), Mooncake.zero_lifted(Val(w), x)
+                )
+                @test all(k -> all(iszero, tangent(y, k)), 1:w)
+            end
         end
         @testset "bad rdata" begin
             f = ToolsForRulesResources.test_bad_rdata
@@ -365,7 +431,7 @@ end
                 mode=ReverseMode,
             )
             frule_sig = Tuple{
-                Dual{typeof(ToolsForRulesResources.rev_only_chainrules)},Dual{Float64}
+                Lifted{typeof(ToolsForRulesResources.rev_only_chainrules)},Lifted{Float64}
             }
             @test !hasmethod(Mooncake.frule!!, frule_sig)
         end
@@ -382,6 +448,31 @@ end
                 err = @test_throws LoadError eval(expr)
                 @test err.value.error isa ArgumentError
             end
+        end
+
+        @testset "@from_chainrules width>1 unsupported result errors loudly" begin
+            # NamedTuple works via width-1 `lift` but needs a clear wider-width error.
+            @test_throws ArgumentError Mooncake._lift_from_lanes(
+                (a=1.0, b=2.0), ((a=0.1, b=0.2), (a=0.3, b=0.4))
+            )
+            # Conflicting lanes for one storage raise, as `lift` does at width 1.
+            y = [2.0]
+            @test_throws "conflicting tangents" Mooncake._lift_from_lanes(
+                (y, y), (([1.0], [2.0]), ([1.0], [2.0]))
+            )
+            for wrap in (identity, tuple, Ref), order in (identity, reverse)
+                p = order((wrap(y), y))
+                lane = order((NoTangent(), [1.0]))
+                @test_throws "conflicting tangents" Mooncake._lift_from_lanes(
+                    p, (lane, lane)
+                )
+                lane = order((NoTangent(), [0.0]))
+                z = Mooncake._lift_from_lanes(p, (lane, lane))
+                @test has_equal_data(tangent(z, 1), zero_tangent(p))
+            end
+            # A float's `NoTangent` lane beside an array is zero, not a conflict.
+            lanes = ((NoTangent(), [1.0]), (NoTangent(), [3.0]))
+            @test tangent(Mooncake._lift_from_lanes((1.0, [2.0]), lanes), 2) == (0.0, [3.0])
         end
 
         @testset "increment_and_get_rdata!(f, r, t) specialized dispatches" begin

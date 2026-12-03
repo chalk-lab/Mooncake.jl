@@ -546,7 +546,7 @@ Utility for copying AD-related data structures (e.g. rules, caches, and other in
 
 Currently, `_copy` has the following behaviours for specific types:
 
-- `CoDual`, `Dual` types → no copying needed  
+- `CoDual`, `Lifted` types → no copying needed
 - `Stack` types → create a new empty instance  
 - Composite types (e.g. `Tuple`, `NamedTuple`) → recursively copy elements  
 - Misty closure → construct a new Misty closure with deep copy of captured data  

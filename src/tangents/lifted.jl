@@ -76,9 +76,12 @@ Forward-mode slot holding a primal of type `P` and its width-`N` forward represe
 - `primal::P`: the user's primal value; a mutable primal is aliased, not copied. Where `rep`
   holds the primal itself (`NDualArray`, `NDualMemoryRef`), the constructor takes it from
   `rep`, so the two cannot disagree.
-- `rep::V`: the forward representation. A caller of `Lifted{P, N, V}` must ensure that `V` is
-  `dual_type(Val(N), P)` when that is concrete, and a subtype of it otherwise. Only a `Ptr`
-  slot is checked: its `rep` must be a `PointerDual{N}`.
+- `rep::V`: the forward representation. A caller of `Lifted{P, N, V}` must ensure that
+  `V === dual_type(Val(N), typeof(primal))`; `verify_lifted_type` and debug mode check this.
+
+The constructor refuses an abstract `P` that is not a subtype of `Type`, and a `Ptr` slot
+whose `rep` is not a `PointerDual{N}`. Abstract `Lifted` types annotate IR slots only; a
+value is never one.
 
 Rules dispatch on `Lifted{P, N}` and read a slot with `primal`, `tangent` and, for lane `k`,
 `tangent(slot, k)`. They build outputs with `Lifted{P, N}(primal, rep)`, which infers `V`;
@@ -89,8 +92,16 @@ Width `N == 1` is ordinary forward mode; `N >= 2` is chunked forward mode.
 struct Lifted{P,N,V}
     primal::P
     rep::V
-    # Inner, so every construction path takes the `Ptr` check and `_slot_primal`.
+    # Inner, so every construction path takes the `P` and `Ptr` checks and `_slot_primal`.
+    # Unchecked `V`: a `PiNode` misreads a hand-built noncanonical one; debug mode flags it.
     function Lifted{P,N,V}(primal, rep) where {P,N,V}
+        # Concrete `P` fixes the layout: a `PiNode` reinterprets a `Lifted{Real}` slot as
+        # `Lifted{Float64}` without converting it. `Type{X}` and `DataType` are both boxed.
+        isconcretetype(P) ||
+            P <: Type ||
+            throw(
+                ArgumentError("A `Lifted` slot's primal type must be concrete; got `$P`.")
+            )
         P <: Ptr &&
             !(rep isa PointerDual{N}) &&
             throw(
@@ -100,6 +111,26 @@ struct Lifted{P,N,V}
             )
         return new{P,N,V}(_slot_primal(primal, rep), rep)
     end
+end
+
+# Refreshes only a length change, so a rule given a structural constant mutated between
+# calls at unchanged length sees its build-time forward value.
+@inline function _refresh_constants!(xs)
+    foreach(x -> length(primal(x)) == length(tangent(x)) || _refresh_constant!(x), xs)
+    return nothing
+end
+# Constants have zero seeds; one cache preserves aliases and cycles.
+@noinline function _refresh_constant!(x::Lifted{<:Vector,N,<:Vector}) where {N}
+    p, v = primal(x), tangent(x)
+    resize!(v, length(p))
+    cache = IdDict{Any,Any}()
+    key = _structural_key(p)
+    cache[key] = v
+    cache[_header_key(p, key)] = v
+    for i in eachindex(p)
+        isassigned(p, i) && (v[i] = _zero_dual_internal(Val(N), p[i], cache))
+    end
+    return nothing
 end
 
 # NDualArray / NDualMemoryRef name their primal storage; take the slot's primal from there.
@@ -147,11 +178,16 @@ end
 primal(d::Lifted) = d.primal
 tangent(d::Lifted) = d.rep
 
-function verify_lifted_type(::Lifted{P,N,V}) where {P,N,V}
-    !isconcretetype(P) || V === dual_type(Val(N), P)
+# Extract the primal condition from a transformed branch.
+_primal(x::Lifted) = primal(x)
+
+function verify_lifted_type(x::Lifted{P,N,V}) where {P,N,V}
+    return V === dual_type(Val(N), typeof(primal(x)))
 end
 
 extract(d::Lifted) = (primal(d), tangent(d))
+
+_copy(d::Lifted) = d
 
 function Base.:(==)(a::Lifted, b::Lifted)
     return primal(a) == primal(b) && tangent(a) == tangent(b)
@@ -173,7 +209,6 @@ Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes.
     p = primal(x)
     v = tangent(x)
     # `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from `p`.
-    # Check it before retyping, whose `Ptr` check would hide the `NoDual` refusal.
     if v isa NoDual
         dual_type(Val(N), typeof(p)) === NoDual ||
             _throw_noncanonical_nodual(Val(N), typeof(p))
@@ -1825,10 +1860,9 @@ for (factory, internal) in (
     rng_args = factory === :randn_lifted ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_lifted ? (:rng,) : ()
     @eval @inline function $factory(w::Val{N}, $(rng_args...), x::P) where {N,P}
-        return Lifted{P,N}(
-            x,
-            $internal(w, $(rng_vals...), x, isbitstype(P) ? NoCache() : IdDict{Any,Any}()),
-        )
+        # A forward value that cannot hold storage needs no cache; building one allocates.
+        d = isbitstype(dual_type(w, P)) ? NoCache() : IdDict{Any,Any}()
+        return Lifted{P,N}(x, $internal(w, $(rng_vals...), x, d))
     end
     @eval @doc """
             zero_lifted(Val(N), x)
