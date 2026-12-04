@@ -61,6 +61,18 @@ function build_frule(
     silence_debug_messages=true,
     skip_world_age_check=false,
 ) where {C}
+    return @lock MOONCAKE_INFERENCE_LOCK _build_frule(
+        interp, sig_or_mi; debug_mode, silence_debug_messages, skip_world_age_check
+    )
+end
+
+function _build_frule(
+    interp::MooncakeInterpreter{C},
+    sig_or_mi;
+    debug_mode=false,
+    silence_debug_messages=true,
+    skip_world_age_check=false,
+) where {C}
     @nospecialize sig_or_mi
 
     # To avoid segfaults, ensure that we bail out if the interpreter's world age is greater
@@ -164,17 +176,17 @@ struct DualInfo
     debug_mode::Bool
 end
 
-function generate_dual_ir(
+function generate_dual_ir(args...; kwargs...)
+    return @lock MOONCAKE_INFERENCE_LOCK _generate_dual_ir(args...; kwargs...)
+end
+
+function _generate_dual_ir(
     interp::MooncakeInterpreter,
     sig_or_mi;
     debug_mode=false,
     do_inline=true,
     do_optimize=true,
 )
-    # Reset id count. This ensures that the IDs generated are the same each time this
-    # function runs.
-    seed_id!()
-
     # Grab code associated to the primal.
     primal_ir, _ = lookup_ir(interp, sig_or_mi)
     check_scopedvalue_entry(primal_ir)
@@ -558,30 +570,57 @@ function frule_type(
     return debug_mode ? DebugFRule{Tderived_rule} : Tderived_rule
 end
 
+struct DynamicRulePool
+    template::Any
+    available::Vector{Any}
+end
+
 struct DynamicFRule{V}
     cache::V
+    lock::ReentrantLock
     debug_mode::Bool
     world::UInt
 end
 
 function DynamicFRule(debug_mode::Bool, world::UInt)
-    return DynamicFRule(Dict{Any,Any}(), debug_mode, world)
+    return DynamicFRule(Dict{Any,Any}(), ReentrantLock(), debug_mode, world)
 end
 
-_copy(x::P) where {P<:DynamicFRule} = P(Dict{Any,Any}(), x.debug_mode, x.world)
+_copy(x::DynamicFRule) = DynamicFRule(x.debug_mode, x.world)
 
 function (dynamic_rule::DynamicFRule)(args::Vararg{Dual,N}) where {N}
-    # `Base._stable_typeof` must be used here, rather than `typeof` or `Mooncake._typeof`.
-    # See DynamicDerivedRule for details, the same reasoning applies.
+    # Use stable types so type-valued arguments retain their dispatch identity.
     sig = Tuple{map(Base._stable_typeof ∘ primal, args)...}
-    rule = get(dynamic_rule.cache, sig, nothing)
-    if rule === nothing
-        # Build at this rule's creation world, not the current one; see _build_rule! (#1218)
-        interp = get_interpreter(ForwardMode, dynamic_rule.world)
-        rule = build_frule(
-            interp, sig; debug_mode=dynamic_rule.debug_mode, skip_world_age_check=true
-        )
-        dynamic_rule.cache[sig] = rule
+    entry = @lock dynamic_rule.lock get(dynamic_rule.cache, sig, nothing)
+    if entry === nothing
+        entry = lock(MOONCAKE_INFERENCE_LOCK) do
+            cached = @lock dynamic_rule.lock get(dynamic_rule.cache, sig, nothing)
+            if cached === nothing
+                interp = get_interpreter(ForwardMode, dynamic_rule.world)
+                template = build_frule(
+                    interp,
+                    sig;
+                    debug_mode=dynamic_rule.debug_mode,
+                    skip_world_age_check=true,
+                )
+                cached = DynamicRulePool(template, Any[])
+                @lock dynamic_rule.lock dynamic_rule.cache[sig] = cached
+            end
+            return cached
+        end
     end
-    return __call_rule(rule, args)
+    entry.template === frule!! && return __call_rule(frule!!, args)
+    rule = @lock dynamic_rule.lock if isempty(entry.available)
+        nothing
+    else
+        pop!(entry.available)
+    end
+    rule === nothing && (rule = _copy_dynamic_rule(entry.template))
+    output = __call_rule(rule, args)
+    @lock dynamic_rule.lock push!(entry.available, rule)
+    return output
 end
+
+_copy_dynamic_rule(rule) = deepcopy(rule)
+_copy_dynamic_rule(rule::DerivedFRule) = _copy(rule)
+_copy_dynamic_rule(rule::DebugFRule) = DebugFRule(_copy_dynamic_rule(rule.rule))

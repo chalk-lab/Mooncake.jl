@@ -1029,13 +1029,4 @@ end
         @test Mooncake.is_reachable_return_node(ReturnNode()) == false
         @test Mooncake.is_reachable_return_node(IDGotoNode(ID())) == false
     end
-    @testset "seed_id!" begin
-        # Reseeding restores determinism: IDs created after each reset match (same thread).
-        Mooncake.seed_id!()
-        a = ID()
-        Mooncake.seed_id!()
-        b = ID()
-        @test a == b
-        @test a.id == 0
-    end
 end

@@ -57,6 +57,8 @@ include("front_matter.jl")
         include("developer_tools.jl")
         include("skill_utils.jl")
         include("test_utils.jl")
+    elseif test_group == "thread_safety"
+        include(joinpath("interpreter", "thread_safety.jl"))
     elseif test_group == "Nfwd"
         include(joinpath("nfwd", "nfwd.jl"))
         include(joinpath("nfwd", "nfwdmooncake.jl"))

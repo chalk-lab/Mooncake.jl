@@ -352,6 +352,10 @@ interpreter if one already exists for the current world age, otherwise creates a
 This should be prefered over constructing a `MooncakeInterpreter` directly.
 """
 function get_interpreter(mode::Type{<:Mode})
+    return @lock MOONCAKE_INFERENCE_LOCK _get_interpreter(mode)
+end
+
+function _get_interpreter(mode::Type{<:Mode})
     if GLOBAL_INTERPRETERS[mode].world != Base.get_world_counter()
         GLOBAL_INTERPRETERS[mode] = MooncakeInterpreter(DefaultCtx, mode)
     end
@@ -388,6 +392,10 @@ After clearing, Mooncake re-derives rules from scratch on the next use. Only Jul
 is held permanently by the Julia runtime.
 """
 function empty_mooncake_caches!()
+    return @lock MOONCAKE_INFERENCE_LOCK _empty_mooncake_caches!()
+end
+
+function _empty_mooncake_caches!()
     for interp in values(GLOBAL_INTERPRETERS)
         empty!(interp.oc_cache)
         empty!(interp.code_cache)
