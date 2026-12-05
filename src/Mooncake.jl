@@ -195,6 +195,7 @@ include(joinpath("tangents", "fwds_rvs_data.jl"))
 include(joinpath("tangents", "codual.jl"))
 include("debug_mode.jl")
 include("stack.jl")
+const MOONCAKE_INFERENCE_LOCK = ReentrantLock()
 
 @unstable begin
 include(joinpath("interpreter", "contexts.jl"))

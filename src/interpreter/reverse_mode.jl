@@ -1571,7 +1571,9 @@ function make_ad_stmts!(stmt::Expr, line::ID, info::ADInfo)
 
         # If the type of the pullback is a singleton type, then there is no need to store it
         # in the shared data, it can be interpolated directly into the generated IR.
-        T_pb!! = pullback_type(_typeof(rule), arg_types)
+        # Forward-over-reverse uses a different pooled pullback for dynamic rules.
+        T_pb!! =
+            raw_rule isa DynamicDerivedRule ? Any : pullback_type(_typeof(rule), arg_types)
 
         #
         # Write forwards-pass. These statements are written out manually, as writing them
@@ -1985,8 +1987,9 @@ Helper method: equivalent to extracting the signature from `args` and calling
 `build_rrule(sig; kwargs...)`.
 """
 function build_rrule(args...; kwargs...)
-    interp = get_interpreter(ReverseMode)
-    return build_rrule(interp, _typeof(TestUtils.__get_primals(args)); kwargs...)
+    return @lock MOONCAKE_INFERENCE_LOCK build_rrule(
+        get_interpreter(ReverseMode), _typeof(TestUtils.__get_primals(args)); kwargs...
+    )
 end
 
 """
@@ -1996,10 +1999,10 @@ Helper method: Equivalent to
 `build_rrule(Mooncake.get_interpreter(ReverseMode), sig; kwargs...)`.
 """
 function build_rrule(sig::Type{<:Tuple}; kwargs...)
-    return build_rrule(get_interpreter(ReverseMode), sig; kwargs...)
+    return @lock MOONCAKE_INFERENCE_LOCK build_rrule(
+        get_interpreter(ReverseMode), sig; kwargs...
+    )
 end
-
-const MOONCAKE_INFERENCE_LOCK = ReentrantLock()
 
 struct DerivedRuleInfo
     primal_ir::IRCode
@@ -2025,6 +2028,18 @@ the current world (e.g. when a Lazy/Dynamic rule rebuilds at its stored predicti
 issue #1218).
 """
 function build_rrule(
+    interp::MooncakeInterpreter{C},
+    sig_or_mi;
+    debug_mode=false,
+    silence_debug_messages=true,
+    skip_world_age_check=false,
+) where {C}
+    return @lock MOONCAKE_INFERENCE_LOCK _build_rrule(
+        interp, sig_or_mi; debug_mode, silence_debug_messages, skip_world_age_check
+    )
+end
+
+function _build_rrule(
     interp::MooncakeInterpreter{C},
     sig_or_mi;
     debug_mode=false,
@@ -2075,6 +2090,15 @@ function build_rrule_checks(
 end
 
 function build_derived_rrule(
+    interp::MooncakeInterpreter{C}, sig_or_mi, sig, debug_mode::Bool
+) where {C}
+    @nospecialize sig_or_mi sig
+    return with_build_ids() do
+        _build_derived_rrule(interp, sig_or_mi, sig, debug_mode)
+    end
+end
+
+function _build_derived_rrule(
     interp::MooncakeInterpreter{C}, sig_or_mi, sig, debug_mode::Bool
 ) where {C}
     @nospecialize sig_or_mi sig
@@ -2133,7 +2157,11 @@ end
     )
 Used by `build_rrule`, and the various debugging tools: primal_ir, fwds_ir, adjoint_ir.
 """
-function generate_ir(
+function generate_ir(args...; kwargs...)
+    return with_build_ids(() -> _generate_ir(args...; kwargs...))
+end
+
+function _generate_ir(
     interp::MooncakeInterpreter,
     sig_or_mi;
     debug_mode=false,
@@ -2141,10 +2169,6 @@ function generate_ir(
     do_optimize=true,
     noinline_primitive_rules=false,
 )
-    # Reset id count. This ensures that the IDs generated are the same each time this
-    # function runs.
-    seed_id!()
-
     # Grab code associated to the primal.
     ir, _ = lookup_ir(interp, sig_or_mi)
     check_scopedvalue_entry(ir)
@@ -2778,35 +2802,69 @@ This is used to implement dynamic dispatch.
 """
 struct DynamicDerivedRule{V}
     cache::V
+    lock::ReentrantLock
     debug_mode::Bool
     world::UInt
 end
 
 function DynamicDerivedRule(debug_mode::Bool, world::UInt)
-    return DynamicDerivedRule(Dict{Any,Any}(), debug_mode, world)
+    return DynamicDerivedRule(Dict{Any,Any}(), ReentrantLock(), debug_mode, world)
 end
 
-_copy(x::P) where {P<:DynamicDerivedRule} = P(Dict{Any,Any}(), x.debug_mode, x.world)
+_copy(x::DynamicDerivedRule) = DynamicDerivedRule(x.debug_mode, x.world)
+_copy_dynamic_rule(rule::DerivedRule) = _copy(rule)
+_copy_dynamic_rule(rule::DebugRRule) = DebugRRule(_copy_dynamic_rule(rule.rule))
+
+tangent_type(::Type{<:DynamicDerivedRule}) = NoTangent
+
+struct PooledPullback{P,R}
+    pullback::P
+    rule::R
+    pool::DynamicRulePool
+    lock::ReentrantLock
+    used::Threads.Atomic{Bool}
+end
+
+tangent_type(::Type{<:PooledPullback}) = NoTangent
+
+function (pullback::PooledPullback)(args...)
+    Threads.atomic_cas!(pullback.used, false, true) && error("Pullback already called")
+    result = pullback.pullback(args...)
+    @lock pullback.lock push!(pullback.pool.available, pullback.rule)
+    return result
+end
 
 function (dynamic_rule::DynamicDerivedRule)(args::Vararg{Any,N}) where {N}
-
-    # `Base._stable_typeof` is used here, rather than `typeof` or `Mooncake._typeof`. Its
-    # precise behaviour (equivalent to `typeof` for everything except `Type`s, for which it
-    # returns `Type{P}` rather than `typeof(P)`) is needed to ensure that this signature
-    # matches the types that `rule` sees when `rule(args...)` is called below. If you get
-    # this wrong, an assertion is violated, causing a hard-to-debug error (see issue 660).
+    # Use stable types so type-valued arguments retain their dispatch identity.
     sig = Tuple{map(Base._stable_typeof ∘ primal, args)...}
-
-    rule = get(dynamic_rule.cache, sig, nothing)
-    if rule === nothing
-        # Build at this rule's creation world, not the current one; see _build_rule! and #1218.
-        interp = get_interpreter(ReverseMode, dynamic_rule.world)
-        rule = build_rrule(
-            interp, sig; debug_mode=dynamic_rule.debug_mode, skip_world_age_check=true
-        )
-        dynamic_rule.cache[sig] = rule
+    entry = @lock dynamic_rule.lock get(dynamic_rule.cache, sig, nothing)
+    if entry === nothing
+        entry = lock(MOONCAKE_INFERENCE_LOCK) do
+            cached = @lock dynamic_rule.lock get(dynamic_rule.cache, sig, nothing)
+            if cached === nothing
+                interp = get_interpreter(ReverseMode, dynamic_rule.world)
+                template = build_rrule(
+                    interp,
+                    sig;
+                    debug_mode=dynamic_rule.debug_mode,
+                    skip_world_age_check=true,
+                )
+                cached = DynamicRulePool(template, Any[])
+                @lock dynamic_rule.lock dynamic_rule.cache[sig] = cached
+            end
+            return cached
+        end
     end
-    return __call_rule(rule, args)
+    entry.template === rrule!! && return __call_rule(rrule!!, args)
+    rule = @lock dynamic_rule.lock if isempty(entry.available)
+        nothing
+    else
+        pop!(entry.available)
+    end
+    rule === nothing && (rule = _copy_dynamic_rule(entry.template))
+    result, pullback = __call_rule(rule, args)
+    return result,
+    PooledPullback(pullback, rule, entry, dynamic_rule.lock, Threads.Atomic{Bool}(false))
 end
 
 """

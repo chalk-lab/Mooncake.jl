@@ -4,40 +4,41 @@
 # this one.
 #
 
-const _id_count::Dict{Int,Int32} = Dict{Int,Int32}()
+const _id_count = Threads.Atomic{Int64}(0)
+const _build_id_key = gensym(:mooncake_build_ids)
+
+function with_build_ids(f::F) where {F}
+    return lock(MOONCAKE_INFERENCE_LOCK) do
+        task_local_storage(f, _build_id_key, Ref(Int64(-1)))
+    end
+end
 
 """
     ID()
 
-An `ID` (read: unique name) is just a wrapper around an `Int32`. Uniqueness is ensured via a
-global counter, which is incremented each time that an `ID` is created.
-
-This counter can be reset using `seed_id!` if you need to ensure deterministic `ID`s are
-produced, in the same way that seed for random number generators can be set.
+An `ID` wraps an `Int32`. Builds use task-local negative IDs.
+Other operations use a global counter. Both counters fail on exhaustion.
 """
 struct ID
     id::Int32
     function ID()
-        current_thread_id = Threads.threadid()
-        id_count = get(_id_count, current_thread_id, Int32(0))
-        _id_count[current_thread_id] = id_count + Int32(1)
-        return new(id_count)
+        counter = get(task_local_storage(), _build_id_key, nothing)
+        id = if counter === nothing
+            Threads.atomic_add!(_id_count, Int64(1))
+        else
+            current = counter[]
+            counter[] -= 1
+            current
+        end
+        typemin(Int32) <= id <= typemax(Int32) || error("ID counter exhausted")
+        return new(Int32(id))
     end
 end
 
 Base.copy(id::ID) = id
 
-"""
-    seed_id!()
-
-Set the global counter used to ensure ID uniqueness to 0. This is useful when you want to
-ensure determinism between two runs of the same function which makes use of `ID`s.
-
-This is akin to setting the random seed associated to a random number generator globally.
-"""
-function seed_id!()
-    return global _id_count[Threads.threadid()] = 0
-end
+"""Reset the global ID counter for single-threaded tests. Discard live IDs first."""
+seed_id!() = (_id_count[] = Int64(0))
 
 """
     const InstVector = Vector{NewInstruction}

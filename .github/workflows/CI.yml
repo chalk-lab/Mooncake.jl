@@ -27,6 +27,7 @@ jobs:
       matrix:
         test_group: [
           'basic',
+          'thread_safety',
           'Nfwd',
           'rules/avoiding_non_differentiable_code',
           'rules/blas_Float64',
@@ -75,6 +76,7 @@ jobs:
       - uses: julia-actions/julia-runtest@v1
         env:
           TEST_GROUP: ${{ matrix.test_group }}
+          JULIA_NUM_THREADS: ${{ matrix.test_group == 'thread_safety' && '4' || '1' }}
       - uses: julia-actions/julia-processcoverage@v1
       - uses: codecov/codecov-action@v7
         with:
