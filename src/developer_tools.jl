@@ -28,7 +28,7 @@ true
 ```
 """
 function primal_ir(interp::MooncakeInterpreter, sig::Type{<:Tuple}; normalize=true)::IRCode
-    return @lock MOONCAKE_INFERENCE_LOCK _primal_ir(interp, sig; normalize)
+    return with_build_ids(() -> _primal_ir(interp, sig; normalize))
 end
 
 function _primal_ir(interp::MooncakeInterpreter, sig::Type{<:Tuple}; normalize=true)::IRCode

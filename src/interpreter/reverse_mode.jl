@@ -1571,7 +1571,9 @@ function make_ad_stmts!(stmt::Expr, line::ID, info::ADInfo)
 
         # If the type of the pullback is a singleton type, then there is no need to store it
         # in the shared data, it can be interpolated directly into the generated IR.
-        T_pb!! = pullback_type(_typeof(rule), arg_types)
+        # Forward-over-reverse uses a different pooled pullback for dynamic rules.
+        T_pb!! =
+            raw_rule isa DynamicDerivedRule ? Any : pullback_type(_typeof(rule), arg_types)
 
         #
         # Write forwards-pass. These statements are written out manually, as writing them
@@ -1985,8 +1987,9 @@ Helper method: equivalent to extracting the signature from `args` and calling
 `build_rrule(sig; kwargs...)`.
 """
 function build_rrule(args...; kwargs...)
-    interp = get_interpreter(ReverseMode)
-    return build_rrule(interp, _typeof(TestUtils.__get_primals(args)); kwargs...)
+    return @lock MOONCAKE_INFERENCE_LOCK build_rrule(
+        get_interpreter(ReverseMode), _typeof(TestUtils.__get_primals(args)); kwargs...
+    )
 end
 
 """
@@ -1996,7 +1999,9 @@ Helper method: Equivalent to
 `build_rrule(Mooncake.get_interpreter(ReverseMode), sig; kwargs...)`.
 """
 function build_rrule(sig::Type{<:Tuple}; kwargs...)
-    return build_rrule(get_interpreter(ReverseMode), sig; kwargs...)
+    return @lock MOONCAKE_INFERENCE_LOCK build_rrule(
+        get_interpreter(ReverseMode), sig; kwargs...
+    )
 end
 
 struct DerivedRuleInfo
@@ -2088,6 +2093,15 @@ function build_derived_rrule(
     interp::MooncakeInterpreter{C}, sig_or_mi, sig, debug_mode::Bool
 ) where {C}
     @nospecialize sig_or_mi sig
+    return with_build_ids() do
+        _build_derived_rrule(interp, sig_or_mi, sig, debug_mode)
+    end
+end
+
+function _build_derived_rrule(
+    interp::MooncakeInterpreter{C}, sig_or_mi, sig, debug_mode::Bool
+) where {C}
+    @nospecialize sig_or_mi sig
 
     # We don't have a hand-coded rule, so derived one.
     lock(MOONCAKE_INFERENCE_LOCK)
@@ -2144,7 +2158,7 @@ end
 Used by `build_rrule`, and the various debugging tools: primal_ir, fwds_ir, adjoint_ir.
 """
 function generate_ir(args...; kwargs...)
-    return @lock MOONCAKE_INFERENCE_LOCK _generate_ir(args...; kwargs...)
+    return with_build_ids(() -> _generate_ir(args...; kwargs...))
 end
 
 function _generate_ir(
@@ -2801,6 +2815,8 @@ _copy(x::DynamicDerivedRule) = DynamicDerivedRule(x.debug_mode, x.world)
 _copy_dynamic_rule(rule::DerivedRule) = _copy(rule)
 _copy_dynamic_rule(rule::DebugRRule) = DebugRRule(_copy_dynamic_rule(rule.rule))
 
+tangent_type(::Type{<:DynamicDerivedRule}) = NoTangent
+
 struct PooledPullback{P,R}
     pullback::P
     rule::R
@@ -2808,6 +2824,8 @@ struct PooledPullback{P,R}
     lock::ReentrantLock
     used::Threads.Atomic{Bool}
 end
+
+tangent_type(::Type{<:PooledPullback}) = NoTangent
 
 function (pullback::PooledPullback)(args...)
     Threads.atomic_cas!(pullback.used, false, true) && error("Pullback already called")

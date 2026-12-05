@@ -27,9 +27,12 @@ function _contains_bottom_type(T, seen::Base.IdSet{Any})
 end
 
 function build_frule(args...; debug_mode=false, silence_debug_messages=true)
-    sig = _typeof(TestUtils.__get_primals(args))
-    interp = get_interpreter(ForwardMode)
-    return build_frule(interp, sig; debug_mode, silence_debug_messages)
+    return @lock MOONCAKE_INFERENCE_LOCK build_frule(
+        get_interpreter(ForwardMode),
+        _typeof(TestUtils.__get_primals(args));
+        debug_mode,
+        silence_debug_messages,
+    )
 end
 
 struct DualRuleInfo
@@ -177,7 +180,7 @@ struct DualInfo
 end
 
 function generate_dual_ir(args...; kwargs...)
-    return @lock MOONCAKE_INFERENCE_LOCK _generate_dual_ir(args...; kwargs...)
+    return with_build_ids(() -> _generate_dual_ir(args...; kwargs...))
 end
 
 function _generate_dual_ir(
@@ -574,6 +577,8 @@ struct DynamicRulePool
     template::Any
     available::Vector{Any}
 end
+
+tangent_type(::Type{<:DynamicRulePool}) = NoTangent
 
 struct DynamicFRule{V}
     cache::V
