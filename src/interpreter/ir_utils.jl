@@ -4,13 +4,14 @@
 # this one.
 #
 
-const _id_count::Dict{Int,Int32} = Dict{Int,Int32}()
+const _ID_KEY = :mooncake_id_count
 
 """
     ID()
 
-An `ID` (read: unique name) is just a wrapper around an `Int32`. Uniqueness is ensured via a
-global counter, which is incremented each time that an `ID` is created.
+An `ID` (read: unique name) is just a wrapper around an `Int32`. Uniqueness within a task is
+ensured via a task-local counter, which is incremented each time that an `ID` is created. Each
+rule is built by a single task, so concurrent builds cannot disturb each other's `ID`s.
 
 This counter can be reset using `seed_id!` if you need to ensure deterministic `ID`s are
 produced, in the same way that seed for random number generators can be set.
@@ -18,10 +19,11 @@ produced, in the same way that seed for random number generators can be set.
 struct ID
     id::Int32
     function ID()
-        current_thread_id = Threads.threadid()
-        id_count = get(_id_count, current_thread_id, Int32(0))
-        _id_count[current_thread_id] = id_count + Int32(1)
-        return new(id_count)
+        storage = task_local_storage()
+        counter = get!(() -> Ref(Int32(0)), storage, _ID_KEY)::Base.RefValue{Int32}
+        id = counter[]
+        counter[] = id + Int32(1)
+        return new(id)
     end
 end
 
@@ -30,13 +32,14 @@ Base.copy(id::ID) = id
 """
     seed_id!()
 
-Set the global counter used to ensure ID uniqueness to 0. This is useful when you want to
-ensure determinism between two runs of the same function which makes use of `ID`s.
+Set the current task's counter used to ensure `ID` uniqueness to 0. This is useful when you
+want to ensure determinism between two runs of the same function which makes use of `ID`s.
 
-This is akin to setting the random seed associated to a random number generator globally.
+This is akin to setting the random seed associated to a random number generator.
 """
 function seed_id!()
-    return global _id_count[Threads.threadid()] = 0
+    task_local_storage(_ID_KEY, Ref(Int32(0)))
+    return nothing
 end
 
 """

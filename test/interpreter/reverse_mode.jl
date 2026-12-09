@@ -1029,6 +1029,18 @@ end
         @test Mooncake.is_reachable_return_node(ReturnNode()) == false
         @test Mooncake.is_reachable_return_node(IDGotoNode(ID())) == false
     end
+    @testset "ID is unique within a task while other tasks reset their counters" begin
+        tasks = map(1:16) do _
+            Threads.@spawn begin
+                Mooncake.seed_id!()
+                map(1:100) do _
+                    yield()
+                    Mooncake.ID()
+                end
+            end
+        end
+        @test all(allunique, fetch.(tasks))
+    end
     @testset "seed_id!" begin
         # Reseeding restores determinism: IDs created after each reset match (same thread).
         Mooncake.seed_id!()
