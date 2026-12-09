@@ -9,6 +9,7 @@ using DispatchDoctor: allow_unstable
         (Core.CodeInstance, NoTangent),
         (Core.MethodInstance, NoTangent),
         (Core.Binding, NoTangent),
+        (isdefined(Core, :BindingPartition) ? [(Core.BindingPartition, NoTangent)] : [])...,
         (Core.Compiler.InferenceState, NoTangent),
         (Core.Compiler.Timings.Timing, NoTangent),
         (Core.Compiler.InferenceResult, NoTangent),
