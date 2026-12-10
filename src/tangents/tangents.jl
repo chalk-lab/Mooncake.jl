@@ -2115,6 +2115,9 @@ tangents, but they're unable to check that [`increment!!`](@ref) is correct in a
         TestResources.build_big_isbits_struct(),
     ]
     VERSION >= v"1.11" && push!(rel_test_cases, fill!(Memory{Float64}(undef, 3), 3.0))
+    if isdefined(Core, :BindingPartition)
+        push!(abs_test_cases, (GlobalRef(Base, :sin).binding.partitions, NoTangent))
+    end
     return vcat(
         map(x -> (false, x...), abs_test_cases),
         map(x -> (false, x), rel_test_cases),
