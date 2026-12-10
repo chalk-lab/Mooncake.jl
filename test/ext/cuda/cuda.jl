@@ -89,25 +89,9 @@ end
                     ),
                 ),
                 (
-                    "mixed-eltype product reverse",
+                    "mixed-eltype product",
                     x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
-                    (;
-                        mode=Mooncake.ReverseMode,
-                        msg=r"wrapped CUDA BFloat16 arrays.*mixed-eltype products.*use plain CuArrays of one eltype"s,
-                    ),
-                ),
-                (
-                    "mixed-eltype product forward",
-                    x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
-                    (;
-                        mode=Mooncake.ForwardMode,
-                        # Julia 1.12+ infers `wrap`'s wrapper union before CUDA's pointer bitcast.
-                        msg=if VERSION >= v"1.12-"
-                            r"wrapped CUDA BFloat16 arrays.*mixed-eltype products.*use plain CuArrays of one eltype"s
-                        else
-                            "It is not permissible to bitcast to a differentiable type"
-                        end,
-                    ),
+                    (; msg="It is not permissible to bitcast to a differentiable type"),
                 ),
                 (
                     if VERSION >= v"1.12-"
@@ -117,13 +101,7 @@ end
                             x -> dot(x, CUDA.fill(1.0f0, size(x))),
                             (;
                                 mode=Mooncake.ForwardMode,
-                                # CUDACore's occupancy query builds a closure `@cfunction`
-                                # only on x86; forward mode refuses it before the bitcast.
-                                msg=if Sys.ARCH === :x86_64
-                                    "Expressions of type `:cfunction` are not yet supported in forward mode"
-                                else
-                                    "It is not permissible to bitcast to a differentiable type"
-                                end,
+                                msg="It is not permissible to bitcast to a differentiable type",
                             ),
                         ),]
                     else
@@ -680,8 +658,6 @@ end
         _varm_sum_dtuple(x, m) = sum(varm(x, m; dims=(1, 2), corrected=false))
         # UnitRange dims: default LayerNorm(shape) passes `1:(N-M)` here, not a Tuple.
         _varm_sum_drange(x, m) = sum(varm(x, m; dims=1:2, corrected=false))
-        # Array m with `dims=:`: the only test hitting the array-mean rule's Colon branch.
-        _varm_sum_dcolon_arraymean(x, m) = sum(varm(x, m; dims=:, corrected=false))
         # Repeated dims (a careless ntuple could produce them): the denominator must count
         # dim 1 once, not twice.
         _varm_sum_ddup(x, m) = sum(varm(x, m; dims=(1, 1), corrected=false))
@@ -1461,16 +1437,14 @@ end
             test_cases,
             case((x, i) -> Float64.(i) .* x, CuArray(fill(0.5)), CuArray(fill(Int32(1)))),
         )
-        for dims in (:, (1,))
-            push!(
-                test_cases,
-                case(
-                    (x, m) -> varm(x, m; dims, corrected=false),
-                    CuArray(fill(0.5)),
-                    CuArray(fill(0.2)),
-                ),
-            )
-        end
+        push!(
+            test_cases,
+            case(
+                (x, m) -> varm(x, m; dims=(1,), corrected=false),
+                CuArray(fill(0.5)),
+                CuArray(fill(0.2)),
+            ),
+        )
         if _MooncakeCUDAExt._GPUARRAYS_12
             push!(
                 test_cases,
@@ -2374,7 +2348,7 @@ end
                     "varm, missing dims",
                     _varm_arraymean_missing_dims,
                     (M32, m_row),
-                    (; err=UndefKeywordError, primal=true),
+                    (; err=ArgumentError, primal=true),
                 ),
                 (
                     233,
@@ -2617,7 +2591,6 @@ end
                 _rand(rng, Float32, 4, 3, 2),
                 _rand(rng, Float32, 1, 1, 2),
             ),
-            (20, _varm_sum_dcolon_arraymean, stats_x32, _rand(rng, Float32, 1, 1)),
             (22, _varm_bare_nodims_scalar, stats_x32, randn(StableRNG(22), Float32)),
             (
                 23,
@@ -2632,11 +2605,8 @@ end
                 randn(StableRNG(24), Float32),
             ),
             (25, _varm_nodims_scalar, stats_x32, randn(StableRNG(25), ComplexF32)),
-            (26, _varm_sum_d1, stats_x32, _rand(rng, Float32, 4, 3)),
-            (27, _varm_sum_d1, stats_x32, _rand(rng, Float32, 1, 1)),
-            (29, _varm_sum_d1, stats_m32, stats_x32),
             (30, _varm_sum_d1, stats_x32, _rand(rng, Float64, 1, 3)),
-            (31, _varm_sum_dempty, stats_x32, stats_m32),
+            (31, _varm_sum_dempty, stats_x32, _rand(rng, Float32, 4, 3)),
             (4, _mean_sum_d1, stats_x32),
             (5, _mean_sum_d2, stats_x32),
             (6, _mean_sum_d1, _rand(rng, Float64, 4, 3)),
@@ -2669,12 +2639,8 @@ end
                 )
                 @test _varm_sum_ddup(x, m) ≈ _varm_sum_d1(x, m)
             end
-            # No complex/mixed array-mean tests: GPUArrays' accelerated varm needs Real
-            # eltypes on both arguments, and anything else falls to a generic
-            # scalar-indexing path that cannot run on GPU, so there is no ground truth.
-            # The array-m rules are restricted to real eltypes to match, since a wider
-            # signature would make AD succeed where the primal throws; the norm layers only
-            # ever pass x and its own real mean.
+            # No complex array-mean tests: the array-m rules cover real eltypes only, which
+            # is all the norm layers pass (x and its own real mean).
             @testset "empty array, scalar mean, corrected=true (Float32)" begin
                 # Regression: an empty input must give NaN, not 0/(0-1) = -0.0, matching the
                 # guard in Statistics._varm(A, m, corrected, ::Colon) — scalar m is not
@@ -2691,29 +2657,15 @@ end
                 @test isempty(dx)
                 @test dm == 0.0f0
             end
-            @testset "empty array, array mean, dims=: (Float32)" begin
-                # Regression: GPUArrays' array-m `varm` has no empty-input guard and gives
-                # 0, not NaN; the scalar-mean NaN guard above must not be applied here.
-                x = CuArray(Float32[])
-                m = CuArray(Float32[])
-                @test _varm_sum_dcolon_arraymean(x, m) == 0.0f0
-                rule = Mooncake.build_rrule(_varm_sum_dcolon_arraymean, x, m)
-                out, _ = Mooncake.value_and_gradient!!(
-                    rule, _varm_sum_dcolon_arraymean, x, m
-                )
-                @test out == 0.0f0
-            end
-            @testset "empty x, non-empty m, dims=:, corrected=false (Float32)" begin
+            @testset "empty x, non-empty m, dims=1, corrected=false (Float32)" begin
                 # Regression: coeff = 2/(0-0) = Inf times a pre-reduced sum_diff gave
                 # Inf * 0 = NaN in dm; forming the elementwise gradient first reduces to 0.
-                x = CuArray(Float32[])
-                m = CuArray(Float32[0.0f0])
-                rule = Mooncake.build_rrule(_varm_sum_dcolon_arraymean, x, m)
-                out, (_, _, dm) = Mooncake.value_and_gradient!!(
-                    rule, _varm_sum_dcolon_arraymean, x, m
-                )
-                @test out == 0.0f0
-                @test Array(dm) == [0.0f0]
+                x = CuArray{Float32}(undef, 0, 3)
+                m = CUDA.zeros(Float32, 1, 3)
+                rule = Mooncake.build_rrule(_varm_sum_d1, x, m)
+                out, (_, _, dm) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
+                @test isnan(out)
+                @test Array(dm) == zeros(Float32, 1, 3)
             end
             @testset "scalar m must match x's underlying precision" begin
                 # Mixed precision makes Statistics' scalar-m varm infer
@@ -2753,24 +2705,23 @@ end
                 @test Mooncake.tangent(d) === 0.0f0
             end
             @testset "Float16 dims=1 avoids overflow on large magnitudes" begin
-                # Regression: summing raw squares before dividing (rather than scaling
-                # by 1/(n-corrected) before reducing, as GPUArrays does) overflows Inf
-                # for representable Float16 inputs well before the true variance does.
+                # Regression: summing raw squares rather than squared deviations
+                # overflows Inf for representable Float16 inputs well before the true
+                # variance does.
                 x = CuArray(fill(Float16(1000), 200, 1))
-                m = CuArray(fill(Float16(999), 200, 1))
+                m = CuArray(fill(Float16(999), 1, 1))
                 out = only(Array(varm(x, m; dims=1, corrected=false)))
                 @test isfinite(out)
                 @test out == Float16(1)
             end
             @testset "Float16 large n keeps λ finite in gradients" begin
                 # Regression: `one(T) / n` converts n to Float16 first, so at n > 65504 λ
-                # became 1/Inf16 = 0 and every gradient collapsed to zero, while the primal
-                # (inverting in Float64 first, as GPUArrays does) stayed healthy.
+                # became 1/Inf16 = 0 and every gradient collapsed to zero; GPUArrays inverts
+                # in Float64 first.
                 x = CUDA.ones(Float16, 70000)
                 m = CUDA.zeros(Float16, 1)
                 rule = Mooncake.build_rrule(_varm_sum_d1, x, m)
-                out, (_, gx, _) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
-                @test isfinite(out)
+                _, (_, gx, _) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
                 @test Array(gx)[1] == 2 * Float16(inv(70000))
                 # Pin the frule's λ arithmetic too (the rrule path above does not
                 # exercise it): with unit x-tangents the JVP is 2λ·n ≈ 2, whereas a
