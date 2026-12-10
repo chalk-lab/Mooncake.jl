@@ -203,8 +203,18 @@ function __extract_foreigncall_name(v::Tuple)
 end
 foreigncall_library_name(lib) = Symbol(lib)
 @static if isdefined(Base.Libc.Libdl, :LazyLibrary)
+    "The directory of Julia's own shared libraries."
+    function julia_library_dir()
+        libdl = Base.Libc.Libdl
+        # `private_shlibdir` also covers a build with libjulia-internal linked into the executable.
+        isdefined(libdl, :private_shlibdir) && return libdl.private_shlibdir()
+        return dirname(libdl.dlpath("libjulia-internal"))
+    end
     function foreigncall_library_name(lib::Base.Libc.Libdl.LazyLibrary)
-        return Symbol(Base.Libc.Libdl.dlpath(lib))
+        path = Base.Libc.Libdl.dlpath(lib)
+        # A library of Julia's own loads by file name, so its rules still match once a system image moves.
+        bundled = normpath(dirname(path), "") == normpath(julia_library_dir(), "")
+        return Symbol(bundled ? basename(path) : path)
     end
 end
 __extract_foreigncall_name(x::QuoteNode) = __extract_foreigncall_name(x.value)
