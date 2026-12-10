@@ -283,6 +283,12 @@ function rrule!!(
     # Apply primal computation to both primal and fdata.
     unsafe_copyto!(dest.x, src.x, n)
     unsafe_copyto!(dest.dx, src.dx, n)
+    # The adjoint adds `dest.dx` to `src.dx`, so the copied rdata must start at zero.
+    for i in 1:n
+        dx_ref, x_ref = memoryref(dest.dx, i), memoryref(dest.x, i)
+        isassigned(dx_ref) && isassigned(x_ref) || continue
+        dx_ref[] = tangent(fdata(dx_ref[]), zero_rdata(x_ref[]))
+    end
 
     function unsafe_copyto!_adjoint(::NoRData)
 
@@ -759,7 +765,7 @@ function rrule!!(
     x::CoDual{<:Memory},
 )
     dx = x.dx
-    dx_copy = copy(dx)
+    dx_copy = _copy_fdata(x.x, dx)
     y = CoDual(copy(x.x), dx_copy)
     function jl_genericmemory_copy_pullback(::NoRData)
         _map_if_assigned!(increment!!, dx, dx, dx_copy)
@@ -933,7 +939,7 @@ end
 frule!!(::Dual{typeof(copy)}, a::Dual{<:Array}) = Dual(copy(primal(a)), copy(tangent(a)))
 function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Array})
     dx = tangent(a)
-    dy = copy(dx)
+    dy = _copy_fdata(primal(a), dx)
     y = CoDual(copy(primal(a)), dy)
     function copy_pullback!!(::NoRData)
         increment!!(dx, dy)

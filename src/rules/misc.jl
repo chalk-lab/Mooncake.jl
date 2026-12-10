@@ -288,8 +288,10 @@ end
     function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Dict})
         dx = tangent(a)
         t = dx.fields
+        d = primal(a)
+        keys_fdata, vals_fdata = _copy_fdata(d.keys, t.keys), _copy_fdata(d.vals, t.vals)
         new_fields = typeof(t)((
-            copy(t.slots), copy(t.keys), copy(t.vals), tuple_fill(NoTangent(), Val(5))...
+            copy(t.slots), keys_fdata, vals_fdata, tuple_fill(NoTangent(), Val(5))...
         ))
         dy = MutableTangent(new_fields)
         y = CoDual(copy(primal(a)), dy)

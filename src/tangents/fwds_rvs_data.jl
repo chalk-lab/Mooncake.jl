@@ -1101,3 +1101,15 @@ function zero_tangent(p::P, f::F) where {P,F}
 end
 
 zero_tangent(p::Tuple, f::Union{Tuple,NamedTuple}) = tuple_map(zero_tangent, p, f)
+
+"""
+    _copy_fdata(x::DenseArray, dx::DenseArray)
+
+The fdata of `copy(x)`, given the fdata `dx` of `x`. Each element keeps the fdata of the element it aliases. Its rdata
+starts at zero, so a pullback that increments `dx` by the result adds each cotangent once.
+"""
+function _copy_fdata(x::DenseArray, dx::DenseArray)
+    return _map_if_assigned!(
+        (x_n, dx_n) -> tangent(fdata(dx_n), zero_rdata(x_n)), similar(dx), x, dx
+    )
+end
