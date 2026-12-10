@@ -4840,13 +4840,12 @@ end
 _realprojector(::Type{T}) where {T<:Real} = real
 _realprojector(::Type) = identity
 
-# Real eltypes only, unlike the scalar-m rules below: GPUArrays' accelerated method
-# is `varm(A::AbstractGPUArray{<:Real}, M::AbstractArray{<:Real}; dims, corrected)`.
-# Complex arrays fall through to Statistics' generic centralize_sumabs2!, which
-# scalar-indexes and cannot run on GPU, so a rule covering them would make AD succeed
-# where the primal throws. Mixed real precisions need no tie here, unlike scalar-m
-# below: this method has no n==0 type bifurcation, so its output type is always
-# concrete.
+# Real eltypes only, unlike the scalar-m rules below. Before GPUArrays 12.4, complex
+# arrays fall through to Statistics' generic centralize_sumabs2!, which scalar-indexes
+# and cannot run on GPU, so a rule covering them would make AD succeed where the primal
+# throws; 12.4 runs them on GPU, and AD refuses them loudly at its broadcast closure.
+# Mixed real precisions need no tie here, unlike scalar-m below: this method has no
+# n==0 type bifurcation, so its output type is always concrete.
 @is_primitive(
     MinimalCtx,
     Tuple{typeof(Core.kwcall),NamedTuple,typeof(varm),CuFloatArray,CuFloatArray},
@@ -4864,8 +4863,8 @@ function frule!!(
     pm = primal(m)
     dm = tangent(m)
     σ² = varm(px, pm; pkw...)
-    # `dims` has no default in GPUArrays' method, so the call above has already thrown
-    # unless it is present; `corrected` does default to true there.
+    # The call above has already thrown unless `dims` is present; `corrected` defaults
+    # to true.
     _raw_dims = pkw.dims
     corrected = get(pkw, :corrected, true)
     T = eltype(px)
@@ -4883,15 +4882,15 @@ function frule!!(
     _dims = _raw_dims isa Integer ? (_raw_dims,) : _raw_dims
     n = prod(d -> size(px, d), unique(_dims); init=1)
     λ = convert(T, inv(n - Int(corrected)))
-    return Dual(
-        σ²,
-        sum(
-            Base.broadcasted(
-                (x, m, dx, dm, λ) -> (2λ) * (x - m) * (dx - dm), px, pm, dx, dm, λ
-            );
-            dims=_dims,
-        ),
+    dσ² = sum(
+        Base.broadcasted(
+            (x, m, dx, dm, λ) -> (2λ) * (x - m) * (dx - dm), px, pm, dx, dm, λ
+        );
+        dims=_dims,
     )
+    # From GPUArrays 12.4, σ² takes x's eltype and drops m's trailing singleton dims,
+    # so the reduced broadcast can differ from σ² in eltype and rank.
+    return Dual(σ², oftype(σ², reshape(dσ², size(σ²))))
 end
 
 function rrule!!(
@@ -4949,10 +4948,9 @@ function rrule!!(
 end
 
 # NOTE: no bare `varm(x, m::AbstractArray)` primitive here, unlike the scalar-m case
-# below. GPUArrays' override, `varm(A::AbstractGPUArray, M::AbstractArray; dims,
-# corrected=true)`, has no default for `dims`, so for the Real eltypes these rules
-# cover, this 2-arg spelling always throws `UndefKeywordError` even without AD. A
-# rule here would make AD succeed where the real function throws.
+# below. GPUArrays' override needs `dims`, so for the Real eltypes these rules cover,
+# this 2-arg spelling always throws even without AD. A rule here would make AD succeed
+# where the real function throws.
 
 # varm(x, m::scalar; corrected): the no-dims case, m from mean(x; dims=:). Same
 # closure-mapreduce problem as above, but m here is a plain scalar, not an array.

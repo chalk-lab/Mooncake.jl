@@ -2652,6 +2652,7 @@ end
             ),
             (12, _mean_cx_nodims, _rand(rng, ComplexF32, 4, 3)),
             (13, _mean_cx_sum_d1, _rand(rng, ComplexF32, 4, 3)),
+            (33, _varm_sum_d1, _rand(rng, Float32, 4), _rand(rng, Float32, 1, 1)),
         ]
             test_rule(StableRNG(seed), f, args...; is_primitive=false, perf_flag=:none)
         end
