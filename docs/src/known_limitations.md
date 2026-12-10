@@ -32,8 +32,9 @@ Mooncake.jl does not support differentiating through `try`/`catch` or `try`/`fin
 in **reverse mode**. Attempting to do so will produce an `UnhandledLanguageFeatureException`
 with a message explaining the cause. Forward mode does support these constructs.
 
-Forward mode does not track the tangent of a caught exception, so a derivative that flows
-through data read out of it, such as `e.val` of a `DomainError`, is `NaN`.
+Forward mode does not track the tangent of a caught exception `e`: a derivative read from its
+fields, such as `e.val`, is `NaN`, and one through an array mutated via `e` is wrong. A `catch`
+that does not rethrow can also swallow Mooncake's own errors, such as a missing rule.
 
 **The fix** is to replace `try`/`catch` blocks with explicit conditional checks where possible.
 For example:

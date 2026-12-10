@@ -20,6 +20,7 @@ function try_rethrow(x)
         x > 0 && throw(DomainError(x))
     catch e
         e isa ErrorException && rethrow()
+        x > 0.7 && return e.val
     end
     return y
 end
@@ -121,6 +122,7 @@ end
         )
         rule = Mooncake.build_frule(try_rethrow, 2.0)
         @test_throws ErrorException rule(zero_dual(try_rethrow), Dual(2.0, 1.0))
+        @test isnan(tangent(rule(zero_dual(try_rethrow), Dual(0.8, 1.0))))
     end
 
     @testset "capture in ReturnNode regression test" begin

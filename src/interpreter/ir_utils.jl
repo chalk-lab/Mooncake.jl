@@ -255,8 +255,7 @@ function __infer_ir!(ir, interp::CC.AbstractInterpreter, mi::CC.MethodInstance)
 end
 
 # Julia 1.10 reprocess_instruction! lacks Upsilon/PhiC handling and can replace refined
-# Upsilons with QuoteNodes, failing PhiC verification. Leave both untouched, as in 1.11,
-# where PhiC refinement is not modeled and Upsilon refinements never reach a use.
+# Upsilons with QuoteNodes, failing PhiC verification. Leave both untouched.
 @static if VERSION < v"1.11"
     function CC.reprocess_instruction!(
         interp::BugPatchInterpreter,
