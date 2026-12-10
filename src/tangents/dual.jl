@@ -28,9 +28,6 @@ extract(x::Dual) = primal(x), tangent(x)
 zero_dual(x) = Dual(x, zero_tangent(x))
 randn_dual(rng::AbstractRNG, x) = Dual(x, randn_tangent(rng, x))
 
-# A dual whose tangent is unknown. NaNs make a derivative that depends on it visibly invalid.
-nan_dual(x) = Dual(x, _scale(NaN, zero_tangent(x)))
-
 @unstable function dual_type(::Type{P}) where {P}
     @isdefined(P) || return Dual
     P == Union{} && return Union{}

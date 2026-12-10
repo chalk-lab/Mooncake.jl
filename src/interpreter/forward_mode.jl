@@ -484,10 +484,14 @@ function modify_fwd_ad_stmts!(
         # Leave this node alone
     elseif isexpr(stmt, :the_exception)
         # `throw` rules pass on only the primal, so the tangent of a caught exception is
-        # unknown. Keep the primal read and mark the tangent with NaNs.
+        # unknown: keep the primal read and give it a NaN tangent.
         exc_inst = CC.NewInstruction(get_ir(info.primal_ir, ssa))
-        exc_ssa = CC.insert_node!(dual_ir, ssa, exc_inst, ATTACH_BEFORE)
-        replace_call!(dual_ir, ssa, Expr(:call, nan_dual, exc_ssa))
+        exc = CC.insert_node!(dual_ir, ssa, exc_inst, ATTACH_BEFORE)
+        zero_inst = new_inst(Expr(:call, zero_tangent, exc))
+        zero_ssa = CC.insert_node!(dual_ir, ssa, zero_inst, ATTACH_BEFORE)
+        nan_inst = new_inst(Expr(:call, _scale, NaN, zero_ssa))
+        nan_ssa = CC.insert_node!(dual_ir, ssa, nan_inst, ATTACH_BEFORE)
+        replace_call!(dual_ir, ssa, Expr(:call, Dual, exc, nan_ssa))
     else
         msg = "Expressions of type `:$(stmt.head)` are not yet supported in forward mode"
         throw(ArgumentError(msg))

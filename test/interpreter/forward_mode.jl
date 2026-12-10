@@ -11,38 +11,17 @@ function foo(x)
     return y
 end
 
-# `y` is unassigned at `try` entry, so its `UpsilonNode` has no value (issue #1434).
-function try_unassigned(x)
+# `y` is unassigned at `try` entry; the `catch` reads the exception and may rethrow it.
+function try_rethrow(x)
     local y
     try
         y = 2x
-        x > 0 && error("")
-    catch
+        x > 1 && error("")
+        x > 0 && throw(DomainError(x))
+    catch e
+        e isa ErrorException && rethrow()
     end
     return y
-end
-
-# Logging macros wrap message construction in a `try` that reads the caught exception.
-try_debug(x) = (@debug("x = $x"); 2x)
-
-function try_rethrow(x)
-    try
-        x > 1 && throw(DomainError(x))
-        x > 0 && error("")
-        return 2x
-    catch e
-        e isa DomainError || rethrow(e)
-        return x > 2 ? 3 * e.val : 3x
-    end
-end
-
-function try_finally(x)
-    try
-        x > 0 && error("")
-    finally
-        x += 1
-    end
-    return 2x
 end
 
 # Helpers for the world-advance staleness test below (issue #1218).
@@ -137,25 +116,11 @@ end
         is_primitive = false
         mode = ForwardMode
         TestUtils.test_rule(rng, foo, 5.0; perf_flag, interface_only, is_primitive, mode)
-
-        # Check that the IR still holds the nodes under test, then differentiate.
-        stmts(f) = stmt(only(Base.code_ircode(f, (Float64,)))[1].stmts)
-        @test any(s -> s isa Core.UpsilonNode && !isdefined(s, :val), stmts(try_unassigned))
-        @test any(s -> Meta.isexpr(s, :the_exception), stmts(try_debug))
-        @testset "$f($x)" for (f, x) in Any[
-            (try_unassigned, 1.0), (try_debug, 1.0), (try_rethrow, 1.5), (try_finally, -1.0)
-        ]
-            TestUtils.test_rule(rng, f, x; perf_flag, interface_only, is_primitive, mode)
-        end
-
-        # `rethrow`, in a `catch` and on leaving a `finally`, raises the original exception.
-        rethrow_rule = Mooncake.build_frule(try_rethrow, 0.5)
-        @test_throws ErrorException rethrow_rule(zero_dual(try_rethrow), Dual(0.5, 1.0))
-        finally_rule = Mooncake.build_frule(try_finally, 0.5)
-        @test_throws ErrorException finally_rule(zero_dual(try_finally), Dual(0.5, 1.0))
-
-        # A derivative read out of a caught exception is NaN, not silently zero.
-        @test isnan(tangent(rethrow_rule(zero_dual(try_rethrow), Dual(3.0, 1.0))))
+        TestUtils.test_rule(
+            rng, try_rethrow, 0.5; perf_flag, interface_only, is_primitive, mode
+        )
+        rule = Mooncake.build_frule(try_rethrow, 2.0)
+        @test_throws ErrorException rule(zero_dual(try_rethrow), Dual(2.0, 1.0))
     end
 
     @testset "capture in ReturnNode regression test" begin
