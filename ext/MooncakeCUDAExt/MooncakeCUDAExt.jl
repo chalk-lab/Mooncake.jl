@@ -4831,6 +4831,7 @@ end
 # kwarg validation and NaN-on-empty convention; and each hand-rolled derivative uses the same
 # arithmetic as its own primal method — λ-prescaled where the primal prescales, divide-after
 # where it divides the sum — so value and derivative degrade identically in Float16 edge cases.
+# One exception is the array-mean rrule, which still prescales on GPUArrays 12.4.
 
 # A real-valued fdata/rdata slot can't hold a complex value. When exactly one of x/m
 # is complex, the true partial derivative of |x-m|² is the real part of the naive
@@ -4850,6 +4851,8 @@ _realprojector(::Type) = identity
     MinimalCtx,
     Tuple{typeof(Core.kwcall),NamedTuple,typeof(varm),CuFloatArray,CuFloatArray},
 )
+# GPUArrays before 12.4 scales each term by λ before reducing; 12.4 scales the sum.
+const _GPU_VARM_PRESCALES = pkgversion(GPUArrays) < v"12.4.0"
 function frule!!(
     ::Dual{typeof(Core.kwcall)},
     kw::Dual{<:NamedTuple},
@@ -4868,11 +4871,10 @@ function frule!!(
     _raw_dims = pkw.dims
     corrected = get(pkw, :corrected, true)
     T = eltype(px)
-    # As in the primal: λ-prescale before reducing (a raw product sum could overflow
-    # Float16), with λ inverted in Float64 then converted. `one(T) / n` would convert
-    # n to T first, turning n > 65504 into Inf16 and silently zeroing every Float16
-    # gradient.
+    # λ is inverted in Float64, then converted. `one(T) / n` would convert n to T first,
+    # turning n > 65504 into Inf16 and silently zeroing every Float16 gradient.
     if _raw_dims isa Colon
+        # Reached only before GPUArrays 12.4, which prescales here; 12.4 rejects `dims=:`.
         λ = convert(T, inv(length(px) - Int(corrected)))
         return Dual(σ², sum((2λ) .* (px .- pm) .* (dx .- dm)))
     end
@@ -4882,15 +4884,18 @@ function frule!!(
     _dims = _raw_dims isa Integer ? (_raw_dims,) : _raw_dims
     n = prod(d -> size(px, d), unique(_dims); init=1)
     λ = convert(T, inv(n - Int(corrected)))
+    c = _GPU_VARM_PRESCALES ? 2λ : 2one(T)
     dσ² = sum(
-        Base.broadcasted(
-            (x, m, dx, dm, λ) -> (2λ) * (x - m) * (dx - dm), px, pm, dx, dm, λ
-        );
+        Base.broadcasted((x, m, dx, dm, c) -> c * (x - m) * (dx - dm), px, pm, dx, dm, c);
         dims=_dims,
     )
     # From GPUArrays 12.4, σ² takes x's eltype and drops m's trailing singleton dims,
-    # so the reduced broadcast can differ from σ² in eltype and rank.
-    return Dual(σ², oftype(σ², reshape(dσ², size(σ²))))
+    # so the reduced broadcast can differ from σ² in eltype and rank. 12.4 converts
+    # before scaling, so the scale below follows the conversion.
+    dσ² = oftype(σ², reshape(dσ², size(σ²)))
+    # An empty x has a constant NaN variance, so its JVP stays 0 rather than 0 * Inf.
+    _GPU_VARM_PRESCALES || isempty(px) || (dσ² .*= λ)
+    return Dual(σ², dσ²)
 end
 
 function rrule!!(

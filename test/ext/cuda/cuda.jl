@@ -2666,6 +2666,16 @@ end
                 out, (_, _, dm) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
                 @test isnan(out)
                 @test Array(dm) == zeros(Float32, 1, 3)
+                # The frule scales the reduced sum by λ = Inf; the constant NaN primal
+                # must still get a zero JVP, not 0 * Inf = NaN.
+                d = Mooncake.frule!!(
+                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
+                    Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
+                    Mooncake.Dual(varm, Mooncake.NoTangent()),
+                    Mooncake.Dual(x, Mooncake.zero_tangent(x)),
+                    Mooncake.Dual(m, CUDA.ones(Float32, 1, 3)),
+                )
+                @test Array(Mooncake.tangent(d)) == zeros(Float32, 1, 3)
             end
             @testset "scalar m must match x's underlying precision" begin
                 # Mixed precision makes Statistics' scalar-m varm infer
@@ -2723,17 +2733,22 @@ end
                 rule = Mooncake.build_rrule(_varm_sum_d1, x, m)
                 _, (_, gx, _) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
                 @test Array(gx)[1] == 2 * Float16(inv(70000))
-                # Pin the frule's λ arithmetic too (the rrule path above does not
-                # exercise it): with unit x-tangents the JVP is 2λ·n ≈ 2, whereas a
-                # `one(T)/n` λ would give exactly 0.
-                d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
-                    Mooncake.Dual(varm, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, CUDA.ones(Float16, 70000)),
-                    Mooncake.Dual(m, CUDA.zeros(Float16, 1)),
-                )
-                @test only(Array(Mooncake.tangent(d))) > Float16(1.5)
+                # Pin the frule's arithmetic too (the rrule path above does not exercise
+                # it): with unit x-tangents it sums 2n, converts to Float16 and then scales,
+                # as the primal does, so the JVP is Inf like the value even when a Float32
+                # mean keeps the sum finite. Prescaling would give 2, and a `one(T)/n` λ
+                # would give Inf * 0 = NaN.
+                for μ in (m, CUDA.zeros(Float32, 1))
+                    d = Mooncake.frule!!(
+                        Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
+                        Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
+                        Mooncake.Dual(varm, Mooncake.NoTangent()),
+                        Mooncake.Dual(x, CUDA.ones(Float16, 70000)),
+                        Mooncake.Dual(μ, zero(μ)),
+                    )
+                    @test isinf(only(Array(Mooncake.primal(d))))
+                    @test isinf(only(Array(Mooncake.tangent(d))))
+                end
             end
             @testset "scalar m: Float16 huge n matches the generic primal" begin
                 # Unlike the GPUArrays array-m method above, Statistics' scalar-m varm
