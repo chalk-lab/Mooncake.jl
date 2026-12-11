@@ -113,6 +113,12 @@ function rrule!!(::CoDual{typeof(stop_gradient)}, x::CoDual)
     return y, stop_gradient_pb!!
 end
 
+# `rethrow` has no foreigncall rule; preserve the original exception in forward try/catch.
+@is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow)}
+@is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow),Any}
+frule!!(::Dual{typeof(rethrow)}) = rethrow()
+frule!!(::Dual{typeof(rethrow)}, e::Dual) = rethrow(primal(e))
+
 """
     lgetfield(x, f::Val)
 
