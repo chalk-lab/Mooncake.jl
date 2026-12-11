@@ -4831,6 +4831,7 @@ end
 # kwarg validation and NaN-on-empty convention; and each hand-rolled derivative uses the same
 # arithmetic as its own primal method — λ-prescaled where the primal prescales, divide-after
 # where it divides the sum — so value and derivative degrade identically in Float16 edge cases.
+# One exception is the array-mean rrule, which still prescales on GPUArrays 12.4.
 
 # A real-valued fdata/rdata slot can't hold a complex value. When exactly one of x/m
 # is complex, the true partial derivative of |x-m|² is the real part of the naive
@@ -4840,17 +4841,18 @@ end
 _realprojector(::Type{T}) where {T<:Real} = real
 _realprojector(::Type) = identity
 
-# Real eltypes only, unlike the scalar-m rules below: GPUArrays' accelerated method
-# is `varm(A::AbstractGPUArray{<:Real}, M::AbstractArray{<:Real}; dims, corrected)`.
-# Complex arrays fall through to Statistics' generic centralize_sumabs2!, which
-# scalar-indexes and cannot run on GPU, so a rule covering them would make AD succeed
-# where the primal throws. Mixed real precisions need no tie here, unlike scalar-m
-# below: this method has no n==0 type bifurcation, so its output type is always
-# concrete.
+# Real eltypes only, unlike the scalar-m rules below. Before GPUArrays 12.4, complex
+# arrays fall through to Statistics' generic centralize_sumabs2!, which scalar-indexes
+# and cannot run on GPU, so a rule covering them would make AD succeed where the primal
+# throws; 12.4 runs them on GPU, and AD refuses them loudly at its broadcast closure.
+# Mixed real precisions need no tie here, unlike scalar-m below: this method has no
+# n==0 type bifurcation, so its output type is always concrete.
 @is_primitive(
     MinimalCtx,
     Tuple{typeof(Core.kwcall),NamedTuple,typeof(varm),CuFloatArray,CuFloatArray},
 )
+# GPUArrays before 12.4 scales each term by λ before reducing; 12.4 scales the sum.
+const _GPU_VARM_PRESCALES = pkgversion(GPUArrays) < v"12.4.0"
 function frule!!(
     ::Dual{typeof(Core.kwcall)},
     kw::Dual{<:NamedTuple},
@@ -4864,16 +4866,15 @@ function frule!!(
     pm = primal(m)
     dm = tangent(m)
     σ² = varm(px, pm; pkw...)
-    # `dims` has no default in GPUArrays' method, so the call above has already thrown
-    # unless it is present; `corrected` does default to true there.
+    # The call above has already thrown unless `dims` is present; `corrected` defaults
+    # to true.
     _raw_dims = pkw.dims
     corrected = get(pkw, :corrected, true)
     T = eltype(px)
-    # As in the primal: λ-prescale before reducing (a raw product sum could overflow
-    # Float16), with λ inverted in Float64 then converted. `one(T) / n` would convert
-    # n to T first, turning n > 65504 into Inf16 and silently zeroing every Float16
-    # gradient.
+    # λ is inverted in Float64, then converted. `one(T) / n` would convert n to T first,
+    # turning n > 65504 into Inf16 and silently zeroing every Float16 gradient.
     if _raw_dims isa Colon
+        # Reached only before GPUArrays 12.4, which prescales here; 12.4 rejects `dims=:`.
         λ = convert(T, inv(length(px) - Int(corrected)))
         return Dual(σ², sum((2λ) .* (px .- pm) .* (dx .- dm)))
     end
@@ -4883,15 +4884,18 @@ function frule!!(
     _dims = _raw_dims isa Integer ? (_raw_dims,) : _raw_dims
     n = prod(d -> size(px, d), unique(_dims); init=1)
     λ = convert(T, inv(n - Int(corrected)))
-    return Dual(
-        σ²,
-        sum(
-            Base.broadcasted(
-                (x, m, dx, dm, λ) -> (2λ) * (x - m) * (dx - dm), px, pm, dx, dm, λ
-            );
-            dims=_dims,
-        ),
+    c = _GPU_VARM_PRESCALES ? 2λ : 2one(T)
+    dσ² = sum(
+        Base.broadcasted((x, m, dx, dm, c) -> c * (x - m) * (dx - dm), px, pm, dx, dm, c);
+        dims=_dims,
     )
+    # From GPUArrays 12.4, σ² takes x's eltype and drops m's trailing singleton dims,
+    # so the reduced broadcast can differ from σ² in eltype and rank. 12.4 converts
+    # before scaling, so the scale below follows the conversion.
+    dσ² = oftype(σ², reshape(dσ², size(σ²)))
+    # An empty x has a constant NaN variance, so its JVP stays 0 rather than 0 * Inf.
+    _GPU_VARM_PRESCALES || isempty(px) || (dσ² .*= λ)
+    return Dual(σ², dσ²)
 end
 
 function rrule!!(
@@ -4949,10 +4953,9 @@ function rrule!!(
 end
 
 # NOTE: no bare `varm(x, m::AbstractArray)` primitive here, unlike the scalar-m case
-# below. GPUArrays' override, `varm(A::AbstractGPUArray, M::AbstractArray; dims,
-# corrected=true)`, has no default for `dims`, so for the Real eltypes these rules
-# cover, this 2-arg spelling always throws `UndefKeywordError` even without AD. A
-# rule here would make AD succeed where the real function throws.
+# below. GPUArrays' override needs `dims`, so for the Real eltypes these rules cover,
+# this 2-arg spelling always throws even without AD. A rule here would make AD succeed
+# where the real function throws.
 
 # varm(x, m::scalar; corrected): the no-dims case, m from mean(x; dims=:). Same
 # closure-mapreduce problem as above, but m here is a plain scalar, not an array.
