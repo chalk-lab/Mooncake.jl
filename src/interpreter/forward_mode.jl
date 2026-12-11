@@ -484,7 +484,8 @@ function modify_fwd_ad_stmts!(
         # Leave this node alone
     elseif isexpr(stmt, :the_exception)
         # `throw` rules pass on only the primal, so the tangent of a caught exception is
-        # unknown: keep the primal read and give it a NaN tangent.
+        # unknown. Rules still need one: NaN, unlike zero, cannot pass for a correct
+        # derivative. It is fresh storage, so a write through the exception is lost.
         exc_inst = CC.NewInstruction(get_ir(info.primal_ir, ssa))
         exc = CC.insert_node!(dual_ir, ssa, exc_inst, ATTACH_BEFORE)
         zero_inst = new_inst(Expr(:call, zero_tangent, exc))

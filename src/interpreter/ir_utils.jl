@@ -265,14 +265,9 @@ end
         @nospecialize(typ),
         irsv::CC.IRInterpretationState,
     )
-        inst isa Union{Core.UpsilonNode,Core.PhiCNode} && return false
+        inst isa Union{UpsilonNode,PhiCNode} && return false
         return @invoke CC.reprocess_instruction!(
-            interp::CC.AbstractInterpreter,
-            idx::Int,
-            bb::Union{Int,Nothing},
-            inst::Any,
-            typ::Any,
-            irsv::CC.IRInterpretationState,
+            interp::CC.AbstractInterpreter, idx, bb, inst, typ, irsv
         )
     end
 end

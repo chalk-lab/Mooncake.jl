@@ -19,6 +19,7 @@ function try_rethrow(x)
         x > 1 && error("")
         x > 0 && throw(DomainError(x))
     catch e
+        x > 2 && rethrow(e)
         e isa ErrorException && rethrow()
         x > 0.7 && return e.val
     end
@@ -120,8 +121,9 @@ end
         TestUtils.test_rule(
             rng, try_rethrow, 0.5; perf_flag, interface_only, is_primitive, mode
         )
-        rule = Mooncake.build_frule(try_rethrow, 2.0)
-        @test_throws ErrorException rule(zero_dual(try_rethrow), Dual(2.0, 1.0))
+        TestUtils.test_rule_throws(rng, try_rethrow, 3.0; err=ErrorException, mode)
+        TestUtils.test_rule_throws(rng, try_rethrow, 2.0; err=ErrorException, mode)
+        rule = Mooncake.build_frule(try_rethrow, 0.8)
         @test isnan(tangent(rule(zero_dual(try_rethrow), Dual(0.8, 1.0))))
     end
 
