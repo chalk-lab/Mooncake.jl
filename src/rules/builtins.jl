@@ -993,7 +993,11 @@ end # IntrinsicsWrappers
 
 # A function with the same semantics as `Core._apply_iterate`, but which is differentiable.
 function _apply_iterate_equivalent(itr, f::F, args::Vararg{Any,N}) where {F,N}
-    vec_args = reduce(vcat, map(collect, args))
+    # Must not convert arguments, as `vcat` promotion does (`Float64` beside `ComplexF64`,
+    # `Irrational`s to `Float64`): mixed element types are collected into `Any[]`.
+    vs = map(collect, args)
+    T = all(v -> eltype(v) === eltype(first(vs)), vs) ? eltype(first(vs)) : Any
+    vec_args = N == 1 ? only(vs) : foldl(append!, vs; init=T[])
     tuple_args = __vec_to_tuple(vec_args)
     return tuple_splat(f, tuple_args)
 end
@@ -1814,6 +1818,8 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         end
     end
 
+    write_real!(r, q) = (r[1]=real(q[1]); nothing)
+
     test_cases = Any[
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, 5.0, 4.0),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, (5.0, 4.0)),
@@ -1840,6 +1846,10 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
             x -> +(x...),
             randn(33),
         ),
+        # Splatted groups whose element types promote must reach the callee unconverted.
+        (false, :none, nothing, (r, q) -> write_real!(r..., q...), [[0.0]], [[2.0 + 0im]]),
+        (false, :none, nothing, (n, x) -> tuple(n..., x...), [1], [2.0]),
+        (false, :none, nothing, (x,) -> +(Irrational[π]..., x...), [2.0]),
         (
             false,
             :none,

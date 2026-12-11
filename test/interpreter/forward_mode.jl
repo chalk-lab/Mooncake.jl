@@ -11,6 +11,21 @@ function foo(x)
     return y
 end
 
+# `y` is unassigned at `try` entry; the `catch` reads the exception and may rethrow it.
+function try_rethrow(x)
+    local y
+    try
+        y = 2x
+        x > 1 && error("")
+        x > 0 && throw(DomainError(x))
+    catch e
+        x > 2 && rethrow(e)
+        e isa ErrorException && rethrow()
+        x > 0.7 && return e.val
+    end
+    return y
+end
+
 # Helpers for the world-advance staleness test below (issue #1218).
 # `stale_fwd_lazy` uses LazyFRule; `stale_fwd_dyn` uses DynamicFRule.
 stale_fwd_inner(x) = Float32(x) * 2.0f0
@@ -103,6 +118,13 @@ end
         is_primitive = false
         mode = ForwardMode
         TestUtils.test_rule(rng, foo, 5.0; perf_flag, interface_only, is_primitive, mode)
+        TestUtils.test_rule(
+            rng, try_rethrow, 0.5; perf_flag, interface_only, is_primitive, mode
+        )
+        TestUtils.test_rule_throws(rng, try_rethrow, 3.0; err=ErrorException, mode)
+        TestUtils.test_rule_throws(rng, try_rethrow, 2.0; err=ErrorException, mode)
+        rule = Mooncake.build_frule(try_rethrow, 0.8)
+        @test isnan(tangent(rule(zero_dual(try_rethrow), Dual(0.8, 1.0))))
     end
 
     @testset "capture in ReturnNode regression test" begin
