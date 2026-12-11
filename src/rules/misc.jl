@@ -32,7 +32,6 @@
 @zero_derivative MinimalCtx Tuple{typeof(verify_args),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_dual_inputs),Tuple}
 @zero_derivative MinimalCtx Tuple{typeof(verify_dual_output),Any,Any}
-@zero_derivative MinimalCtx Tuple{typeof(verify_dual_value),Dual}
 @zero_derivative MinimalCtx Tuple{typeof(verify_rvs_input),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_rvs_output),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_fwds_inputs),Any,Tuple}
@@ -116,8 +115,8 @@ end
 # `rethrow` has no foreigncall rule; preserve the original exception in forward try/catch.
 @is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow)}
 @is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow),Any}
-frule!!(::Dual{typeof(rethrow)}) = rethrow()
-frule!!(::Dual{typeof(rethrow)}, e::Dual) = rethrow(primal(e))
+frule!!(::Lifted{typeof(rethrow)}) = rethrow()
+frule!!(::Lifted{typeof(rethrow)}, e::Lifted) = rethrow(primal(e))
 
 """
     lgetfield(x, f::Val)

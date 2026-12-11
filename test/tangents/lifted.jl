@@ -261,16 +261,19 @@ const NDAC_VecC64 = NDualArray{
     end
 
     @testset "abstract field holding a structured value" begin
-        # Child slots take the held value's type: a declared `Any` reads tuple elements as
-        # lanes. The `P<:Tuple` container branch is reached only through an abstract slot
-        # the IR annotates, which no seed factory builds, so annotate one by hand.
+        # A declared `Any` field type is never a slot's type: construction refuses it, and
+        # the concrete slot reads its structured element as a whole.
         tp = (LiftedTest_Point(1.0, 2.0),)
-        @test tangent(Lifted{Tuple{Any},1}(tp, tangent(zero_lifted(Val(1), tp))), 1)[1] isa
-            Mooncake.Tangent
+        @test_throws "must be concrete" Lifted{Tuple{Any},1}(
+            tp, tangent(zero_lifted(Val(1), tp))
+        )
+        @test tangent(zero_lifted(Val(1), tp), 1)[1] isa Mooncake.Tangent
         # Each lane of a held tuple is the whole tuple's lane, not one element's V.
         tt = ((1.0, 2.0),)
-        @test tangent(Lifted{Tuple{Any},3}(tt, tangent(zero_lifted(Val(3), tt))), 2) ==
-            ((0.0, 0.0),)
+        @test_throws "must be concrete" Lifted{Tuple{Any},3}(
+            tt, tangent(zero_lifted(Val(3), tt))
+        )
+        @test tangent(zero_lifted(Val(3), tt), 2) == ((0.0, 0.0),)
     end
 
     @testset "the unlift terminal refuses a non-leaf" begin
@@ -661,12 +664,20 @@ const NDAC_VecC64 = NDualArray{
     end
 
     @testset "lanes use the runtime primal type" begin
-        for P in (Any, Real, Float64)
-            @test_throws ArgumentError tangent(Lifted{P,1}(3.0, NoDual()), 1)
-            @test_throws ArgumentError tangent(Lifted{P,1,Any}(3.0, NoDual()), 1)
+        @test_throws ArgumentError tangent(Lifted{Float64,1}(3.0, NoDual()), 1)
+        @test_throws ArgumentError tangent(Lifted{Float64,1,Any}(3.0, NoDual()), 1)
+        @test tangent(Lifted{Int,1,Any}(3, NoDual()), 1) === NoTangent()
+        # An abstract slot type cannot be constructed, whatever its forward value.
+        for (P, x, v) in (
+            (Any, 3.0, NoDual()),
+            (Real, 3.0, NoDual()),
+            (Any, 3, NoDual()),
+            (Real, 3.0, NDual(3.0, (1.0,))),
+            (Any, Ptr{Float64}(0), NoDual()),
+        )
+            @test_throws "must be concrete" Lifted{P,1}(x, v)
+            @test_throws "must be concrete" Lifted{P,1,Any}(x, v)
         end
-        @test tangent(Lifted{Any,1,Any}(3, NoDual()), 1) === NoTangent()
-        @test_throws "`NoDual`" tangent(Lifted{Any,1}(Ptr{Float64}(0), NoDual()), 1)
     end
 
     @testset "lane bounds" begin

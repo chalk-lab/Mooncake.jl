@@ -158,7 +158,7 @@ may be required if it is not.
 end
 
 """
-    zero_derivative(f::Dual, x::Vararg{Dual,N}) where {N}
+    zero_derivative(f::Lifted, x::Vararg{Lifted,N}) where {N}
 
 Utility functionality for constructing `frule!!`s for functions whose derivatives always
 return zero.
@@ -169,19 +169,19 @@ NOTE: you should only make use of this function if you cannot make use of the
 You make use of this functionality by writing a method of `Mooncake.frule!!`, and
 passing all of its arguments (including the function itself) to this function. For example:
 ```jldoctest; setup = :(using Mooncake: NoRData)
-julia> import Mooncake: zero_derivative, DefaultCtx, zero_dual, frule!!, Dual
+julia> import Mooncake: zero_derivative, zero_lifted, frule!!, Lifted
 
 julia> foo(x::Vararg{Int}) = 5
 foo (generic function with 1 method)
 
-julia> frule!!(f::Dual{typeof(foo)}, x::Vararg{Dual{Int}}) = zero_derivative(f, x...);
+julia> frule!!(f::Lifted{typeof(foo)}, x::Vararg{Lifted{Int}}) = zero_derivative(f, x...);
 
-julia> frule!!(zero_dual(foo), zero_dual(3), zero_dual(2))
-Dual{Int64, NoTangent}(5, NoTangent())
+julia> frule!!(zero_lifted(Val(1), foo), zero_lifted(Val(1), 3), zero_lifted(Val(1), 2))
+Lifted{Int64, 1, Mooncake.NoDual}(5, Mooncake.NoDual())
 ```
 """
-@inline function zero_derivative(f::Dual, x::Vararg{Dual,N}) where {N}
-    return zero_dual(primal(f)(map(primal, x)...))
+@inline function zero_derivative(f::Lifted{F,W}, x::Vararg{Lifted,N}) where {F,W,N}
+    return zero_lifted(Val(W), primal(f)(tuple_map(primal, x)...))
 end
 
 """
@@ -200,7 +200,8 @@ as `ChainRulesCore.@non_differentiable`.
 
 For example:
 ```jldoctest; setup = :(using Mooncake: NoRData)
-julia> using Mooncake: @zero_derivative, DefaultCtx, zero_dual, zero_fcodual, frule!!, rrule!!, is_primitive, ForwardMode, ReverseMode
+julia> using Mooncake: @zero_derivative, DefaultCtx, zero_lifted, zero_fcodual,
+           frule!!, rrule!!, is_primitive, ForwardMode, ReverseMode
 
 julia> foo(x) = 5
 foo (generic function with 1 method)
@@ -213,8 +214,8 @@ true
 julia> is_primitive(DefaultCtx, ReverseMode, Tuple{typeof(foo), Any}, Base.get_world_counter())
 true
 
-julia> frule!!(zero_dual(foo), zero_dual(3.0))
-Mooncake.Dual{Int64, NoTangent}(5, NoTangent())
+julia> frule!!(zero_lifted(Val(1), foo), zero_lifted(Val(1), 3.0))
+Mooncake.Lifted{Int64, 1, Mooncake.NoDual}(5, Mooncake.NoDual())
 
 julia> rrule!!(zero_fcodual(foo), zero_fcodual(3.0))[2](NoRData())
 (NoRData(), 0.0)
@@ -269,7 +270,7 @@ function _is_vararg_expr(ex)
            ex.args[1].args[1] == :Vararg
 end
 
-# Given an escaped Vararg expression and a wrapper type symbol (e.g. :(Mooncake.Dual)),
+# Given an escaped Vararg expression and a wrapper type symbol (e.g. :(Mooncake.CoDual)),
 # produce the appropriate Vararg type for the rule signature:
 #   Vararg        -> Vararg{wrapper}
 #   Vararg{T}     -> Vararg{wrapper{<:T}}
@@ -278,7 +279,7 @@ end
 # caller's scope (parse_signature_expr already escaped the whole arg as one unit).
 function _vararg_wrapped_type(vararg_esc_expr, wrapper)
     inner = vararg_esc_expr.args[1]
-    # Bare `Vararg` maps to `Vararg{wrapper}` without `<:` — any Dual/CoDual matches,
+    # Bare `Vararg` maps to `Vararg{wrapper}` without `<:` — any Lifted/CoDual matches,
     # consistent with `Vararg` meaning `Vararg{Any}`.
     inner == :Vararg && return :(Vararg{$wrapper})
     # inner is Expr(:curly, :Vararg, T) or Expr(:curly, :Vararg, T, N)
@@ -288,12 +289,54 @@ function _vararg_wrapped_type(vararg_esc_expr, wrapper)
     return :(Vararg{$wrapper{<:$T},$N})
 end
 
+# Kind-typed arguments need `Type` bounds: `Lifted{<:DataType}` excludes the inferred
+# existential `Lifted{Type{_A}} where _A`, causing an `unreachable` at runtime.
+# Share `lifted_type`'s kind set; ordinary types and reverse bounds stay unchanged.
+@inline _fwd_zd_arg_bound(::Type{T}) where {T} = _is_metatype_kind(T) ? Type : T
+
+# Widening maps declarations for several kinds to one `frule!!` signature, and redefining
+# a method is an error during precompilation. Only widened signatures are checked, so an
+# ordinary declaration that duplicates a hand-written rule still fails loudly.
+_has_method(f, sig) = any(m -> m.sig == sig, methods(f, Base.tuple_type_tail(sig)))
+
+# Find static-parameter references, including inside escaped and nested expressions.
+_collect_expr_symbols!(acc::Set{Symbol}, e::Symbol) = (push!(acc, e); acc)
+function _collect_expr_symbols!(acc::Set{Symbol}, e::Expr)
+    (foreach(a -> _collect_expr_symbols!(acc, a), e.args); acc)
+end
+_collect_expr_symbols!(acc::Set{Symbol}, ::Any) = acc
+
+# The name a `where` parameter binds, without its bounds: `T` in `T<:B`, `T>:B`, `A<:T<:B`.
+_where_param_name(s::Symbol) = s
+function _where_param_name(e::Expr)
+    e.head === :escape && return _where_param_name(e.args[1])
+    return e.head === :comparison ? e.args[3] : e.args[1]
+end
+
 function _zero_derivative_impl(ctx, sig, mode)
 
     # Parse the signature, and construct the rule definition. If it is a vararg definition,
     # then the last argument requires special treatment.
     arg_type_symbols, where_params = parse_signature_expr(sig)
     arg_names = map(n -> Symbol("x_$n"), eachindex(arg_type_symbols))
+
+    # Widen kind bounds unless the argument mentions a static parameter: function calls
+    # involving static parameters are invalid in method-signature type positions.
+    where_syms = if where_params === nothing
+        Set{Symbol}()
+    else
+        Set{Symbol}(map(_where_param_name, where_params))
+    end
+    # Type widening is limited to fixed arguments; Vararg{DataType} and
+    # @from_chainrules type arguments retain their narrow bounds.
+    widenable(t) = isdisjoint(_collect_expr_symbols!(Set{Symbol}(), t), where_syms)
+    _lifted_bound = function (t)
+        if widenable(t)
+            return :(Mooncake.Lifted{<:Mooncake._fwd_zd_arg_bound($t)})
+        else
+            return :(Mooncake.Lifted{<:$t})
+        end
+    end
 
     # Detect Vararg in a non-last position, which is invalid Julia and would silently
     # produce a broken rule. Return a throw expression (rather than throwing here) so that
@@ -309,9 +352,9 @@ function _zero_derivative_impl(ctx, sig, mode)
 
     is_vararg = _is_vararg_expr(arg_type_symbols[end])
     if is_vararg
-        arg_types_deriv = vcat(
-            map(t -> :(Mooncake.Dual{<:$t}), arg_type_symbols[1:(end - 1)]),
-            _vararg_wrapped_type(arg_type_symbols[end], :(Mooncake.Dual)),
+        arg_types_lifted = vcat(
+            map(_lifted_bound, arg_type_symbols[1:(end - 1)]),
+            _vararg_wrapped_type(arg_type_symbols[end], :(Mooncake.Lifted)),
         )
         arg_types_adjoint = vcat(
             map(t -> :(Mooncake.CoDual{<:$t}), arg_type_symbols[1:(end - 1)]),
@@ -322,7 +365,7 @@ function _zero_derivative_impl(ctx, sig, mode)
         body_deriv = Expr(:call, Mooncake.zero_derivative, tmp..., splat_symbol)
         body_adjoint = Expr(:call, Mooncake.zero_adjoint, tmp..., splat_symbol)
     else
-        arg_types_deriv = map(t -> :(Mooncake.Dual{<:$t}), arg_type_symbols)
+        arg_types_lifted = map(_lifted_bound, arg_type_symbols)
         arg_types_adjoint = map(t -> :(Mooncake.CoDual{<:$t}), arg_type_symbols)
         body_deriv = Expr(:call, Mooncake.zero_derivative, arg_names...)
         body_adjoint = Expr(:call, Mooncake.zero_adjoint, arg_names...)
@@ -345,10 +388,21 @@ function _zero_derivative_impl(ctx, sig, mode)
     # define both the frule and rrule, and rely on the method of `is_primitive` defined
     # above to determine whether or not they do anything. This might inflate the method
     # table a bit for `frule!!` and `rrule!!` unnecessarily, but it will be robust.
-    frule_ex = construct_frule_def(arg_names, arg_types_deriv, where_params, body_deriv)
+    frule_lifted_ex = construct_frule_def(
+        arg_names, arg_types_lifted, where_params, body_deriv
+    )
+    frule_sig = :(Tuple{typeof(Mooncake.frule!!),$(arg_types_lifted...)})
+    where_params === nothing || (frule_sig = Expr(:where, frule_sig, where_params...))
+    fixed_args = is_vararg ? arg_type_symbols[1:(end - 1)] : arg_type_symbols
+    widened = :(any(Mooncake._is_metatype_kind, ($(filter(widenable, fixed_args)...),)))
+    frule_lifted_ex = quote
+        if !($widened && Mooncake._has_method(Mooncake.frule!!, $frule_sig))
+            $frule_lifted_ex
+        end
+    end
     rrule_ex = construct_rrule_def(arg_names, arg_types_adjoint, where_params, body_adjoint)
 
-    return Expr(:block, is_primitive_ex, frule_ex, rrule_ex)
+    return Expr(:block, is_primitive_ex, frule_lifted_ex, rrule_ex)
 end
 
 """
@@ -415,6 +469,8 @@ For primal `p` and a tangent used by ChainRules `cr_tangent`, returns the tangen
 something that Mooncake can use.
 """
 mooncake_tangent(p, ::CRC.NoTangent) = NoTangent()
+# Match the primal's precision so packed lanes do not infer a `Union`.
+mooncake_tangent(p::P, t::IEEEFloat) where {P<:IEEEFloat} = convert(P, t)
 mooncake_tangent(p, t::IEEEFloat) = t
 mooncake_tangent(p::Array, t::Array{<:IEEEFloat}) = t
 mooncake_tangent(p::Array, t::Array) = map(mooncake_tangent, p, t)
@@ -548,11 +604,16 @@ end
     typeof(nan_tangent_guard),L,T
 } where {L<:Union{FloatOrComplex,HalfFloat},T<:Union{FloatOrComplex,HalfFloat}}
 function frule!!(
-    ::Dual{typeof(nan_tangent_guard)}, dy::Dual{L}, t::Dual{T}
-) where {L<:Union{FloatOrComplex,HalfFloat},T<:Union{FloatOrComplex,HalfFloat}}
-    # Mask the direction only when both the factor and its direction are zero.
-    dt = iszero(primal(dy)) ? nan_tangent_guard(tangent(dy), tangent(t)) : tangent(t)
-    return Dual(nan_tangent_guard(primal(dy), primal(t)), dt)
+    ::Lifted{typeof(nan_tangent_guard),N}, dy::Lifted{L,N}, t::Lifted{T,N}
+) where {N,L<:Union{FloatOrComplex,HalfFloat},T<:Union{FloatOrComplex,HalfFloat}}
+    dt = ntuple(Val(N)) do k
+        if iszero(primal(dy))
+            nan_tangent_guard(tangent(dy, k), tangent(t, k))
+        else
+            tangent(t, k)
+        end
+    end
+    return _lift_from_lanes(nan_tangent_guard(primal(dy), primal(t)), dt)
 end
 
 """
@@ -612,21 +673,150 @@ function notimplemented_tangent_guard(dy)
 end
 
 """
-    frule_wrapper(f::Dual, args::Dual...)
+    frule_wrapper(f::Lifted, args::Lifted...)
 
 Implements an `frule!!` for `f` applied to `args` by calling `ChainRulesCore.frule`.
+
+`ChainRulesCore.frule` computes one JVP per call, so a chunked slot of width `Nw`
+is handled by calling it once per lane: lane `k`'s arg tangents come from
+`tangent(arg, k)`, and the `Nw` resulting output tangents are packed back into a
+single width-`Nw` output slot. Since each lane recomputes the primal, imported frules
+must be deterministic and have no hidden state.
 """
-function frule_wrapper(fargs::Vararg{Dual,N}) where {N}
-    tangents = tuple_map(to_cr_tangent ∘ tangent, fargs)
-    Ω, dΩ = CRC.frule(tangents, tuple_map(primal, fargs)...)
-    return Dual(Ω, mooncake_tangent(Ω, dΩ))
+function frule_wrapper(fargs::Vararg{Lifted,Nargs}) where {Nargs}
+    return _frule_wrapper(Val(_lifted_width(fargs[1])), fargs)
 end
 
-function frule_wrapper(::Dual{typeof(Core.kwcall)}, fargs::Vararg{Dual,N}) where {N}
+function frule_wrapper(
+    fkw::Lifted{typeof(Core.kwcall)}, fargs::Vararg{Lifted,Nargs}
+) where {Nargs}
+    return _frule_wrapper_kw(Val(_lifted_width(fkw)), fargs)
+end
+
+@inline function _frule_wrapper(::Val{1}, fargs)
+    tangents = tuple_map(to_cr_tangent ∘ last ∘ unlift, fargs)
+    Ω, dΩ = CRC.frule(tangents, tuple_map(primal, fargs)...)
+    return lift(Ω, mooncake_tangent(Ω, dΩ))
+end
+
+@inline function _frule_wrapper(::Val{Nw}, fargs) where {Nw}
+    primals = tuple_map(primal, fargs)
+    lanes = ntuple(Val(Nw)) do k
+        CRC.frule(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
+    end
+    Ω = lanes[1][1]
+    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
+end
+
+@inline function _frule_wrapper_kw(::Val{1}, fargs)
     primals = map(primal, fargs)
-    tangents = map(to_cr_tangent ∘ tangent, fargs[2:end])
+    tangents = map(to_cr_tangent ∘ last ∘ unlift, fargs[2:end])
     Ω, dΩ = Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
-    return Dual(Ω, mooncake_tangent(Ω, dΩ))
+    return lift(Ω, mooncake_tangent(Ω, dΩ))
+end
+
+@inline function _frule_wrapper_kw(::Val{Nw}, fargs) where {Nw}
+    primals = map(primal, fargs)
+    rest = fargs[2:end]
+    lanes = ntuple(Val(Nw)) do k
+        tangents = map(s -> to_cr_tangent(tangent(s, k)), rest)
+        Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
+    end
+    Ω = lanes[1][1]
+    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
+end
+
+# Pack the supported ChainRules result shapes into canonical width-Nw slots.
+@inline function _lift_from_lanes(y::T, dys::NTuple{Nw,T}) where {T<:IEEEFloat,Nw}
+    return Lifted{T,Nw}(y, NDual{T,Nw}(y, dys))
+end
+@inline function _lift_from_lanes(
+    y::Complex{R}, dys::NTuple{Nw,Complex{R}}
+) where {R<:IEEEFloat,Nw}
+    re_nd = NDual{R,Nw}(real(y), map(real, dys))
+    im_nd = NDual{R,Nw}(imag(y), map(imag, dys))
+    return Lifted{Complex{R},Nw}(y, Complex{NDual{R,Nw}}(re_nd, im_nd))
+end
+# Accept lanes of any `Array` type: for an `Array{<:FloatOrComplex}` result, a lane of the
+# wrong shape or element type then raises as `lift` does at width 1.
+@inline function _lift_from_lanes(
+    y::A, dys::NTuple{Nw,Array}
+) where {E,A<:AbstractArray{E},Nw}
+    return _lift_from_lanes(_storage_kind(E), y, dys)
+end
+@inline function _lift_from_lanes(
+    ::NumericStorage, y::A, dys::NTuple{Nw,Array}
+) where {E<:FloatOrComplex,D,A<:Array{E,D},Nw}
+    # `NDualArray` checks axes too, but lanes of mixed types match none of its methods.
+    Nfwd._check_seed_axes(y, dys)
+    return Lifted{A,Nw}(y, NDualArray{E,Nw,D,A}(y, dys))
+end
+# Bottom storage has no partials to preserve.
+@inline function _lift_from_lanes(
+    ::StructuralStorage, y::A, dys::NTuple{Nw,A}
+) where {A<:AbstractArray{Union{}},Nw}
+    return zero_lifted(Val(Nw), y)
+end
+# CRC.NoTangent can accompany a differentiable result (floor/round/sign): use its
+# canonical zero V, as width 1 does via `lift`, rather than assuming `NoDual`.
+# A non-empty lane tuple keeps this method disjoint from the typed ones at zero lanes.
+@inline function _lift_from_lanes(y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) where {M}
+    return zero_lifted(Val(M + 1), y)
+end
+# Seed one zero V over the whole tuple and copy the lanes in: an array reached twice, or
+# two headers over one buffer, must share one partials buffer, as with `lift` at width 1.
+@inline function _lift_from_lanes(y::Tuple, dys::NTuple{Nw,Tuple}) where {Nw}
+    # A bits V holds no storage to share, and building the cache allocates.
+    c = isbitstype(dual_type(Val(Nw), typeof(y))) ? NoCache() : IdDict{Any,Any}()
+    v = _fill_lanes!(tangent(zero_lifted(Val(Nw), y)), y, dys, c)
+    # `_fill_lanes!` does not walk a zero subtree, which may hold storage a sibling also
+    # reaches; `lift` walks every lane and refuses the conflict there.
+    haskey(c, Val(:zero_lanes)) && foreach(dy -> lift(y, dy), dys)
+    return Lifted{typeof(y),Nw}(y, v)
+end
+# Generate static arity to avoid generic `ntuple(length(y))` overhead for imported
+# tuple-returning rules.
+@generated function _fill_lanes!(v::Tuple, y::Tuple, dys::NTuple{Nw,Tuple}, c) where {Nw}
+    L = length(y.parameters)
+    elems = Any[]
+    for i in 1:L
+        lane_tuple = Expr(:tuple, (:(dys[$k][$i]) for k in 1:Nw)...)
+        push!(elems, :(_fill_lanes!(v[$i], y[$i], $lane_tuple, c)))
+    end
+    return Expr(:tuple, elems...)
+end
+# A later write to shared storage overwrites an earlier one, so refuse lanes that differ.
+@inline function _fill_lanes!(
+    v::NDualArray, y::A, dys::NTuple{Nw,A}, c::IdDict
+) where {E<:FloatOrComplex,A<:Array{E},Nw}
+    Nfwd._check_seed_axes(y, dys)
+    foreach(1:Nw) do k
+        _check_seed!(c, (_storage_id(y), k), _storage_offset(y), dys[k])
+        copyto!(tangent_view(v, k), dys[k])
+    end
+    return v
+end
+@inline function _fill_lanes!(v, y, ::Tuple{NoTangent,Vararg{NoTangent}}, c)
+    isbits(y) || (c[Val(:zero_lanes)] = nothing)
+    return v
+end
+# A non-differentiable tuple's V is one `NoDual`, which holds no lanes to fill.
+@inline _fill_lanes!(v::NoDual, _, ::NTuple{Nw,Tuple}, _) where {Nw} = v
+# Leaves that cannot alias; `_lift_from_lanes` refuses unsupported results and bad lanes.
+@inline _fill_lanes!(_, y, dys, _) = tangent(_lift_from_lanes(y, dys))
+# Width 1's generic `lift` accepts more shapes; unsupported wider results must raise
+# a clear ArgumentError instead of a MethodError.
+@noinline _lift_from_lanes(y, dys::Tuple) = _lift_from_lanes(StructuralStorage(), y, dys)
+@noinline function _lift_from_lanes(
+    ::Union{NumericStorage,StructuralStorage}, y, dys::Tuple
+)
+    msg =
+        "`_lift_from_lanes` supports results that are " *
+        "real or complex IEEE-float scalars, dense `Array`s of those, tuples of those, " *
+        "or fully non-differentiable; got an unsupported result of type $(typeof(y)) " *
+        "(`@from_chainrules` rules reach this at chunk width > 1). " *
+        "Restrict the rule to those result types."
+    return throw(ArgumentError(msg))
 end
 
 function construct_frule_wrapper_def(arg_names, arg_types, where_params)
@@ -736,7 +926,8 @@ Convenience functionality to assist in using `ChainRuleCore.frule`s and
 ## A Basic Example
 
 ```jldoctest; setup = :(using Random: Xoshiro)
-julia> using Mooncake: @from_chainrules, DefaultCtx, frule!!, rrule!!, Dual, zero_dual, zero_fcodual, TestUtils
+julia> using Mooncake: @from_chainrules, DefaultCtx, frule!!, rrule!!, lift,
+           NoTangent, zero_fcodual, TestUtils
 
 julia> import ChainRulesCore
 
@@ -751,8 +942,10 @@ julia> function ChainRulesCore.rrule(::typeof(foo), x::Real)
 
 julia> @from_chainrules DefaultCtx Tuple{typeof(foo), Base.IEEEFloat}
 
-julia> frule!!(zero_dual(foo), Dual(5.0, 2.0))
-Dual{Float64, Float64}(25.0, 10.0)
+julia> y = frule!!(lift(foo, NoTangent()), lift(5.0, 2.0));
+
+julia> Mooncake.primal(y), Mooncake.tangent(y, 1)
+(25.0, 10.0)
 
 julia> rrule!!(zero_fcodual(foo), zero_fcodual(5.0))[2](1.0)
 (NoRData(), 5.0)
@@ -853,15 +1046,15 @@ end
 function _from_chainrules_impl(ctx, sig::Expr, has_kwargs::Bool, mode)
     arg_type_syms, where_params = parse_signature_expr(sig)
     arg_names = map(n -> Symbol("x_$n"), eachindex(arg_type_syms))
-    dual_arg_types = map(t -> :(Mooncake.Dual{<:$t}), arg_type_syms)
+    lifted_arg_types = map(t -> :(Mooncake.Lifted{<:$t}), arg_type_syms)
     codual_arg_types = map(t -> :(Mooncake.CoDual{<:$t}), arg_type_syms)
 
     # Determine which rules to generate based on mode
     include_frule = (mode === Mode) || (mode === ForwardMode)
     include_rrule = (mode === Mode) || (mode === ReverseMode)
 
-    frule_expr = if include_frule
-        construct_frule_wrapper_def(arg_names, dual_arg_types, where_params)
+    frule_lifted_expr = if include_frule
+        construct_frule_wrapper_def(arg_names, lifted_arg_types, where_params)
     else
         nothing
     end
@@ -882,13 +1075,13 @@ function _from_chainrules_impl(ctx, sig::Expr, has_kwargs::Bool, mode)
                 return true
             end
         end
-        kwargs_frule_expr = if include_frule
+        kwargs_frule_lifted_expr = if include_frule
             construct_frule_wrapper_def(
                 vcat(:_kwcall, :kwargs, arg_names),
                 vcat(
-                    :(Mooncake.Dual{typeof(Core.kwcall)}),
-                    :(Mooncake.Dual{<:NamedTuple}),
-                    dual_arg_types,
+                    :(Mooncake.Lifted{typeof(Core.kwcall)}),
+                    :(Mooncake.Lifted{<:NamedTuple}),
+                    lifted_arg_types,
                 ),
                 where_params,
             )
@@ -910,7 +1103,7 @@ function _from_chainrules_impl(ctx, sig::Expr, has_kwargs::Bool, mode)
         end
     else
         kw_is_primitive = nothing
-        kwargs_frule_expr = nothing
+        kwargs_frule_lifted_expr = nothing
         kwargs_rrule_expr = nothing
     end
 
@@ -926,10 +1119,10 @@ function _from_chainrules_impl(ctx, sig::Expr, has_kwargs::Bool, mode)
         !isnothing,
         [
             is_primitive_expr,
-            frule_expr,
+            frule_lifted_expr,
             rrule_expr,
             kw_is_primitive,
-            kwargs_frule_expr,
+            kwargs_frule_lifted_expr,
             kwargs_rrule_expr,
         ],
     )
