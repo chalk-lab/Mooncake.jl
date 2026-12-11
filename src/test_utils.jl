@@ -1921,7 +1921,7 @@ function _test_tangent_splitting_internal(
 
     # Check that when the zero element is asked from the primal type alone, the result is
     # either an instance of R _or_ a `CannotProduceZeroRDataFromType`.
-    test_opt_flag && test_opt(zero_rdata_from_type, Tuple{Type{P}})
+    test_opt_flag && test_opt(zero_rdata_from_type, Tuple{_primal_typeof(P)})
     rzero_from_type = @inferred zero_rdata_from_type(P)
     @test rzero_from_type isa R || rzero_from_type isa CannotProduceZeroRDataFromType
     @test can_make_zero != isa(rzero_from_type, CannotProduceZeroRDataFromType)
