@@ -633,15 +633,21 @@ function frule!!(::Dual{typeof(Base._unsetindex!)}, x::Dual{<:MemoryRef})
     Base._unsetindex!(tangent(x))
     return x
 end
-function rrule!!(
-    f::CoDual{typeof(Base._unsetindex!)}, x::CoDual{<:MemoryRef{P},<:MemoryRef{V}}
-) where {P,V}
-    # `_unsetindex!` leaves isbits unions and pointer-free inline elements in place.
+function rrule!!(::CoDual{typeof(Base._unsetindex!)}, x::CoDual{<:MemoryRef})
+    return unset_rrule!!(Base._unsetindex!, x, x, (NoRData(), NoRData()))
+end
+
+# Unset the slot of `x` with `unset!`, applied to the primal and tangent separately, and
+# return `y` with a pullback that restores the slot and returns `rdata`.
+function unset_rrule!!(
+    unset!::F, y::CoDual, x::CoDual{<:MemoryRef{P},<:MemoryRef{V}}, rdata
+) where {F,P,V}
+    # An unset leaves isbits unions and pointer-free inline elements in place.
     arrayelem = Base.datatype_arrayelem(typeof(x.x.mem))
     if arrayelem == 2 || (arrayelem == 0 && Base.datatype_pointerfree(P::DataType))
-        Base._unsetindex!(x.x) # Preserve the primal's native bounds check.
-        Base._unsetindex!(x.dx)
-        return x, NoPullback(f, x)
+        unset!(x.x) # Preserve the primal's native bounds check.
+        unset!(x.dx)
+        return y, NoPullback(rdata)
     end
     to_save = isassigned(x.x)
     old_x = Ref{Tuple{P,V}}()
@@ -650,19 +656,44 @@ function rrule!!(
             memoryrefget(x.x, :not_atomic, true), memoryrefget(x.dx, :not_atomic, true)
         )
     end
-    Base._unsetindex!(x.x)
-    Base._unsetindex!(x.dx)
+    unset!(x.x)
+    unset!(x.dx)
 
     # Pointer-free inline elements are left in place, so their cotangent passes through.
     to_restore = to_save && !isassigned(x.x)
-    function _unsetindex!_pullback!!(::NoRData)
+    function unset_pullback!!(::NoRData)
         if to_restore
             memoryrefset!(x.x, old_x[][1], :not_atomic, true)
             memoryrefset!(x.dx, old_x[][2], :not_atomic, true)
         end
-        return NoRData(), NoRData()
+        return rdata
     end
-    return x, _unsetindex!_pullback!!
+    return y, unset_pullback!!
+end
+
+@static if isdefined(Core, :memoryrefunset!)
+    # From Julia 1.14, `Base.unsetindex!` clears a slot with this builtin.
+    @is_primitive MinimalCtx Tuple{typeof(Core.memoryrefunset!),MemoryRef,Symbol,Bool}
+    function frule!!(
+        ::Dual{typeof(Core.memoryrefunset!)},
+        x::Dual{<:MemoryRef},
+        order::Dual{Symbol},
+        boundscheck::Dual{Bool},
+    )
+        Core.memoryrefunset!(primal(x), primal(order), primal(boundscheck))
+        Core.memoryrefunset!(tangent(x), primal(order), primal(boundscheck))
+        return zero_dual(nothing)
+    end
+    function rrule!!(
+        ::CoDual{typeof(Core.memoryrefunset!)},
+        x::CoDual{<:MemoryRef},
+        order::CoDual{Symbol},
+        boundscheck::CoDual{Bool},
+    )
+        unset!(ref) = Core.memoryrefunset!(ref, primal(order), primal(boundscheck))
+        y = zero_fcodual(nothing)
+        return unset_rrule!!(unset!, y, x, ntuple(_ -> NoRData(), 4))
+    end
 end
 
 # Core.memoryrefsetonce!
@@ -1091,6 +1122,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:memory})
                 Memory{Tuple{Float64,Vector{Float64}}}([(1.0, [2.0]), (3.0, [4.0])]), 2
             ),
         ),
+        if isdefined(Core, :memoryrefunset!)
+            [
+                (false, :none, nothing, Core.memoryrefunset!, ref, :not_atomic, bc) for
+                ref in [
+                    [ref for (ref, _) in assignable_refs]
+                    memoryref(Memory{Tuple{Float64,Vector{Float64}}}([(1.0, [2.0])]), 1)
+                ] for bc in [false, true]
+            ]
+        else
+            []
+        end,
         (
             false,
             :stability,
