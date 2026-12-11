@@ -952,8 +952,9 @@ function test_frule_performance(
             @test count_allocs(f, x...) == 0
         end
 
-        # Test allocations in forwards-mode.
-        __forwards(rule, f_ḟ, x_ẋ...)
+        # Test allocations in forwards-mode. Warm up through `count_allocs`: on Julia 1.14 a
+        # library `ccall`, such as BLAS's, allocates once per compiled caller on first use.
+        count_allocs(__forwards, rule, f_ḟ, x_ẋ...)
         @test count_allocs(__forwards, rule, f_ḟ, x_ẋ...) == 0
     end
 end
