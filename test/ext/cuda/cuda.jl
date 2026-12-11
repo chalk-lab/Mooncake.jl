@@ -350,9 +350,9 @@ end
         _accumulate_init(a, x) = sum(accumulate(+, x; init=a))
         _accumulate_init_d1(a, x) = sum(accumulate(+, x; dims=1, init=a))
         _accumulate_init_widens(x) = sum(accumulate(+, x; init=1.0f0))
-        # Scanning along a dimension the array does not have copies the input and returns
-        # before `init` is applied, so the primal does not depend on it and neither may the
-        # derivative — the array's adjoint already took that path, only `init` had not.
+        # Before Julia 1.14, scanning along a dimension the array does not have copies the
+        # input and returns before `init` is applied, so the primal does not depend on it and
+        # neither may the derivative. From Julia 1.14 `init` applies there too.
         _accumulate_init_outdim(a, x) = sum(accumulate(+, x; dims=2, init=a))
         _accumulate_init_outdim3(a, m) = sum(accumulate(+, m; dims=3, init=a))
         # An index array carries no derivative, but a float `init` widens the output and
