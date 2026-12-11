@@ -20,9 +20,13 @@
         @test_throws ErrorException Mooncake.__extract_foreigncall_name(:(sin(1.0)))
 
         if isdefined(Base.Libc.Libdl, :LazyLibrary)
-            lib = Base.Libc.Libdl.LazyLibrary(
-                Base.Libc.Libdl.dlpath(BLAS.libblastrampoline)
-            )
+            bundled = Base.Libc.Libdl.dlpath(BLAS.libblastrampoline)
+            lib = Base.Libc.Libdl.LazyLibrary(bundled)
+            @test Mooncake.__extract_foreigncall_name((:foo, lib)) ===
+                Val((:foo, Symbol(basename(bundled))))
+            # A library outside Julia keeps its path: the name also loads it.
+            outside = cp(bundled, joinpath(mktempdir(), basename(bundled)))
+            lib = Base.Libc.Libdl.LazyLibrary(outside)
             @test Mooncake.__extract_foreigncall_name((:foo, lib)) ===
                 Val((:foo, Symbol(Base.Libc.Libdl.dlpath(lib))))
         end
