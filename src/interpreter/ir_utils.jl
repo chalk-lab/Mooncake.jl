@@ -254,6 +254,24 @@ function __infer_ir!(ir, interp::CC.AbstractInterpreter, mi::CC.MethodInstance)
     return ir
 end
 
+# Julia 1.10 reprocess_instruction! lacks Upsilon/PhiC handling and can replace refined
+# Upsilons with QuoteNodes, failing PhiC verification. Leave both untouched.
+@static if VERSION < v"1.11"
+    function CC.reprocess_instruction!(
+        interp::BugPatchInterpreter,
+        idx::Int,
+        bb::Union{Int,Nothing},
+        @nospecialize(inst),
+        @nospecialize(typ),
+        irsv::CC.IRInterpretationState,
+    )
+        inst isa Union{UpsilonNode,PhiCNode} && return false
+        return @invoke CC.reprocess_instruction!(
+            interp::CC.AbstractInterpreter, idx, bb, inst, typ, irsv
+        )
+    end
+end
+
 # In automatically generated code, it is meaningless to include code coverage effects.
 # Moreover, it seems to cause some serious inference problems. Consequently, it makes sense
 # to remove such effects before optimising IRCode.
