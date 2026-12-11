@@ -1903,7 +1903,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloa
         end...,
 
         # axpy!(n, a, x, incx, x, incx): X and Y are the same array.
-        map_prod([1, 3, 11], [1, 2]) do (n, incx)
+        # Real P only: complex gives a wrong primal on x86 OpenBLAS; BLAS forbids the alias.
+        map_prod(P <: BlasRealFloat ? [1, 3, 11] : Int[], [1, 2]) do (n, incx)
             flags = (false, :stability, nothing)
             x = randn(rng, P, n * incx)
             return (flags..., BLAS.axpy!, n, randn(rng, P), x, incx, x, incx)

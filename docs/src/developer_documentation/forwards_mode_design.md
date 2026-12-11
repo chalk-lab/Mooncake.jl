@@ -137,7 +137,11 @@ Suppose that we have (somehow) produced a supposed forwards-rule. To check that 
 1. all primal state after running the rule is approximately the same as all primal state after running the primal, and
 2. the inner product between all tangents (both output and input) and a random tangent vector after running the rule is approximately the same as the estimate of the same quantity produced by finite differencing or reverse-mode AD.
 
-We already have the functionality to do this in a very general way (see [`Mooncake.TestUtils.test_rule`](@ref)).
+[`Mooncake.TestUtils.test_rule`](@ref) checks these properties. By default, it tests
+forward rules at widths 1 and 8, checks canonical representations, and compares each
+wide lane with a width-one run seeded with the same direction. A value of a shape the
+comparison does not support is recorded as a skipped comparison, as is any value its
+presence leaves uncompared.
 
 ## Hand-Written Rules
 
