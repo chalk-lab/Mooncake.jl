@@ -290,7 +290,11 @@ function optimise_ir!(ir::IRCode; show_ir=false, do_inline=true, interp=nothing)
     CC.verify_ir(ir)
     ir = __strip_coverage!(ir)
     ir = CC.compact!(ir)
-    @static if VERSION ≥ v"1.13-"
+    @static if VERSION ≥ v"1.14-"
+        # 1.14 inlines the callee body that inference recorded at the call site, not the
+        # one in `interp`'s cache, so infer with `interp` to keep its primitives as calls.
+        infer_interp = isnothing(interp) ? CC.NativeInterpreter() : interp
+    elseif VERSION ≥ v"1.13-"
         infer_interp = CC.NativeInterpreter()
     else
         # 319 -- see patch_for_319.jl for context
