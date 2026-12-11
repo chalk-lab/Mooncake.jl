@@ -4844,23 +4844,23 @@ _realprojector(::Type) = identity
 # means of the reduced shape, returns NaN for an empty array, and scales after summing.
 const _GPU_VARM_PRESCALES = pkgversion(GPUArrays) < v"12.4.0"
 
-# Real eltypes only, unlike the scalar-m rules below: GPUArrays' accelerated method
-# is `varm(A::AbstractGPUArray{<:Real}, M::AbstractArray{<:Real}; dims, corrected)`.
-# Complex arrays fall through to Statistics' generic centralize_sumabs2!, which
-# scalar-indexes and cannot run on GPU, so a rule covering them would make AD succeed
-# where the primal throws. Mixed real precisions need no tie here, unlike scalar-m
-# below: this method has no n==0 type bifurcation, so its output type is always
-# concrete.
+# GPUArrays' method takes real arrays before 12.4 and real or complex ones from 12.4, with a
+# real result. Before 12.4 complex arrays fall through to Statistics' generic
+# centralize_sumabs2!, which scalar-indexes and cannot run on GPU, so a rule covering them
+# there would make AD succeed where the primal throws. Mixed precisions need no tie here,
+# unlike scalar-m below: this method has no n==0 type bifurcation, so its output type is
+# always concrete.
+const _CuVarmArray = _GPU_VARM_PRESCALES ? CuFloatArray : CuMaybeComplexArray
 @is_primitive(
     MinimalCtx,
-    Tuple{typeof(Core.kwcall),NamedTuple,typeof(varm),CuFloatArray,CuFloatArray},
+    Tuple{typeof(Core.kwcall),NamedTuple,typeof(varm),_CuVarmArray,_CuVarmArray},
 )
 function frule!!(
     ::Dual{typeof(Core.kwcall)},
     kw::Dual{<:NamedTuple},
     ::Dual{typeof(varm)},
-    x::Dual{<:CuFloatArray},
-    m::Dual{<:CuFloatArray},
+    x::Dual{<:CuMaybeComplexArray},
+    m::Dual{<:CuMaybeComplexArray},
 )
     pkw = primal(kw)
     px = primal(x)
@@ -4872,7 +4872,7 @@ function frule!!(
     # the call above has already thrown unless it is present; `corrected` defaults to true.
     _raw_dims = pkw.dims
     corrected = get(pkw, :corrected, true)
-    T = eltype(px)
+    T = real(eltype(px))
     # As in the primal: λ-prescale before reducing (a raw product sum could overflow
     # Float16), with λ inverted in Float64 then converted. `one(T) / n` would convert
     # n to T first, turning n > 65504 into Inf16 and silently zeroing every Float16
@@ -4890,9 +4890,13 @@ function frule!!(
     if !_GPU_VARM_PRESCALES
         # An empty array gives a constant NaN. Otherwise sum in the wider eltype, then scale
         # and convert to x's, as the primal does; `reshape` drops a mean's trailing dims.
+        # The JVP of |x - m|² is 2re(conj(x - m)(dx - dm)), which is 2(x - m)(dx - dm) for
+        # real x and m.
         isempty(px) && return Dual(σ², zero(σ²))
         dS = sum(
-            Base.broadcasted((x, m, dx, dm) -> 2 * (x - m) * (dx - dm), px, pm, dx, dm);
+            Base.broadcasted(
+                (x, m, dx, dm) -> 2 * real(conj(x - m) * (dx - dm)), px, pm, dx, dm
+            );
             dims=_dims,
         )
         # Written into an array: broadcasting over 0-dim arrays alone returns a scalar.
@@ -4915,8 +4919,8 @@ function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
     kw::CoDual{<:NamedTuple},
     ::CoDual{typeof(varm)},
-    x::CoDual{<:CuFloatArray},
-    m::CoDual{<:CuFloatArray},
+    x::CoDual{<:CuMaybeComplexArray},
+    m::CoDual{<:CuMaybeComplexArray},
 )
     pkw = primal(kw)
     px, dx = arrayify(x)
@@ -4924,7 +4928,7 @@ function rrule!!(
     σ² = varm(px, pm; pkw...)
     _raw_dims = pkw.dims  # required by GPUArrays' method; validated by the call above
     corrected = get(pkw, :corrected, true)
-    T = eltype(px)
+    T = real(eltype(px))
     # GPUArrays 12.4 gives a constant NaN for an empty x without checking the means, so they
     # need not broadcast against it; `diff` is then empty and the pullback a no-op.
     ax = if _GPU_VARM_PRESCALES || !isempty(px)
@@ -4964,8 +4968,9 @@ function rrule!!(
         # unbroadcast reductions rather than factoring out.
         g = similar(diff)
         g .= coeff .* dσ² .* diff
-        dx .+= _unbroadcast(g, size(px))
-        dm .-= _unbroadcast(g, size(pm))
+        # g is complex when either operand is, and a real operand takes its real part.
+        dx .+= _realprojector(eltype(dx)).(_unbroadcast(g, size(px)))
+        dm .-= _realprojector(eltype(dm)).(_unbroadcast(g, size(pm)))
         return NoRData(), NoRData(), NoRData(), NoRData(), NoRData()
     end
     return CoDual(σ², dσ²), varm_pb!!
@@ -4973,14 +4978,15 @@ end
 
 # NOTE: no bare `varm(x, m::AbstractArray)` primitive here, unlike the scalar-m case
 # below. GPUArrays' override, `varm(A::AbstractGPUArray, M::AbstractArray; dims,
-# corrected=true)`, needs `dims`, so for the Real eltypes these rules cover, this 2-arg
+# corrected=true)`, needs `dims`, so for the eltypes these rules cover, this 2-arg
 # spelling always throws even without AD (`UndefKeywordError`, or from GPUArrays 12.4
 # `ArgumentError`). A rule here would make AD succeed where the real function throws.
 
 # varm(x, m::scalar; corrected): the no-dims case, m from mean(x; dims=:). Same
 # closure-mapreduce problem as above, but m here is a plain scalar, not an array.
-# Complex x/m are supported here, unlike the array-m rules above: the primal path is
-# Statistics' generic scalar-m mapreduce, which GPUArrays handles for any eltype.
+# Complex x/m are supported here on every GPUArrays version, unlike the array-m rules
+# above: the primal path is Statistics' generic scalar-m mapreduce, which GPUArrays handles
+# for any eltype.
 
 # JVP for the scalar-m Colon case, shared by the kwcall and bare rules. The primal is
 # Statistics' generic `centralize_sumabs2(A, m) / (n - Int(corrected))`, which divides

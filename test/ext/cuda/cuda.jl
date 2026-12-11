@@ -2666,8 +2666,19 @@ end
                         (31, _varm_sum_dempty, stats_x32, stats_m32),
                     ]
                 else
-                    # 12.4 needs means of the reduced shape, which is x's for `dims=()`.
-                    [(31, _varm_sum_dempty, stats_x32, _rand(rng, Float32, 4, 3))]
+                    # 12.4 needs means of the reduced shape, which is x's for `dims=()`,
+                    # and also takes complex arrays.
+                    [
+                        (31, _varm_sum_dempty, stats_x32, _rand(rng, Float32, 4, 3)),
+                        (
+                            33,
+                            _varm_sum_d1,
+                            _rand(rng, ComplexF32, 4, 3),
+                            _rand(rng, ComplexF32, 1, 3),
+                        ),
+                        (34, _varm_sum_d1, _rand(rng, ComplexF32, 4, 3), stats_m32),
+                        (35, _varm_sum_d1, stats_x32, _rand(rng, ComplexF32, 1, 3)),
+                    ]
                 end
             )...,
             (30, _varm_sum_d1, stats_x32, _rand(rng, Float64, 1, 3)),
@@ -2702,12 +2713,24 @@ end
                 )
                 @test _varm_sum_ddup(x, m) ≈ _varm_sum_d1(x, m)
             end
-            # No complex/mixed array-mean tests: GPUArrays' accelerated varm needs Real
-            # eltypes on both arguments, and anything else falls to a generic
-            # scalar-indexing path that cannot run on GPU, so there is no ground truth.
-            # The array-m rules are restricted to real eltypes to match, since a wider
-            # signature would make AD succeed where the primal throws; the norm layers only
-            # ever pass x and its own real mean.
+            @testset "complex array means only from GPUArrays 12.4" begin
+                # Before 12.4 GPUArrays' varm needs real arrays, and complex ones fall to a
+                # generic scalar-indexing path that cannot run on GPU, so the rule must not
+                # claim them there: AD would succeed where the primal throws.
+                cx = _rand(rng, ComplexF32, 4, 3)
+                sig = Tuple{
+                    typeof(Core.kwcall),
+                    @NamedTuple{dims::Int},
+                    typeof(varm),
+                    typeof(cx),
+                    typeof(cx),
+                }
+                world = Base.get_world_counter()
+                @testset for mode in (Mooncake.ForwardMode, Mooncake.ReverseMode)
+                    @test Mooncake.is_primitive(Mooncake.MinimalCtx, mode, sig, world) ==
+                        !_VARM_PRESCALES
+                end
+            end
             @testset "empty array, scalar mean, corrected=true (Float32)" begin
                 # Regression: an empty input must give NaN, not 0/(0-1) = -0.0, matching the
                 # guard in Statistics._varm(A, m, corrected, ::Colon) — scalar m is not
