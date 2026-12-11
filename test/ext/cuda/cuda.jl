@@ -22,6 +22,8 @@ using LinearAlgebra, Statistics
 end
 
 const _MooncakeCUDAExt = Base.get_extension(Mooncake, :MooncakeCUDAExt)
+# GPUArrays 12.4 changed the array-mean `varm`; see the rule.
+const _VARM_PRESCALES = _MooncakeCUDAExt._GPU_VARM_PRESCALES
 
 struct _WriteIndex{A}
     a::A
@@ -39,6 +41,14 @@ end
     if cuda
         @testset "BFloat16" begin
             P = CUDA.CUDACore.BFloat16
+            # CUDA 6.6 stopped wrapping the operands of a mixed-eltype product, so the
+            # refusal comes from its pointer bitcast.
+            bitcast_msg = "It is not permissible to bitcast to a differentiable type"
+            mixed_msg = if pkgversion(CUDA) >= v"6.6.0"
+                bitcast_msg
+            else
+                r"wrapped CUDA BFloat16 arrays.*mixed-eltype products.*use plain CuArrays of one eltype"s
+            end
             x = CuArray(P[1 -2; 3 4] ./ 2)
             @testset "tangent representation" begin
                 test_tangent_interface(StableRNG(123), x)
@@ -91,10 +101,7 @@ end
                 (
                     "mixed-eltype product reverse",
                     x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
-                    (;
-                        mode=Mooncake.ReverseMode,
-                        msg=r"wrapped CUDA BFloat16 arrays.*mixed-eltype products.*use plain CuArrays of one eltype"s,
-                    ),
+                    (; mode=Mooncake.ReverseMode, msg=mixed_msg),
                 ),
                 (
                     "mixed-eltype product forward",
@@ -102,11 +109,7 @@ end
                     (;
                         mode=Mooncake.ForwardMode,
                         # Julia 1.12+ infers `wrap`'s wrapper union before CUDA's pointer bitcast.
-                        msg=if VERSION >= v"1.12-"
-                            r"wrapped CUDA BFloat16 arrays.*mixed-eltype products.*use plain CuArrays of one eltype"s
-                        else
-                            "It is not permissible to bitcast to a differentiable type"
-                        end,
+                        msg=VERSION >= v"1.12-" ? mixed_msg : bitcast_msg,
                     ),
                 ),
                 (
@@ -119,10 +122,10 @@ end
                                 mode=Mooncake.ForwardMode,
                                 # CUDACore's occupancy query builds a closure `@cfunction`
                                 # only on x86; forward mode refuses it before the bitcast.
-                                msg=if Sys.ARCH === :x86_64
+                                msg=if Sys.ARCH === :x86_64 && pkgversion(CUDA) < v"6.6.0"
                                     "Expressions of type `:cfunction` are not yet supported in forward mode"
                                 else
-                                    "It is not permissible to bitcast to a differentiable type"
+                                    bitcast_msg
                                 end,
                             ),
                         ),]
@@ -1461,7 +1464,7 @@ end
             test_cases,
             case((x, i) -> Float64.(i) .* x, CuArray(fill(0.5)), CuArray(fill(Int32(1)))),
         )
-        for dims in (:, (1,))
+        for dims in (_VARM_PRESCALES ? (:, (1,)) : ((1,),))
             push!(
                 test_cases,
                 case(
@@ -2374,7 +2377,9 @@ end
                     "varm, missing dims",
                     _varm_arraymean_missing_dims,
                     (M32, m_row),
-                    (; err=UndefKeywordError, primal=true),
+                    (;
+                        err=_VARM_PRESCALES ? UndefKeywordError : ArgumentError, primal=true
+                    ),
                 ),
                 (
                     233,
@@ -2383,6 +2388,20 @@ end
                     (M32, m_scalar),
                     (; err=MethodError, primal=true),
                 ),
+                (
+                    if _VARM_PRESCALES
+                        []
+                    else
+                        # GPUArrays 12.4 no longer broadcasts the means against x.
+                        [(
+                            238,
+                            "varm, unreduced means",
+                            _varm_sum_d1,
+                            (M32, M32),
+                            (; err=DimensionMismatch, primal=true),
+                        ),]
+                    end
+                )...,
                 (
                     234,
                     "sum, bad keyword",
@@ -2617,7 +2636,6 @@ end
                 _rand(rng, Float32, 4, 3, 2),
                 _rand(rng, Float32, 1, 1, 2),
             ),
-            (20, _varm_sum_dcolon_arraymean, stats_x32, _rand(rng, Float32, 1, 1)),
             (22, _varm_bare_nodims_scalar, stats_x32, randn(StableRNG(22), Float32)),
             (
                 23,
@@ -2632,11 +2650,27 @@ end
                 randn(StableRNG(24), Float32),
             ),
             (25, _varm_nodims_scalar, stats_x32, randn(StableRNG(25), ComplexF32)),
-            (26, _varm_sum_d1, stats_x32, _rand(rng, Float32, 4, 3)),
-            (27, _varm_sum_d1, stats_x32, _rand(rng, Float32, 1, 1)),
-            (29, _varm_sum_d1, stats_m32, stats_x32),
+            (
+                if _VARM_PRESCALES
+                    # GPUArrays before 12.4 broadcasts the means and accepts `dims=:`.
+                    [
+                        (
+                            20,
+                            _varm_sum_dcolon_arraymean,
+                            stats_x32,
+                            _rand(rng, Float32, 1, 1),
+                        ),
+                        (26, _varm_sum_d1, stats_x32, _rand(rng, Float32, 4, 3)),
+                        (27, _varm_sum_d1, stats_x32, _rand(rng, Float32, 1, 1)),
+                        (29, _varm_sum_d1, stats_m32, stats_x32),
+                        (31, _varm_sum_dempty, stats_x32, stats_m32),
+                    ]
+                else
+                    # 12.4 needs means of the reduced shape, which is x's for `dims=()`.
+                    [(31, _varm_sum_dempty, stats_x32, _rand(rng, Float32, 4, 3))]
+                end
+            )...,
             (30, _varm_sum_d1, stats_x32, _rand(rng, Float64, 1, 3)),
-            (31, _varm_sum_dempty, stats_x32, stats_m32),
             (4, _mean_sum_d1, stats_x32),
             (5, _mean_sum_d2, stats_x32),
             (6, _mean_sum_d1, _rand(rng, Float64, 4, 3)),
@@ -2690,29 +2724,42 @@ end
                 @test isempty(dx)
                 @test dm == 0.0f0
             end
-            @testset "empty array, array mean, dims=: (Float32)" begin
-                # Regression: GPUArrays' array-m `varm` has no empty-input guard and gives
-                # 0, not NaN; the scalar-mean NaN guard above must not be applied here.
+            # GPUArrays 12.4 rejects `dims=:` with array means, and gives NaN rather than 0 for
+            # an empty array.
+            empty_f, empty_var = if _VARM_PRESCALES
+                (_varm_sum_dcolon_arraymean, 0.0f0)
+            else
+                (_varm_sum_d1, NaN32)
+            end
+            @testset "empty array, array mean (Float32)" begin
+                # Regression: the scalar-mean NaN guard above must not be applied here.
                 x = CuArray(Float32[])
                 m = CuArray(Float32[])
-                @test _varm_sum_dcolon_arraymean(x, m) == 0.0f0
-                rule = Mooncake.build_rrule(_varm_sum_dcolon_arraymean, x, m)
-                out, _ = Mooncake.value_and_gradient!!(
-                    rule, _varm_sum_dcolon_arraymean, x, m
-                )
-                @test out == 0.0f0
+                @test isequal(empty_f(x, m), empty_var)
+                rule = Mooncake.build_rrule(empty_f, x, m)
+                out, _ = Mooncake.value_and_gradient!!(rule, empty_f, x, m)
+                @test isequal(out, empty_var)
             end
-            @testset "empty x, non-empty m, dims=:, corrected=false (Float32)" begin
+            @testset "empty x, non-empty m, corrected=false (Float32)" begin
                 # Regression: coeff = 2/(0-0) = Inf times a pre-reduced sum_diff gave
                 # Inf * 0 = NaN in dm; forming the elementwise gradient first reduces to 0.
                 x = CuArray(Float32[])
-                m = CuArray(Float32[0.0f0])
-                rule = Mooncake.build_rrule(_varm_sum_dcolon_arraymean, x, m)
-                out, (_, _, dm) = Mooncake.value_and_gradient!!(
-                    rule, _varm_sum_dcolon_arraymean, x, m
-                )
-                @test out == 0.0f0
-                @test Array(dm) == [0.0f0]
+                # 12.4 does not check the means of an empty x, so neither may the rules.
+                ms = _VARM_PRESCALES ? ([0.0f0],) : ([0.0f0], [0.0f0, 1.0f0])
+                for m in CuArray.(ms)
+                    rule = Mooncake.build_rrule(empty_f, x, m)
+                    out, (_, _, dm) = Mooncake.value_and_gradient!!(rule, empty_f, x, m)
+                    @test isequal(out, empty_var)
+                    @test all(iszero, Array(dm))
+                    # The forward tangent of the constant is 0 too, not 0 * Inf.
+                    frule = Mooncake.build_frule(empty_f, x, m)
+                    d = frule(
+                        Mooncake.zero_dual(empty_f),
+                        Mooncake.zero_dual(x),
+                        Mooncake.Dual(m, one.(m)),
+                    )
+                    @test Mooncake.tangent(d) == 0.0f0
+                end
             end
             @testset "scalar m must match x's underlying precision" begin
                 # Mixed precision makes Statistics' scalar-m varm infer
@@ -2756,7 +2803,7 @@ end
                 # by 1/(n-corrected) before reducing, as GPUArrays does) overflows Inf
                 # for representable Float16 inputs well before the true variance does.
                 x = CuArray(fill(Float16(1000), 200, 1))
-                m = CuArray(fill(Float16(999), 200, 1))
+                m = CuArray(fill(Float16(999), 1, 1))
                 out = only(Array(varm(x, m; dims=1, corrected=false)))
                 @test isfinite(out)
                 @test out == Float16(1)
@@ -2765,23 +2812,25 @@ end
                 # Regression: `one(T) / n` converts n to Float16 first, so at n > 65504 λ
                 # became 1/Inf16 = 0 and every gradient collapsed to zero, while the primal
                 # (inverting in Float64 first, as GPUArrays does) stayed healthy.
-                x = CUDA.ones(Float16, 70000)
+                # The values are 0.5 rather than 1 because GPUArrays 12.4 sums before scaling,
+                # and a Float16 sum of 70000 ones overflows.
+                x = CUDA.fill(Float16(0.5), 70000)
                 m = CUDA.zeros(Float16, 1)
                 rule = Mooncake.build_rrule(_varm_sum_d1, x, m)
                 out, (_, gx, _) = Mooncake.value_and_gradient!!(rule, _varm_sum_d1, x, m)
                 @test isfinite(out)
-                @test Array(gx)[1] == 2 * Float16(inv(70000))
+                @test Array(gx)[1] == Float16(inv(70000))
                 # Pin the frule's λ arithmetic too (the rrule path above does not
-                # exercise it): with unit x-tangents the JVP is 2λ·n ≈ 2, whereas a
+                # exercise it): with x-tangents of 0.5 the JVP is 2λ·n/4 ≈ 0.5, whereas a
                 # `one(T)/n` λ would give exactly 0.
                 d = Mooncake.frule!!(
                     Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
                     Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
                     Mooncake.Dual(varm, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, CUDA.ones(Float16, 70000)),
+                    Mooncake.Dual(x, CUDA.fill(Float16(0.5), 70000)),
                     Mooncake.Dual(m, CUDA.zeros(Float16, 1)),
                 )
-                @test only(Array(Mooncake.tangent(d))) > Float16(1.5)
+                @test only(Array(Mooncake.tangent(d))) > Float16(0.4)
             end
             @testset "scalar m: Float16 huge n matches the generic primal" begin
                 # Unlike the GPUArrays array-m method above, Statistics' scalar-m varm

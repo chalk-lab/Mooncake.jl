@@ -4840,6 +4840,10 @@ end
 _realprojector(::Type{T}) where {T<:Real} = real
 _realprojector(::Type) = identity
 
+# GPUArrays before 12.4 prescales the array-mean `varm` and broadcasts the means; 12.4 needs
+# means of the reduced shape, returns NaN for an empty array, and scales after summing.
+const _GPU_VARM_PRESCALES = pkgversion(GPUArrays) < v"12.4.0"
+
 # Real eltypes only, unlike the scalar-m rules below: GPUArrays' accelerated method
 # is `varm(A::AbstractGPUArray{<:Real}, M::AbstractArray{<:Real}; dims, corrected)`.
 # Complex arrays fall through to Statistics' generic centralize_sumabs2!, which
@@ -4864,8 +4868,8 @@ function frule!!(
     pm = primal(m)
     dm = tangent(m)
     σ² = varm(px, pm; pkw...)
-    # `dims` has no default in GPUArrays' method, so the call above has already thrown
-    # unless it is present; `corrected` does default to true there.
+    # GPUArrays' method needs `dims` (from 12.4 it defaults to `:` and rejects that), so
+    # the call above has already thrown unless it is present; `corrected` defaults to true.
     _raw_dims = pkw.dims
     corrected = get(pkw, :corrected, true)
     T = eltype(px)
@@ -4883,6 +4887,19 @@ function frule!!(
     _dims = _raw_dims isa Integer ? (_raw_dims,) : _raw_dims
     n = prod(d -> size(px, d), unique(_dims); init=1)
     λ = convert(T, inv(n - Int(corrected)))
+    if !_GPU_VARM_PRESCALES
+        # An empty array gives a constant NaN. Otherwise sum in the wider eltype, then scale
+        # and convert to x's, as the primal does; `reshape` drops a mean's trailing dims.
+        isempty(px) && return Dual(σ², zero(σ²))
+        dS = sum(
+            Base.broadcasted((x, m, dx, dm) -> 2 * (x - m) * (dx - dm), px, pm, dx, dm);
+            dims=_dims,
+        )
+        # Written into an array: broadcasting over 0-dim arrays alone returns a scalar.
+        dσ² = similar(σ²)
+        dσ² .= oftype.(λ, reshape(dS, size(σ²))) .* λ
+        return Dual(σ², dσ²)
+    end
     return Dual(
         σ²,
         sum(
@@ -4908,10 +4925,15 @@ function rrule!!(
     _raw_dims = pkw.dims  # required by GPUArrays' method; validated by the call above
     corrected = get(pkw, :corrected, true)
     T = eltype(px)
-    diff = similar(
-        px, promote_type(eltype(px), eltype(pm)), Base.Broadcast.combine_axes(px, pm)
-    )
-    diff .= px .- pm
+    # GPUArrays 12.4 gives a constant NaN for an empty x without checking the means, so they
+    # need not broadcast against it; `diff` is then empty and the pullback a no-op.
+    ax = if _GPU_VARM_PRESCALES || !isempty(px)
+        Base.Broadcast.combine_axes(px, pm)
+    else
+        ntuple(_ -> Base.OneTo(0), Val(max(ndims(px), ndims(pm))))
+    end
+    diff = similar(px, promote_type(eltype(px), eltype(pm)), ax)
+    isempty(diff) || (diff .= px .- pm)
     _dims = _raw_dims isa Integer ? (_raw_dims,) : _raw_dims
     # Same denominator and Float64-inverted λ as the frule above. Assigned once,
     # outside the branch, so the pullbacks capture coeff as a typed closure field
@@ -4937,6 +4959,7 @@ function rrule!!(
     end
     dσ² = zero(σ²)
     function varm_pb!!(::NoRData)
+        isempty(diff) && return NoRData(), NoRData(), NoRData(), NoRData(), NoRData()
         # dσ² varies along the non-reduced dims, so it must sit inside the
         # unbroadcast reductions rather than factoring out.
         g = similar(diff)
@@ -4950,9 +4973,9 @@ end
 
 # NOTE: no bare `varm(x, m::AbstractArray)` primitive here, unlike the scalar-m case
 # below. GPUArrays' override, `varm(A::AbstractGPUArray, M::AbstractArray; dims,
-# corrected=true)`, has no default for `dims`, so for the Real eltypes these rules
-# cover, this 2-arg spelling always throws `UndefKeywordError` even without AD. A
-# rule here would make AD succeed where the real function throws.
+# corrected=true)`, needs `dims`, so for the Real eltypes these rules cover, this 2-arg
+# spelling always throws even without AD (`UndefKeywordError`, or from GPUArrays 12.4
+# `ArgumentError`). A rule here would make AD succeed where the real function throws.
 
 # varm(x, m::scalar; corrected): the no-dims case, m from mean(x; dims=:). Same
 # closure-mapreduce problem as above, but m here is a plain scalar, not an array.
