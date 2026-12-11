@@ -393,6 +393,11 @@ function rrule!!(
     dsrc = tangent(src)
     unsafe_copyto!(primal(dest), _doffs, primal(src), _soffs, _n)
     unsafe_copyto!(tangent(dest), _doffs, dsrc, _soffs, _n)
+    # The adjoint adds `ddest` to `dsrc`, so the copied rdata must start at zero.
+    for i in dest_idx
+        isassigned(ddest, i) && isassigned(pdest, i) || continue
+        ddest[i] = tangent(fdata(ddest[i]), zero_rdata(pdest[i]))
+    end
 
     function unsafe_copyto_pb!!(::NoRData)
         unsafe_copyto!(pdest, first(dest_idx), dest_copy, 1, _n)
@@ -532,7 +537,7 @@ end
 frule!!(::Dual{typeof(copy)}, a::Dual{<:Array}) = Dual(copy(primal(a)), copy(tangent(a)))
 function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Array})
     dx = tangent(a)
-    dy = copy(dx)
+    dy = _copy_fdata(primal(a), dx)
     y = CoDual(copy(primal(a)), dy)
     function copy_pullback!!(::NoRData)
         increment!!(dx, dy)
