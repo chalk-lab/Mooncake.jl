@@ -74,11 +74,14 @@ Base.:(==)(x::PointerDual, y::PointerDual) = x.source === y.source && x.lanes ==
 Forward-mode slot holding a primal of type `P` and its width-`N` forward representation `V`.
 
 - `primal::P`: the user's primal value; a mutable primal is aliased, not copied. Where `rep`
-  holds the primal itself (`NDualArray`, `NDualMemoryRef`), the constructor takes it from
-  `rep`, so the two cannot disagree.
-- `rep::V`: the forward representation. A caller of `Lifted{P, N, V}` must ensure that `V` is
-  `dual_type(Val(N), P)` when that is concrete, and a subtype of it otherwise. Only a `Ptr`
-  slot is checked: its `rep` must be a `PointerDual{N}`.
+  holds the primal itself (`NDual`, `Complex{<:NDual}`, `NDualArray`, `NDualMemoryRef`),
+  the constructor takes it from `rep`, so the two cannot disagree.
+- `rep::V`: the forward representation, `dual_type(Val(N), P)`.
+
+The constructor refuses an abstract `P` that is not a subtype of `Type`, a `Ptr` slot whose
+`rep` is not a `PointerDual{N}`, and a `V` other than `dual_type(Val(N), P)` (or a subtype
+of it, where that is abstract). Abstract `Lifted` types annotate IR slots only; a value is
+never one.
 
 Rules dispatch on `Lifted{P, N}` and read a slot with `primal`, `tangent` and, for lane `k`,
 `tangent(slot, k)`. They build outputs with `Lifted{P, N}(primal, rep)`, which infers `V`;
@@ -89,8 +92,15 @@ Width `N == 1` is ordinary forward mode; `N >= 2` is chunked forward mode.
 struct Lifted{P,N,V}
     primal::P
     rep::V
-    # Inner, so every construction path takes the `Ptr` check and `_slot_primal`.
+    # Inner, so every construction path takes the checks and `_slot_primal`.
     function Lifted{P,N,V}(primal, rep) where {P,N,V}
+        # Concrete `P` fixes the layout: a `PiNode` reinterprets a `Lifted{Real}` slot as
+        # `Lifted{Float64}` without converting it. `Type{X}` and `DataType` are both boxed.
+        isconcretetype(P) ||
+            P <: Type ||
+            throw(
+                ArgumentError("A `Lifted` slot's primal type must be concrete; got `$P`.")
+            )
         P <: Ptr &&
             !(rep isa PointerDual{N}) &&
             throw(
@@ -98,12 +108,30 @@ struct Lifted{P,N,V}
                     "Pointer lanes must have width $N and one source element type."
                 ),
             )
+        # The same reinterpretation misreads a noncanonical `V`.
+        Vexp = dual_type(Val(N), P)
+        (isconcretetype(Vexp) ? V === Vexp : V <: Vexp) ||
+            _throw_noncanonical_v(P, N, V, Vexp)
         return new{P,N,V}(_slot_primal(primal, rep), rep)
     end
 end
 
-# NDualArray / NDualMemoryRef name their primal storage; take the slot's primal from there.
+@noinline function _throw_noncanonical_v(P, N, V, Vexp)
+    throw(
+        ArgumentError(
+            "A `Lifted{$P, $N}` slot must carry `dual_type(Val($N), $P) === $Vexp`; " *
+            "got `$V`.",
+        ),
+    )
+end
+
+# A forward value that holds the primal names it; take the slot's primal from there, so an
+# inner `NDual`'s value cannot disagree with the slot's primal.
 @unstable @inline _slot_primal(primal, rep) = primal
+@inline _slot_primal(::Any, rep::NDual) = rep.value
+@inline _slot_primal(::Any, rep::Complex{<:NDual}) = Complex(
+    real(rep).value, imag(rep).value
+)
 @inline _slot_primal(::Any, rep::NDualArray) = getfield(rep, :primal)
 @static if VERSION >= v"1.11-rc4"
     @inline _slot_primal(::Any, rep::NDualMemoryRef) = getfield(rep, :primal)
@@ -147,11 +175,12 @@ end
 primal(d::Lifted) = d.primal
 tangent(d::Lifted) = d.rep
 
-function verify_lifted_type(::Lifted{P,N,V}) where {P,N,V}
-    !isconcretetype(P) || V === dual_type(Val(N), P)
-end
+# Extract the primal condition from a transformed branch.
+_primal(x::Lifted) = primal(x)
 
 extract(d::Lifted) = (primal(d), tangent(d))
+
+_copy(d::Lifted) = d
 
 function Base.:(==)(a::Lifted, b::Lifted)
     return primal(a) == primal(b) && tangent(a) == tangent(b)
@@ -173,14 +202,13 @@ Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes.
     p = primal(x)
     v = tangent(x)
     # `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from `p`.
-    # Check it before retyping, whose `Ptr` check would hide the `NoDual` refusal.
     if v isa NoDual
         dual_type(Val(N), typeof(p)) === NoDual ||
             _throw_noncanonical_nodual(Val(N), typeof(p))
         return uninit_tangent(p)
     end
-    # Leaves may read `P`, so retype from the runtime values, keeping `v` as given.
-    t = _lane_tangent(Lifted{typeof(p),N,typeof(v)}(p, v), lane)
+    # Dispatch on `typeof(v)`: a canonical `V` may be abstract (`Any` for `@NamedTuple{a}`).
+    t = _lane_tangent(Lifted{P,N,typeof(v)}(p, v), lane)
     t isa _NoLaneReader && throw(MethodError(tangent, (x, lane)))
     return t
 end
@@ -1825,10 +1853,9 @@ for (factory, internal) in (
     rng_args = factory === :randn_lifted ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_lifted ? (:rng,) : ()
     @eval @inline function $factory(w::Val{N}, $(rng_args...), x::P) where {N,P}
-        return Lifted{P,N}(
-            x,
-            $internal(w, $(rng_vals...), x, isbitstype(P) ? NoCache() : IdDict{Any,Any}()),
-        )
+        # A forward value that cannot hold storage needs no cache; building one allocates.
+        d = isbitstype(dual_type(w, P)) ? NoCache() : IdDict{Any,Any}()
+        return Lifted{P,N}(x, $internal(w, $(rng_vals...), x, d))
     end
     @eval @doc """
             zero_lifted(Val(N), x)

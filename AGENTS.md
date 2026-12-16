@@ -37,7 +37,7 @@ The overall target is: correct by construction where possible, aggressively test
 - Prefer writing rules at the lowest practical level, often around foreign-call boundaries (see `src/rules/blas.jl`), to reduce the total number of rules that need to be maintained.
 - Where code takes a numerical shortcut that drops a derivative (e.g. stdlib `mul!` branching on α, β ∈ {0, 1}; special functions such as `xlogx`, `xlog1py`, `gamma_inc`), first try a manual rule that runs the derived rule and corrects the affected derivatives; write a rule from scratch only when no such correction is possible.
 - Implement both `frule!!` and `rrule!!` for new primitives where possible; rules that cover only one mode limit composability.
-- Every custom rule must be accompanied by an `@is_primitive` declaration; without it, the AD will not dispatch to the rule.
+- Every custom rule must be accompanied by an `@is_primitive` declaration; without it, the AD will not dispatch to the rule. Keep the declaration within the signatures covered by the rule methods.
 - Use `@zero_derivative` for rules with a zero derivative rather than writing a manual rule. Check `src/rules/` for other convenience macros before writing a rule from scratch.
 - When choosing a tangent type: use `NoTangent` for non-differentiable types (e.g. integers, booleans, symbols); use `ZeroTangent` when the type is differentiable, but the derivative is structurally zero in a given rule.
 - Prefer the narrowest rule signature that covers the intended cases; overly broad signatures can silently shadow more specific rules or cause method ambiguity errors.
@@ -57,6 +57,7 @@ The overall target is: correct by construction where possible, aggressively test
 
 ## Forward Representation
 
+- `frule!!` takes and returns `Lifted{P,N,V}` slots carrying `N` tangent lanes, where `V = dual_type(Val(N), P)`: `NDual` for IEEE floats, `NDualArray` (primal plus an element-major partials block) for numeric arrays, and field-wise recursion for structs and tuples. Return the canonical `V`, using `zero_lifted(Val(N), y)` for a zero derivative; use `lift`/`unlift` at the width-one boundary. Details: `docs/src/developer_documentation/forwards_mode_design.md`.
 - Every entry point that chooses storage from an element type goes through `_storage_kind`; only concrete `FloatOrComplex` elements get numeric storage.
 
 ## Consistency

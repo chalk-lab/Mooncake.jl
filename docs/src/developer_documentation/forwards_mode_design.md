@@ -1,7 +1,7 @@
 # Forwards-Mode Design
 
 The purpose of this document is to explain how forwards-mode AD in Mooncake.jl is implemented.
-It should do so to a sufficient level of depth to enable the interested reader to read to the forwards-mode AD code in Mooncake.jl and understand what is going on.
+It should do so to a sufficient level of depth to enable the interested reader to read the forwards-mode AD code in Mooncake.jl and understand what is going on.
 
 This document
 1. specifies the semantics of a "rule" for forwards-mode AD,
@@ -24,39 +24,31 @@ z = f(x, y)
 ```
 where `f` itself may contain data / state which is modified by executing `f`.
 `rule_for_f` is _some_ callable which claims to be a forwards-rule for `f`.
-For `rule_for_f` to be a valid forwards-rule for `f`, it must be applicable to `Dual`s as follows:
+For `rule_for_f` to be a valid forwards-rule for `f`, it must be applicable to `Lifted`s as follows:
 ```julia
-z_dz = rule_for_f(Dual(f, df), Dual(x, dx), Dual(y, dy))::Dual
+z_dz = rule_for_f(lift(f, df), lift(x, dx), lift(y, dy))::Lifted
 ```
 where:
 1. `rule_for_f` is a callable. It might be written by-hand, or derived algorithmically.
-1. `df`, `dx`, and `dy` are tangents for `f`, `x`, and `y` respectively. Before executing `rule_for_f`, they are inputs to the derivative of `(f, x, y)`. After executing they are outputs of this derivative.
-1. `z_dz` is a `Dual` containing the primal and the component of the derivative of `(f, x, y)` to `(df, dx, dy)` associated to `z`.
+1. The input slots carry the initial directions `df`, `dx`, and `dy` for `f`, `x`, and `y`.
+   The result slot `z_dz` carries the primal `z` and its derivative in those directions.
+   If the call mutates an argument or captured field, the rule must also update its
+   tangent storage to represent the derivative of the resulting state.
 1. running `rule_for_f` leaves `f`, `x`, and `y` in the same state that running `f` does.
 
 We refer readers to [Algorithmic Differentiation](@ref) to explain what we mean when we talk about the "derivative" above.
-We also discussed some worked examples shortly.
 
 Note that `rule_for_f` is an as-yet-unspecified callable which we introduced purely to specify the interface that a forwards-rule must satisfy.
 In [Hand-Written Rules](@ref) and [Derived Rules](@ref) below, we introduce two concrete ways to produce rules for `f`.
 
-### Tangent Types
+### The `Lifted` slot and its representation
 
-We will use the type system documented in [Representing Gradients](@ref).
-This means that every primal type has a unique tangent type.
-Moreover, if a `Dual` is defined as follows:
-```julia
-struct Dual{P, T}
-    primal::P
-    tangent::T
-end
-```
-it must always hold that `T = tangent_type(P)`.
-
-Forward rules written against `Lifted` slots use a separate representation:
-`Mooncake.dual_type(Val(N), P)` gives the canonical width-`N` forward
-representation of a primal of type `P`, and `lifted_type(Val(N), P)` gives the
-wider annotation for a slot holding it.
+Forward rules use `Lifted{P,N,V}` slots (see [`Mooncake.Lifted`](@ref)): `P` is
+the primal type and `N` the number of tangent lanes. Each lane carries one
+derivative direction. `Mooncake.dual_type(Val(N), P)` determines the canonical
+representation type; when it is concrete, it is exactly `V`. Wider annotations
+use `lifted_type(Val(N), P)`. The slot stores `primal::P` and `rep::V`; rules
+access them through `primal(x)` and `tangent(x)`.
 
 The representation depends on the primal type:
 
@@ -81,7 +73,8 @@ type gives an upper bound, often `Any`.
 `Vector{Int}` has a `Vector{NoDual}` representation, while a
 `Vector{Vector{Float64}}` contains `NDualArray` representations of its elements.
 Default structural representations recurse through fields; specialised types can
-supply their own representation.
+supply their own representation. `dual_type` defines the forward contract, while
+`tangent_type` defines the reverse tangent contract.
 
 At width one, `lift(p, dp)` and `unlift(x)` convert to and from a primal and an
 ordinary Mooncake tangent. `tangent(slot, k)` materialises lane `k` as a reverse
@@ -152,12 +145,18 @@ Hand-written rules are implemented by writing methods of two functions: `is_prim
 
 ### `is_primitive`
 
-`is_primitive(::Type{<:Union{MinimalForwardsCtx, DefaultForwardsCtx}}, signature::Type{<:Tuple}, world)` must return `true` if AD must attempt to differentiate a call by passing the arguments to `frule!!`, and `false` otherwise.
-The [`Mooncake.@is_primitive`](@ref) macro must be used to extend to create new primitives.
+`is_primitive(context, ForwardMode, signature, world)` selects calls that dispatch to
+`frule!!`. The context is a type such as `Mooncake.MinimalCtx` or `Mooncake.DefaultCtx`,
+shared with reverse mode; the mode argument selects forward rules.
+Use [`Mooncake.@is_primitive`](@ref) to declare primitives, as in the examples below.
+The declaration must cover only signatures for which a corresponding rule exists.
 
 ### `frule!!`
 
 Methods of `frule!!` do the actual differentiation, and must satisfy the [Forwards-Rule Interface](@ref) discussed above.
+For a primal result `y`, return a `Lifted` with the representation specified by
+`dual_type(Val(N), typeof(y))`. For a zero derivative, `zero_lifted(Val(N), y)`
+constructs the complete slot; `zero_dual(Val(N), y)` constructs only its representation.
 
 In what follows, we will refer to `frule!!`s for signatures.
 For example, the `frule!!` for signature `Tuple{typeof(sin), Float64}` is the rule which would differentiate calls like `sin(5.0)`.
@@ -167,10 +166,14 @@ For example, the `frule!!` for signature `Tuple{typeof(sin), Float64}` is the ru
 Recall that for ``y = \sin(x)`` we have that ``\dot{y} = \cos(x) \dot{x}``.
 So the `frule!!` for signature `Tuple{typeof(sin), Float64}` is:
 ```julia
-function frule!!(::Dual{typeof(sin)}, x::Dual{Float64})
-    return Dual(sin(x.primal), cos(x.primal) * x.tangent)
+@is_primitive MinimalCtx ForwardMode Tuple{typeof(sin),Float64}
+function frule!!(::Lifted{typeof(sin),N}, x::Lifted{Float64,N}) where {N}
+    v = sin(tangent(x))
+    return Lifted{Float64,N}(v.value, v)
 end
 ```
+`sin(tangent(x))` computes both the value and all lane derivatives. Reading
+`v.value` avoids evaluating the primal a second time.
 
 #### Pre-allocated Matrix-Matrix Multiply
 
@@ -215,15 +218,15 @@ end
 ```
 should be something of the form
 ```julia
-function rule_for_f(::Dual{typeof(f)}, x::Dual)
-    y = rule_for_g(zero_dual(g), x)
-    z = rule_for_h(zero_dual(h), x, y)
+function rule_for_f(::Lifted{typeof(f),N}, x::Lifted{<:Any,N}) where {N}
+    y = rule_for_g(zero_lifted(Val(N), g), x)
+    z = rule_for_h(zero_lifted(Val(N), h), x, y)
     return z
 end
 ```
 Observe that the transformation is simply
-1. replace all variables with `Dual` variables,
-1. replace all constants (e.g. `g` and `h`) with constant `Dual`s,
+1. replace all variables with `Lifted` variables,
+1. replace all constants (e.g. `g` and `h`) with constant `Lifted`s,
 1. replace all calls with calls to rules.
 
 In general, all control flow should be identical between primal and rule.
@@ -241,21 +244,12 @@ julia> Base.code_ircode_by_type(Tuple{typeof(f), Float64})
    => Float64
 ```
 Recall that `_2` is the second argument, in this case a `Float64`, and `%1` and `%2` are `SSAValue`s.
-Roughly speaking, the forwards-mode IR for the (ficiticious) function `rule_for_f` should look something like:
-```julia
-julia> Base.code_ircode_by_type(Tuple{typeof(rule_for_f), Dual{typeof(f), NoTangent}, Dual{Float64, Float64}})
-1-element Vector{Any}:
-2 1 ─ %1 = invoke rule_for_g($(Dual(Main.g, NoTangent())), _3::Dual{Float64, Float64})::Dual{Float64, Float64}
-3 │   %2 = invoke rule_for_h($(Dual(Main.h, NoTangent())), _3::Dual{Float64, Float64}, %1::Dual{Float64, Float64})::Dual{Float64, Float64}
-4 └──      return %2
-   => Dual{Float64, Float64}
-```
-Observe that:
-1. All `Argument`s have been incremented by `1`. i.e. `_2` has been replaced with `_3`. This corresponds to the fact that the arguments to the rule have all been shuffled along by one, and the rule itself is now the first argument.
-1. Everything has been turned into a `Dual`.
-1. Constants such as `Dual(Main.g, NoTangent())` appear directly in the code (here as `QuoteNode`s).
+The exact printed forward IR depends on Julia and Mooncake versions. Inspect a derived rule
+with the [developer tools](developer_tools.md) rather than relying on an old concrete wrapper layout.
 
-(In practice it might be that we actually construct the `Dual`ed constants on the lines immediately preceding a call and rely on the compiler to optimise them back into the call directly).
+The forward transform shifts the primal arguments by one position to make room for
+the rule, wraps values in `Lifted` slots, and gives constants zero tangent lanes.
+The compiler may inline those constant slots into the calls that use them.
 
 Here, as before, we have not specified exactly what `rule_for_f`, `rule_for_g`, and `rule_for_h` are.
 This is intentional -- they are just callables satisfying the [Forwards-Rule Interface](@ref).
@@ -266,7 +260,10 @@ In the following we show how to derive `rule_for_f`, and show how `rule_for_g` a
 Equipped with some intuition about what a derived rule ought to look like, we examine how we go about producing it algorithmically.
 
 Rule derivation is implemented via the function `Mooncake.build_frule`.
-This function accepts as arguments a context and a signature / `Base.MethodInstance` / `MistyClosure` and, roughly speaking, does the following:
+The value-based entry point `build_frule(f, args...; chunk_size=N)` constructs the
+interpreter and call signature. The lower-level form accepts a `MooncakeInterpreter`
+and a signature, `Base.MethodInstance`, or `MistyClosure`.
+Rule derivation proceeds as follows:
 1. Look up the optimised `Compiler.IRCode`.
 1. Apply a series of standardising transformations to the `IRCode`.
 1. Transform each statement according to a set of rules to produce a new `IRCode`.
@@ -280,9 +277,9 @@ In order:
 #### Looking up the `Compiler.IRCode`.
 
 This is done using `Mooncake.lookup_ir`.
-This function has methods with will return the `IRCode` associated to:
+This function has methods which return the `IRCode` associated to:
 1. signatures (e.g. `Tuple{typeof(f), Float64}`)
-1. `Base.MethodInstances` (relevant for `:invoke` expressions -- see [Statement Transformation](@ref) below)
+1. `Base.MethodInstance`s (relevant for `:invoke` expressions -- see [Statement Transformation](@ref) below)
 1. `MistyClosures.MistyClosure` objects, which is essential when computing higher order derivatives and Hessians by applying Mooncake.jl to itself.
 
 #### [Standardisation](@id standardisation)
@@ -295,22 +292,23 @@ They can all be found in `ir_normalisation.jl`:
 1. [`Mooncake.splatnew_to_call`](@ref): convert `Expr(:splatnew, ...)` expressions to `Expr(:call, Mooncake._splat_new_...)` expressions.
 1. [`Mooncake.intrinsic_to_function`](@ref): convert `Expr(:call, ::IntrinsicFunction, ...)` to calls to the corresponding function in [Mooncake.IntrinsicsWrappers](@ref).
 
-The purpose of converting `Expr(:foreigncall...)`, `Expr(:new, ...)` and `Expr(:splatnew, ...)` into `Expr(:call, ...)`s is to enable us to differentiate such expressions by adding methods to `frule!!(::Dual{typeof(Mooncake._foreigncall_)})`, `frule!!(::Dual{typeof(Mooncake._new_)})`, and `frule!!(::Dual{typeof(Mooncake._splat_new_)})`, in exactly the same way that we would for any other regular Julia function.
+The purpose of converting `Expr(:foreigncall...)`, `Expr(:new, ...)` and `Expr(:splatnew, ...)` into `Expr(:call, ...)`s is to enable us to differentiate such expressions by adding methods to `frule!!(::Lifted{typeof(Mooncake._foreigncall_)})`, `frule!!(::Lifted{typeof(Mooncake._new_)})`, and `frule!!(::Lifted{typeof(Mooncake._splat_new_)})`, in exactly the same way that we would for any other regular Julia function.
 
 The purpose of translating `Expr(:call, ::IntrinsicFunction, ...)` is to do with type stability -- see the docstring for the [Mooncake.IntrinsicsWrappers](@ref) module for more info.
 
 Native `gc_preserve_begin` / `gc_preserve_end` scopes are retained in forwards-mode AD.
-The preserved owners are mapped to `Dual` values, keeping both primal and tangent storage alive throughout the scope.
-The end expression still consumes the native begin token, not a `Dual`.
+The preserved owners are mapped to `Lifted` values, keeping both primal and tangent storage alive throughout the scope.
+The end expression still consumes the native begin token, not a `Lifted`.
 Preserving raw pointers alone does not keep their owning Julia objects alive.
 
 #### Statement Transformation
 
-Each statment which can appear in the Julia IR is transformed by a method of `Mooncake.make_fwds_ad_stmts`.
-Consequently, this transformation phase simply corresponds to iterating through all of the expressions in the `IRCode`, applying `Mooncake.make_fwd_ad_stmts` to each to produce new `IRCode`.
+Each statement in the Julia IR is transformed by a method of
+`Mooncake.modify_fwd_ad_stmts!`. The transformation iterates over the statements,
+modifying the `IRCode` in place.
 To understand how to modify `IRCode` and insert new instructions, see [Oxinabox's Gist](https://gist.github.com/oxinabox/cdcffc1392f91a2f6d80b2524726d802).
 
-We provide here a high-level summary of the transformations for the most important Julia IR statements, and refer readers to the methods of `Mooncake.make_fwds_ad_stmts` for the definitive explanation of what transformation is applied, and the rationale for applying it.
+We provide here a high-level summary of the transformations for the most important Julia IR statements, and refer readers to the methods of `Mooncake.modify_fwd_ad_stmts!` for the definitive explanation of what transformation is applied, and the rationale for applying it.
 In particular there are quite a number more statements which can appear in Julia IR than those listed here and, for those we do list here, there are typically a few edge cases left out.
 
 **`Expr(:invoke, method_instance, f, x...)` and `Expr(:call, f, x...)`**
@@ -350,8 +348,8 @@ Reverse-mode utilises a similar strategy via `Mooncake.DynamicDerivedRule`.
 The above was written in terms of `f` and `x`.
 In practice, of course, we encounter various kinds of constants (e.g. `Base.sin`), `Argument`s (e.g. `_3`), and `Core.SSAValue`s (e.g. `%5`).
 The translation rules for these are:
-1. constants are turned into constant duals in which the tangent is zero,
-1. `Arguments` are incremented by `1`.
+1. constants become zero-derivative `Lifted` slots via `zero_lifted(Val(N), v)`,
+1. `Argument`s are incremented by `1`,
 1. `SSAValue`s are left as-is.
 
 **`Core.GotoNode`s**
@@ -362,11 +360,11 @@ These remain entirely unchanged.
 
 These require minor modification.
 Suppose that a `Core.GotoIfNot` of the form `Core.GotoIfNot(%5, 4)` is encountered in the primal.
-Since `%5` will be a `Dual` in the derived rule, we must pull out the `primal` field, and pass that to the conditional instead.
-Therefore, these statments get lowered to two lines in the derived rule.
-For example, `Core.GotoIfNot(%5, 4)` would be translated to:
+The condition must be a primal value. The transform inserts a call to
+`Mooncake._primal`, which extracts a slot's primal and leaves a literal unchanged.
+For example, `Core.GotoIfNot(%5, 4)` becomes:
 ```julia
-%n = getfield(%5, :primal)
+%n = Mooncake._primal(%5)
 Core.GotoIfNot(%n, 4)
 ```
 
@@ -383,13 +381,16 @@ The values can be `Core.Argument`s, `Core.SSAValue`s, constants (literals and `Q
 They contain exactly the same basic block numbers, and apply the following translation rules to the values:
 1. `Core.SSAValue`s are unchanged.
 1. `Core.Argument`s are incremented by `1` (as always).
-1. constants are translated into constant duals.
+1. constants become zero-derivative `Lifted` slots.
 1. undefined values remain undefined.
 
-So the above example would be translated into something like
+The declared type is also translated with `lifted_type(Val(N), ...)`. The example
+becomes, schematically:
 ```julia
-φ (#1 => %3, #2 => _3, #3 => $(CoDual(4, NoTangent())), #4 => #undef)
+φ (#1 => %3, #2 => _3, #3 => $(zero_lifted(Val(N), 4)), #4 => #undef)
 ```
+`PiNode`, `UpsilonNode`, and `PhiCNode` similarly preserve control flow while
+translating their values and type annotations to the forward representation.
 
 #### Optimisation
 
@@ -414,14 +415,15 @@ _This_ is the "rule" that users get.
 So far, we have assumed that we would only apply forwards-mode to a single tangent vector at a time.
 However, in practice, it is typically best to pass a collection of tangents through at a time.
 
-In order to do this, all of the transformation code listed above can remain the same, we will just need to devise a system of "batched tangents".
-Then, instead of propagating a "primal-tangent" pairs via `Dual`s, we propagate primal-tangent_batch pairs (perhaps also via `Dual`s).
+`build_frule(f, args...; chunk_size=N)` produces a width-`N` rule through the same
+transformation: the width is threaded into `zero_lifted` constants and `lifted_type`
+annotations. The `NDual` and `NDualArray` representations carry all `N` directions.
 
 ## Forwards vs Reverse Implementation
 
 The implementation of forwards-mode AD is quite dramatically simpler than that of reverse-mode AD.
 Some notable technical differences include:
-1. forwards-mode AD only makes use of the tangent system, whereas reverse-mode also makes use of the fdata / rdata system.
+1. forwards-mode AD uses `Lifted` slots and the representation specified by `dual_type`, whereas reverse-mode also makes use of the fdata / rdata system.
 1. forwards-mode AD comprises only line-by-line transformations of the `IRCode`. In particular, it does not require the insertion of additional basic blocks, nor the modification of the successors / predecessors of any given basic block. Consequently, there is no need to make use of the `CFGBlock` infrastructure built up for reverse-mode AD -- everything can be straightforwardly done at the `Compiler.IRCode` level.
 
 ## Comparison with ForwardDiff.jl
