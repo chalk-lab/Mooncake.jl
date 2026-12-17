@@ -1323,22 +1323,37 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
         end
     end
     total_dim = tangent_dim(input_primals)
-    y, native_gradients = if total_dim == 0
-        output = __call_rule(cache.rule, _lift_inputs(input_primals, native_gradients))
-        primal(output), native_gradients
-    else
-        W = Val(getfield(cache, :gradient_chunk_size))
-        _gradient_sweep!!(cache, W, input_primals, native_gradients, total_dim)
+    # An in-place `f` must not compound across chunks or leak to the caller.
+    snapshot = _snapshot(x)
+    y, native_gradients = try
+        if total_dim == 0
+            output = __call_rule(cache.rule, _lift_inputs(input_primals, native_gradients))
+            primal(output), native_gradients
+        else
+            W = Val(getfield(cache, :gradient_chunk_size))
+            _gradient_sweep!!(
+                cache, W, input_primals, native_gradients, total_dim, snapshot
+            )
+        end
+    catch
+        # `f`'s exception takes precedence over a failure to restore after it.
+        try
+            _restore_input!(x, snapshot)
+        catch
+        end
+        rethrow()
     end
+    _restore_input!(x, snapshot)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
     return _fcache_friendly_gradient(cache, y, native_gradients, input_primals)
 end
 
 function _gradient_sweep!!(
-    cache, ::Val{W}, input_primals::P, native_gradients, total_dim
+    cache, ::Val{W}, input_primals::P, native_gradients, total_dim, snapshot
 ) where {W,P}
     local y
     for start in 1:W:total_dim
+        start == 1 || _restore_input!(Base.tail(input_primals), snapshot)
         slots = ntuple(k -> start + k - 1, Val(W))
         # Keep lane seeds separate: the rule may write into its slots' partials.
         lanes = map(slots) do slot
@@ -1362,6 +1377,156 @@ function _gradient_sweep!!(
     end
     return y, native_gradients
 end
+
+# A `deepcopy` of `x`, and a map from each copied object back to its original.
+function _snapshot(x)
+    copies = IdDict{Any,Any}()
+    snapshot = Base.deepcopy_internal(x, copies)::typeof(x)
+    originals = IdDict{Any,Any}(c => o for (o, c) in copies)
+    _snapshot_originals!(originals, x, snapshot, IdDict{Any,Nothing}(), copies)
+    return snapshot, originals
+end
+
+# Preserve container storage layouts and validate each snapshot object's original identity.
+function _snapshot_originals!(originals, dst::P, src::P, seen, copies) where {P}
+    dst isa Ptr &&
+        dst !== src &&
+        throw(
+            ArgumentError(
+                "Forward-mode `value_and_gradient!!` cannot restore a changed raw pointer of type $P. " *
+                "Use reverse mode or `value_and_derivative!!` for these inputs.",
+            ),
+        )
+    if ismutable(dst) || (isbitstype(P) && dst !== src)
+        (
+            dst === src ||
+            dst isa Union{AbstractRNG,BigInt,BigFloat} ||
+            get(copies, dst, nothing) === src
+        ) && get!(originals, src, dst)
+        (!isbitstype(P) && get(originals, src, nothing) === dst) || throw(
+            ArgumentError(
+                "Forward-mode `value_and_gradient!!` cannot restore this custom deepcopy " *
+                "layout for $P. Use reverse mode or `value_and_derivative!!` for these inputs.",
+            ),
+        )
+        haskey(seen, dst) && return nothing
+        seen[dst] = nothing
+    end
+    (isbitstype(P) || dst === src || dst isa Union{AbstractRNG,BigInt,BigFloat}) &&
+        return nothing
+    if dst isa Union{Dict,IdDict}
+        # Preserve Dict tangent slot order and IdDict hash table layout;
+        # `deepcopy` rebuilds dictionary storage.
+        for n in 1:nfields(dst)
+            original = getfield(dst, n)
+            copied = Base.deepcopy_internal(original, copies)
+            setfield!(src, n, copied)
+            if copied isa _BuiltinArrays && !isbitstype(eltype(copied))
+                # Deleted immutable entries must retain their original mutable children.
+                for i in eachindex(copied)
+                    isassigned(copied, i) || continue
+                    entry = copied[i]
+                    (isbits(entry) || ismutable(entry)) ||
+                        get!(originals, entry, original[i])
+                end
+            end
+        end
+    end
+    if dst isa DenseArray && isbitstype(eltype(P))
+        return nothing
+    elseif dst isa _BuiltinArrays
+        for i in eachindex(src)
+            isassigned(src, i) &&
+                _snapshot_originals!(originals, dst[i], src[i], seen, copies)
+        end
+    else
+        for n in 1:nfields(dst)
+            isdefined(src, n) && _snapshot_originals!(
+                originals, getfield(dst, n), getfield(src, n), seen, copies
+            )
+        end
+    end
+    return nothing
+end
+
+@static if VERSION >= v"1.11.0-rc4"
+    function _snapshot_originals!(
+        originals, dst::P, src::P, seen, copies
+    ) where {P<:MemoryRef}
+        return _snapshot_originals!(originals, dst.mem, src.mem, seen, copies)
+    end
+    function _restore_input!(dst::P, src::P, seen, originals) where {P<:MemoryRef}
+        dst.mem === originals[src.mem] &&
+        Core.memoryrefoffset(dst) == Core.memoryrefoffset(src) ||
+            _throw_unrestorable_input(dst)
+        return _restore_input!(dst.mem, src.mem, seen, originals)
+    end
+end
+
+# Undo a mutating `f` from a snapshot taken before it ran. Mutable objects are restored in
+# place and rebound to their slots, so identities and aliases survive; an RNG stays advanced,
+# so each chunk draws afresh.
+function _restore_input!(dst, (src, originals))
+    _restore_input!(dst, src, IdDict{Any,Nothing}(), originals)
+    return nothing
+end
+function _restore_input!(
+    ::P, ::P, seen, originals
+) where {P<:Union{AbstractRNG,BigInt,BigFloat}}
+    nothing
+end
+function _restore_input!(dst::P, src::P, seen, originals) where {P}
+    (isbitstype(P) || dst === src) && return nothing
+    if ismutable(dst)
+        haskey(seen, dst) && return nothing
+        seen[dst] = nothing
+    end
+    dst isa Vector && resize!(dst, length(src))
+    # `DenseArray` covers GPU arrays, whose fields are device handles rather than values.
+    if dst isa DenseArray && isbitstype(eltype(P))
+        copyto!(dst, src)
+    elseif dst isa _BuiltinArrays
+        for i in eachindex(src)
+            if !isassigned(src, i)
+                Base._unsetindex!(dst, i)
+                continue
+            end
+            current = get(originals, src[i], isassigned(dst, i) ? dst[i] : nothing)
+            dst[i] = _restored(current, src[i], seen, originals)
+        end
+    else
+        for n in 1:nfields(dst)
+            isdefined(src, n) || continue
+            current = isdefined(dst, n) ? getfield(dst, n) : nothing
+            v = _restored(current, getfield(src, n), seen, originals)
+            v === current && continue
+            ismutable(dst) || _throw_unrestorable_input(dst)
+            setfield!(dst, n, v)
+        end
+    end
+    return nothing
+end
+
+# The value a slot held before `f` ran: a mutable object's original, restored in place, else
+# the snapshot's value. An immutable component cannot be rebound, so `f` must not replace it.
+function _restored(current, src, seen, originals)
+    isbits(src) && return src
+    if ismutable(src)
+        original = originals[src]
+        _restore_input!(original, src, seen, originals)
+        return original
+    end
+    typeof(current) === typeof(src) || _throw_unrestorable_input(src)
+    _restore_input!(current, src, seen, originals)
+    return current
+end
+
+@noinline _throw_unrestorable_input(x) = throw(
+    ArgumentError(
+        "`f` replaced an immutable component of type $(typeof(x)), so the forward gradient " *
+        "cannot restore that argument between chunks. Mutate its mutable parts in place.",
+    ),
+)
 
 # Scalar `value_and_gradient!!` fast path: a single width-1 forward evaluation. A
 # differentiable `f` carries degrees of freedom of its own, so it takes the generic path.

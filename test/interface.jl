@@ -64,6 +64,71 @@ const PREPARE_COUNTER = Ref(0)
 _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
 
 @testset "interface" begin
+    @testset "forward input restoration" begin
+        @testset "restore pointer ownership" begin
+            n = big(3)^200
+            expected = deepcopy(n)
+            f = (x, arg) -> x[1]^2 + x[2]
+            x = [1.5, 2.0]
+            cache = Mooncake.prepare_derivative_cache(
+                f, x, n; config=Mooncake.Config(; chunk_size=1)
+            )
+            result = value_and_gradient!!(cache, f, x, n)
+            @test result == (4.25, (NoTangent(), [3.0, 1.0], NoTangent()))
+            GC.gc()
+            @test n == expected
+
+            r = Ref((1, [1.0]))
+            g = (x, r) -> (r[]=(2, r[][2]); sum(x))
+            cache = Mooncake.prepare_derivative_cache(g, x, r)
+            @test_throws "immutable component" value_and_gradient!!(cache, g, x, r)
+            @test x == [1.5, 2.0]
+        end
+
+        @testset "restore deleted-key layout" begin
+            d = Dict{Int,Float64}()
+            sizehint!(d, 8)
+            k1, k2 = [
+                k for k in 1:(10 ^ 4) if first(Base.hashindex(k, length(d.slots))) == 1
+            ][1:2]
+            d[k1] = 5.0
+            d[k2] = 7.0
+            delete!(d, k1)
+            @test d.keys[2] == k2
+            slots = copy(d.slots)
+            x = [1.5, 2.0]
+            f = (d, x) -> sum(x) * d[k2]
+            expected = value_and_gradient!!(prepare_gradient_cache(f, d, x), f, d, x)
+            for width in (1, 8)
+                cache = Mooncake.prepare_derivative_cache(
+                    f, d, x; config=Mooncake.Config(; chunk_size=width)
+                )
+                for _ in 1:2
+                    result = value_and_gradient!!(cache, f, d, x)
+                    @test TestUtils.has_equal_data(result, expected)
+                    @test d.slots == slots && d.keys[2] == k2
+                end
+            end
+        end
+
+        @static if VERSION >= v"1.11.0-rc4"
+            @testset "restore MemoryRef storage" begin
+                mem = Memory{Int}(undef, 2)
+                mem[:] = [3, 4]
+                memory_ref = memoryref(mem, 2)
+                f = (x, r) -> (r[] += 1; sum(x) * r[])
+                x = [1.0, 2.0]
+                cache = Mooncake.prepare_derivative_cache(
+                    f, x, memory_ref; config=Mooncake.Config(; chunk_size=1)
+                )
+                y, gradient = Mooncake.value_and_gradient!!(cache, f, x, memory_ref)
+                @test y == 15.0 && gradient[2] == [5.0, 5.0]
+                @test collect(mem) == [3, 4]
+                @test memory_ref.mem === mem && Core.memoryrefoffset(memory_ref) == 2
+            end
+        end
+    end
+
     @testset "$(typeof((f, x...)))" for (ȳ, f, x...) in Any[
         (1.0, (x, y) -> x * y + sin(x) * cos(y), 5.0, 4.0),
         ([1.0, 1.0], x -> [sin(x), sin(2x)], 3.0),
@@ -800,6 +865,16 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test Mooncake.value_and_gradient!!(union_cache, f_union, union_x) ==
                 (6.0, (Mooncake.NoTangent(), [3.0f0, 2.0]))
 
+            # `f` shrinks its argument; later chunks and calls still see all of `x`.
+            shrink = v -> (s=sum(abs2, v); pop!(v); s)
+            shrink_cache = Mooncake.prepare_derivative_cache(
+                shrink, [x, y]; config=Mooncake.Config(; chunk_size=1, kwargs...)
+            )
+            for _ in 1:2
+                @test Mooncake.value_and_gradient!!(shrink_cache, shrink, [x, y])[2][2] ==
+                    [2x, 2y]
+            end
+
             f_struct = v -> v[1].hi * v[1].lo
             struct_x = [TwoFieldFloat(1.0, 2.0)]
             struct_cache_grad_fwd = Mooncake.prepare_derivative_cache(
@@ -832,6 +907,19 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test_throws Mooncake.ValueAndGradientReturnTypeError Mooncake.value_and_gradient!!(
                 cache_vec_fwd, f_vec, x
             )
+
+            # `f` rebinds a field; the argument gets its original object back.
+            rebind_f = (node, t) -> (node.next[1] *= 2; v=node.next[1] * t; node.next=0; v)
+            rebind_array = [x]
+            rebind_node = AnyCycleNode(rebind_array, y)
+            rebind_cache = Mooncake.prepare_derivative_cache(
+                rebind_f, rebind_node, y; config=Mooncake.Config(; kwargs...)
+            )
+            rebind_val, rebind_grad = Mooncake.value_and_gradient!!(
+                rebind_cache, rebind_f, rebind_node, y
+            )
+            @test (rebind_val, rebind_grad[3]) == (2x * y, 2x)
+            @test rebind_node.next === rebind_array && rebind_array == [x]
 
             alias_f = ap -> sum(ap.a) + sum(ap.b)
             shared = [x, y]
