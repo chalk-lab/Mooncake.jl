@@ -285,7 +285,7 @@ Custom seed construction requires those methods and the cache-free `zero_dual`, 
 A `_zero_dual_internal` method for a type that owns storage must first call `_visit_storage(x, d)`, or the shared-header check in `tangent_dim` and `basis_lifted!!` cannot see that storage.
 Omitting `_visit_storage` disables the shared-header refusal for that storage; neither the implementation nor `test_lifted` detects the omission.
 If two different header objects can reach that storage, the type also needs a `_storage_id` method returning its owner, since the check otherwise matches headers by identity.
-A custom tangent reached by `tangent_dim` or `test_lifted` needs its own two-argument `tangent_dim` method unless it is a `Tangent`, `MutableTangent`, `Tuple`, `NamedTuple`, or array, which the generic methods walk.
+A custom tangent reached by `tangent_dim`, `test_lifted`, or forward cache preparation needs its own two-argument `tangent_dim` method unless it is a `Tangent`, `MutableTangent`, `Tuple`, `NamedTuple`, or array, which the generic methods walk.
 
 Run `test_lifted` alongside `test_data`.
 At widths 1 and 8, it checks the lifted factories, cache-free `zero_dual`/`uninit_dual`/`randn_dual(Val(N), ...)` factories, and per-lane materialisation.

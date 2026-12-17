@@ -247,6 +247,16 @@ for (W, upper) in ((UnitUpperTriangular, true), (UnitLowerTriangular, false))
         _arrayify_lane(x.data, V.fields.data, lane, d), Val($upper)
     )
 end
+@inline function _arrayify_lane(
+    x::UnitUpperTriangular, V::ImmutableDual, lane::Integer, d::Val{:read}
+)
+    return triu(_arrayify_lane(x.data, V.fields.data, lane, d), 1)
+end
+@inline function _arrayify_lane(
+    x::UnitLowerTriangular, V::ImmutableDual, lane::Integer, d::Val{:read}
+)
+    return tril(_arrayify_lane(x.data, V.fields.data, lane, d), -1)
+end
 
 @inline _blas_lane_partial(x::Lifted, k::Integer) = _arrayify_lane(primal(x), tangent(x), k)
 

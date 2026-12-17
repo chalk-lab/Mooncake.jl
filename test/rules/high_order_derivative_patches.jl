@@ -24,13 +24,13 @@ function _hessian_column(f, x::Vector{Float64}, i::Int)
     fill!(x_fdata, 0.0)
 
     result = frule(
-        zero_dual(_compute_grad),
-        zero_dual(rule),
-        zero_dual(f),
-        Dual(x, x_tangent),
-        Dual(x_fdata, zeros(length(x))),
+        Mooncake.zero_lifted(Val(1), _compute_grad),
+        Mooncake.zero_lifted(Val(1), rule),
+        Mooncake.zero_lifted(Val(1), f),
+        Mooncake.lift(x, x_tangent),
+        Mooncake.lift(x_fdata, zeros(length(x))),
     )
-    return primal(result), tangent(result)
+    return primal(result), last(Mooncake.unlift(result))
 end
 
 function _compute_hessian(f, x::Vector{Float64})
@@ -141,7 +141,7 @@ end
             value_and_gradient!!(rvscache, f, y)[2][2]
         end
         fwdcache = prepare_derivative_cache(grad, x; config)
-        hvp(y) = tangent(value_and_derivative!!(fwdcache, zero_dual(grad), Dual(x, y)))
+        hvp(y) = last(value_and_derivative!!(fwdcache, (grad, NoTangent()), (x, y)))
         n = length(x)
         H = zeros(n, n)
         for i in 1:n
@@ -232,7 +232,7 @@ end
     end
 
     @testset "cache reuse across multiple HVP calls" begin
-        # The `DerivedFoRRule`'s cached `Dual` is reused across calls without copying.
+        # The `DerivedFoRRule`'s cached `Lifted` is reused across calls without copying.
         f(x) = sum(x .* x)  # H = 2I
         x = [1.0, 2.0, 3.0]
         cache = prepare_hvp_cache(f, x)
