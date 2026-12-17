@@ -164,12 +164,6 @@ for order in ((), (:order,))
     end
 end
 
-_get_tangent_field(f::Union{NamedTuple,Tuple}, name) = getfield(f, name)
-_get_tangent_field(f::Union{NamedTuple,Tuple}, name, inbounds) = getfield(f, name, inbounds)
-_get_tangent_field(f::Union{Tangent,MutableTangent}, name) = val(getfield(f.fields, name))
-function _get_tangent_field(f::Union{Tangent,MutableTangent}, name, inbounds)
-    return val(getfield(f.fields, name, inbounds))
-end
 @inline _get_lifted_field(V::Union{NamedTuple,Tuple,Complex}, name) = getfield(V, name)
 @inline _check_field_storage(p, V) = nothing
 @inline _check_field_storage(::Array, V::Nfwd.NDualArray) = Nfwd._check_block(V)
@@ -247,11 +241,6 @@ end
 end
 # Fields of other `NDualArray` primals, such as a `CuArray`, read with no derivative.
 @inline _get_lifted_field(::Mooncake.Nfwd.NDualArray, _) = NoDual()
-
-# When the struct tangent is NoTangent (e.g. a non-differentiable type captured inside
-# another struct), field access also contributes no derivative.
-_get_tangent_field(::NoTangent, _) = NoTangent()
-_get_tangent_field(::NoTangent, _, _) = NoTangent()
 
 @inline function rrule!!(
     ::CoDual{typeof(lgetfield)}, x::CoDual{P,F}, ::CoDual{Val{f}}

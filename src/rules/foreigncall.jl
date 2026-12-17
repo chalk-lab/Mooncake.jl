@@ -261,20 +261,20 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_array_isassigned}},
-    ::Dual{RT}, # return type is Int32
-    arg_types::Dual{AT}, # arg types are (Any, UInt64)
-    ::Dual{nreq}, # nreq
-    ::Dual{calling_convention}, # calling convention
-    a::Dual{<:Array},
-    ii::Dual{UInt},
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_array_isassigned},Nw},
+    ::Lifted, # return type is Int32
+    ::Lifted, # arg types are (Any, UInt64)
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    a::Lifted{<:Array},
+    ii::Lifted{UInt},
     args...,
-) where {RT,AT,nreq,calling_convention}
+) where {Nw}
     GC.@preserve args begin
         y = ccall(:jl_array_isassigned, Cint, (Any, UInt), primal(a), primal(ii))
     end
-    return zero_dual(y)
+    return zero_lifted(Val(Nw), y)
 end
 
 function rrule!!(
@@ -295,16 +295,18 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_type_unionall}},
-    ::Dual{Val{Any}}, # return type
-    ::Dual{Tuple{Val{Any},Val{Any}}}, # arg types
-    ::Dual{Val{0}}, # number of required args
-    ::Dual{Val{:ccall}},
-    a::Dual,
-    b::Dual,
-)
-    return zero_dual(ccall(:jl_type_unionall, Any, (Any, Any), primal(a), primal(b)))
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_type_unionall},Nw},
+    ::Lifted{Val{Any},Nw}, # return type
+    ::Lifted{Tuple{Val{Any},Val{Any}},Nw}, # arg types
+    ::Lifted{Val{0},Nw}, # number of required args
+    ::Lifted{Val{:ccall},Nw},
+    a::Lifted,
+    b::Lifted,
+) where {Nw}
+    return zero_lifted(
+        Val(Nw), ccall(:jl_type_unionall, Any, (Any, Any), primal(a), primal(b))
+    )
 end
 function rrule!!(
     ::CoDual{typeof(_foreigncall_)},
@@ -323,7 +325,13 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(Base.has_free_typevars),Any}
 
 @is_primitive MinimalCtx Tuple{typeof(deepcopy),Any}
-frule!!(::Dual{typeof(deepcopy)}, x::Dual) = Dual(deepcopy(primal(x)), deepcopy(tangent(x)))
+# One shared `IdDict` keeps an `NDualArray` nested in a struct or tuple aliased to the
+# copied primal's array, which separate `deepcopy` calls of primal and V would sever.
+function frule!!(::Lifted{typeof(deepcopy),Nw}, x::Lifted{P,Nw,V}) where {Nw,P,V}
+    d = IdDict()
+    p = Base.deepcopy_internal(primal(x), d)::P
+    return Lifted{P,Nw}(p, Base.deepcopy_internal(tangent(x), d)::V)
+end
 function rrule!!(::CoDual{typeof(deepcopy)}, x::CoDual)
     fdx = tangent(x)
     dx = zero_rdata(primal(x))
@@ -343,9 +351,12 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(hash),Vararg}
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)}, ::Dual{Val{:jl_string_ptr}}, args::Vararg{Dual,N}
-) where {N}
-    return uninit_dual(_foreigncall_(Val(:jl_string_ptr), tuple_map(primal, args)...))
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_string_ptr},Nw},
+    args::Vararg{Lifted,M},
+) where {Nw,M}
+    y = _foreigncall_(Val(:jl_string_ptr), tuple_map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, ntuple(_ -> Ptr{NoTangent}(C_NULL), Val(Nw)))
 end
 
 function rrule!!(
@@ -368,9 +379,9 @@ for name in (
     :utf8proc_charwidth,
 )
     @eval function frule!!(
-        f::Dual{typeof(_foreigncall_)},
-        n::Dual{Val{$(QuoteNode(name))}},
-        args::Vararg{Dual,N},
+        f::Lifted{typeof(_foreigncall_)},
+        n::Lifted{Val{$(QuoteNode(name))}},
+        args::Vararg{Lifted,N},
     ) where {N}
         return zero_derivative(f, n, args...)
     end
@@ -386,21 +397,23 @@ end
 for (name, P) in
     ((Symbol("llvm.powi.f32.i32"), Float32), (Symbol("llvm.powi.f64.i32"), Float64))
     @eval function frule!!(
-        ::Dual{typeof(_foreigncall_)},
-        ::Dual{Val{$(QuoteNode(name))}},
-        ::Dual{Val{$P}},
-        ::Dual{Tuple{Val{$P},Val{Int32}}},
-        ::Dual{Val{0}},
-        ::Dual{Val{:llvmcall}},
-        x::Dual{$P},
-        n::Dual{Int32},
-        ::Dual{Int32},
-        ::Dual{$P},
-    )
-        _x, dx = extract(x)
-        _n = primal(n)
-        y = Base.FastMath.pow_fast(_x, _n)
-        return Dual(y, Nfwd._nfwd_pow_grad_x(_x, $P(_n), float(y)) * dx)
+        ::Lifted{typeof(_foreigncall_),Nw},
+        ::Lifted{Val{$(QuoteNode(name))},Nw},
+        ::Lifted{Val{$P},Nw},
+        ::Lifted{Tuple{Val{$P},Val{Int32}},Nw},
+        ::Lifted{Val{0},Nw},
+        ::Lifted{Val{:llvmcall},Nw},
+        x::Lifted{$P,Nw,NDual{$P,Nw}},
+        n::Lifted{Int32,Nw},
+        ::Lifted{Int32,Nw},
+        ::Lifted{$P,Nw,NDual{$P,Nw}},
+    ) where {Nw}
+        _x = primal(x)
+        y = Base.FastMath.pow_fast(_x, primal(n))
+        grad = Nfwd._nfwd_pow_grad_x(_x, $P(primal(n)), float(y))
+        # Inactive lanes stay zero at an infinite gradient (x = 0, n < 0).
+        dy = NDual{$P,Nw}(y, Nfwd._pt_guarded_scale(tangent(x).partials, grad))
+        return Lifted{$P,Nw}(y, dy)
     end
 
     @eval function rrule!!(
