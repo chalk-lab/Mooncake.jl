@@ -39,6 +39,7 @@ _dot_internal(::MaybeCache, t::P, s::P) where {P<:TWP} = Float64(t) * Float64(s)
 _scale_internal(::MaybeCache, a::Float64, t::TWP) = a * t
 
 populate_address_map_internal(m::AddressMap, ::P, ::P) where {P<:TWP} = m
+populate_address_map_internal(m::AddressMap, ::TWP, ::Tuple{Vararg{TWP}}) = m
 
 fdata_type(::Type{<:TWP}) = NoFData
 
@@ -59,17 +60,60 @@ function zero_rdata_from_type(P::Type{<:TWP{F}}) where {F}
     return P(zero(F), zero(F))
 end
 
+# TWP is one number, not two differentiable fields; each lane carries one TWP partial.
+@foldable @inline function dual_type(
+    ::Val{N}, ::Type{TwicePrecision{P}}
+) where {N,P<:IEEEFloat}
+    return NTuple{N,TwicePrecision{P}}
+end
+
+# Override both cached and cache-free factories: generic struct lifting would attempt
+# the unsupported TWP constructor conversion `Float64(::NDual)`.
+for (f, g) in ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
+    @eval @inline $f(::Val{N}, x::TWP) where {N} = ntuple(_ -> zero(typeof(x)), Val(N))
+    @eval @inline $g(v::Val, x::TWP, ::MaybeCache) = $f(v, x)
+end
+@inline function randn_dual(::Val{N}, rng::AbstractRNG, ::TWP{F}) where {N,F}
+    return ntuple(_ -> TWP{F}(randn(rng, F), randn(rng, F)), Val(N))
+end
+@inline function _randn_dual_internal(v::Val, rng::AbstractRNG, x::TWP, ::MaybeCache)
+    return randn_dual(v, rng, x)
+end
+@inline lift(x::TWP{F}, ẋ::TWP{F}) where {F} = Lifted{TWP{F},1}(x, (ẋ,))
+# Treat the partial tuple as one scalar dimension; its unit direction is TWP(1, 0).
+@inline tangent_dim(::TWP, ::IdDict{Any,Any}) = 1
+# Require a nonempty tuple to bind F (Aqua unbound_args); basis seeds have N >= 1.
+@inline function _basis_seed_isbits(
+    ::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, c::Int
+) where {N,F}
+    c += 1
+    hot = TWP{F}(one(F), zero(F))
+    cold = TWP{F}(zero(F), zero(F))
+    return (ntuple(k -> c == slots[k] ? hot : cold, Val(N)), c)
+end
+@inline function _basis_seed!!(
+    v::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, cursor, _dict
+) where {N,F}
+    v, cursor[] = _basis_seed_isbits(v, slots, cursor[])
+    return v
+end
+
 #
 # Rules. These are required for a lot of functionality in this case.
 #
 
 @is_primitive MinimalCtx Tuple{typeof(_new_),<:TWP,IEEEFloat,IEEEFloat}
 function frule!!(
-    ::Dual{typeof(_new_)}, ::Dual{Type{TWP{P}}}, hi::Dual{P}, lo::Dual{P}
-) where {P<:IEEEFloat}
+    ::Lifted{typeof(_new_),N},
+    ::Lifted{Type{TWP{P}},N},
+    hi::Lifted{P,N,NDual{P,N}},
+    lo::Lifted{P,N,NDual{P,N}},
+) where {N,P<:IEEEFloat}
     x = _new_(TWP{P}, primal(hi), primal(lo))
-    dx = _new_(TWP{P}, tangent(hi), tangent(lo))
-    return Dual(x, dx)
+    hi_parts = tangent(hi).partials
+    lo_parts = tangent(lo).partials
+    dx = ntuple(k -> _new_(TWP{P}, hi_parts[k], lo_parts[k]), Val(N))
+    return Lifted{TWP{P},N}(x, dx)
 end
 function rrule!!(
     ::CoDual{typeof(_new_)}, ::CoDual{Type{TWP{P}}}, hi::CoDual{P}, lo::CoDual{P}
@@ -80,11 +124,13 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(twiceprecision),IEEEFloat,Integer}
 function frule!!(
-    ::Dual{typeof(twiceprecision)}, val::Dual{P}, nb::Dual{<:Integer}
-) where {P<:IEEEFloat}
-    x = twiceprecision(primal(val), primal(nb))
-    dx = twiceprecision(tangent(val), primal(nb))
-    return Dual(x, dx)
+    ::Lifted{typeof(twiceprecision),N}, val::Lifted{P,N,NDual{P,N}}, nb::Lifted{<:Integer}
+) where {N,P<:IEEEFloat}
+    _nb = primal(nb)
+    x = twiceprecision(primal(val), _nb)
+    val_parts = tangent(val).partials
+    dx = ntuple(k -> twiceprecision(val_parts[k], _nb), Val(N))
+    return Lifted{TWP{P},N}(x, dx)
 end
 function rrule!!(
     ::CoDual{typeof(twiceprecision)}, val::CoDual{P}, nb::CoDual{<:Integer}
@@ -95,11 +141,13 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(twiceprecision),TWP,Integer}
 function frule!!(
-    ::Dual{typeof(twiceprecision)}, val::Dual{P}, nb::Dual{<:Integer}
-) where {P<:TWP}
-    x = twiceprecision(primal(val), primal(nb))
-    dx = twiceprecision(tangent(val), primal(nb))
-    return Dual(x, dx)
+    ::Lifted{typeof(twiceprecision),N}, val::Lifted{P,N,NTuple{N,P}}, nb::Lifted{<:Integer}
+) where {N,P<:TWP}
+    _nb = primal(nb)
+    x = twiceprecision(primal(val), _nb)
+    val_parts = tangent(val)
+    dx = ntuple(k -> twiceprecision(val_parts[k], _nb), Val(N))
+    return Lifted{P,N}(x, dx)
 end
 function rrule!!(
     ::CoDual{typeof(twiceprecision)}, val::CoDual{P}, nb::CoDual{<:Integer}
@@ -109,8 +157,13 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{Type{<:IEEEFloat},TWP}
-function frule!!(::Dual{Type{P}}, x::Dual{S}) where {P<:IEEEFloat,S<:TWP}
-    return Dual(P(primal(x)), P(tangent(x)))
+function frule!!(
+    ::Lifted{Type{P},N}, x::Lifted{S,N,NTuple{N,S}}
+) where {N,P<:IEEEFloat,S<:TWP}
+    y = P(primal(x))
+    x_parts = tangent(x)
+    dy = ntuple(k -> P(x_parts[k]), Val(N))
+    return Lifted{P,N}(y, NDual{P,N}(y, dy))
 end
 function rrule!!(::CoDual{Type{P}}, x::CoDual{S}) where {P<:IEEEFloat,S<:TWP}
     float_from_twice_precision_pb(dy::P) = NoRData(), S(dy)
@@ -118,15 +171,29 @@ function rrule!!(::CoDual{Type{P}}, x::CoDual{S}) where {P<:IEEEFloat,S<:TWP}
 end
 
 @is_primitive MinimalCtx Tuple{typeof(-),TWP}
-frule!!(::Dual{typeof(-)}, x::Dual{P}) where {P<:TWP} = Dual(-primal(x), -tangent(x))
+function frule!!(::Lifted{typeof(-),N}, x::Lifted{P,N,NTuple{N,P}}) where {N,P<:TWP}
+    return Lifted{P,N}(-primal(x), map(-, tangent(x)))
+end
 function rrule!!(::CoDual{typeof(-)}, x::CoDual{P}) where {P<:TWP}
     negate_twice_precision_pb(dy::P) = NoRData(), -dy
     return zero_fcodual(-(x.x)), negate_twice_precision_pb
 end
 
+# Match Base's promotion without rounding away either TWP component.
+@inline function _twp_promote(x::Lifted{P,N}, y::Lifted{S,N}) where {P,S,N}
+    R = promote_type(P, TWP{S})
+    px, py = convert(R, primal(x)), convert(eltype(R), primal(y))
+    a = Lifted{R,N}(px, map(t -> oftype(px, t), tangent(x)))
+    b = Lifted{typeof(py),N}(py, NDual(py, map(t -> oftype(py, t), tangent(y).partials)))
+    return a, b
+end
 @is_primitive MinimalCtx Tuple{typeof(+),TWP,IEEEFloat}
-function frule!!(::Dual{typeof(+)}, x::Dual{P}, y::Dual{S}) where {P<:TWP,S<:IEEEFloat}
-    return Dual(primal(x) + primal(y), tangent(x) + tangent(y))
+function frule!!(
+    f::Lifted{typeof(+),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
+) where {N,P<:TWP,S<:IEEEFloat}
+    P === TWP{S} || return @inline frule!!(f, _twp_promote(x, y)...)
+    y_parts = tangent(y).partials
+    return Lifted{P,N}(primal(x) + primal(y), map(+, tangent(x), y_parts))
 end
 function rrule!!(
     ::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{S}
@@ -136,8 +203,10 @@ function rrule!!(
 end
 
 @is_primitive(MinimalCtx, Tuple{typeof(+),P,P} where {P<:TWP})
-function frule!!(::Dual{typeof(+)}, x::Dual{P}, y::Dual{P}) where {P<:TWP}
-    return Dual(primal(x) + primal(y), tangent(x) + tangent(y))
+function frule!!(
+    ::Lifted{typeof(+),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{P,N,NTuple{N,P}}
+) where {N,P<:TWP}
+    return Lifted{P,N}(primal(x) + primal(y), map(+, tangent(x), tangent(y)))
 end
 function rrule!!(::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{P}) where {P<:TWP}
     plus_pullback(dz::P) = NoRData(), dz, dz
@@ -145,8 +214,11 @@ function rrule!!(::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{P}) where {P<:TWP}
 end
 
 @is_primitive MinimalCtx Tuple{typeof(+),TWP,Integer}
-function frule!!(::Dual{typeof(+)}, x::Dual{P}, y::Dual{<:Integer}) where {P<:TWP}
-    return Dual(primal(x) + primal(y), tangent(x))
+function frule!!(
+    ::Lifted{typeof(+),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{<:Integer}
+) where {N,P<:TWP}
+    z = primal(x) + primal(y)
+    return Lifted{typeof(z),N}(z, tangent(x))
 end
 function rrule!!(::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{<:Integer}) where {P<:TWP}
     plus_twice_precision_integer_pb(dz::P) = NoRData(), dz, NoRData()
@@ -154,10 +226,15 @@ function rrule!!(::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{<:Integer}) where 
 end
 
 @is_primitive MinimalCtx Tuple{typeof(*),TWP,IEEEFloat}
-function frule!!(::Dual{typeof(*)}, x::Dual{P}, y::Dual{S}) where {P<:TWP,S<:IEEEFloat}
-    z = primal(x) * primal(y)
-    dz = primal(x) * tangent(y) + tangent(x) * primal(y)
-    return Dual(z, dz)
+function frule!!(
+    ::Lifted{typeof(*),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
+) where {N,P<:TWP,S<:IEEEFloat}
+    xp, yp = primal(x), primal(y)
+    z = xp * yp
+    x_parts = tangent(x)
+    y_parts = tangent(y).partials
+    dz = ntuple(k -> xp * y_parts[k] + x_parts[k] * yp, Val(N))
+    return Lifted{typeof(z),N}(z, dz)
 end
 function rrule!!(
     ::CoDual{typeof(*)}, x::CoDual{P}, y::CoDual{S}
@@ -168,8 +245,11 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(*),TWP,Integer}
-function frule!!(::Dual{typeof(*)}, x::Dual{P}, y::Dual{<:Integer}) where {P<:TWP}
-    return Dual(primal(x) * primal(y), tangent(x) * primal(y))
+function frule!!(
+    ::Lifted{typeof(*),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{<:Integer}
+) where {N,P<:TWP}
+    z = primal(x) * primal(y)
+    return Lifted{typeof(z),N}(z, map(t -> t * primal(y), tangent(x)))
 end
 function rrule!!(::CoDual{typeof(*)}, x::CoDual{P}, y::CoDual{<:Integer}) where {P<:TWP}
     _y = y.x
@@ -178,10 +258,15 @@ function rrule!!(::CoDual{typeof(*)}, x::CoDual{P}, y::CoDual{<:Integer}) where 
 end
 
 @is_primitive MinimalCtx Tuple{typeof(/),TWP,IEEEFloat}
-function frule!!(::Dual{typeof(/)}, x::Dual{P}, y::Dual{S}) where {P<:TWP,S<:IEEEFloat}
-    z = primal(x) / primal(y)
-    dz = tangent(x) / primal(y) - tangent(y) * primal(x) / primal(y)^2
-    return Dual(z, dz)
+function frule!!(
+    f::Lifted{typeof(/),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
+) where {N,P<:TWP,S<:IEEEFloat}
+    P === TWP{S} || return @inline frule!!(f, _twp_promote(x, y)...)
+    xp, yp = primal(x), primal(y)
+    x_parts = tangent(x)
+    y_parts = tangent(y).partials
+    dz = ntuple(k -> x_parts[k] / yp - y_parts[k] * xp / yp^2, Val(N))
+    return Lifted{P,N}(xp / yp, dz)
 end
 function rrule!!(
     ::CoDual{typeof(/)}, x::CoDual{P}, y::CoDual{S}
@@ -192,8 +277,11 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(/),TWP,Integer}
-function frule!!(::Dual{typeof(/)}, x::Dual{P}, y::Dual{<:Integer}) where {P<:TWP}
-    return Dual(primal(x) / primal(y), tangent(x) / primal(y))
+function frule!!(
+    ::Lifted{typeof(/),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{<:Integer}
+) where {N,P<:TWP}
+    z = primal(x) / primal(y)
+    return Lifted{typeof(z),N}(z, map(t -> t / primal(y), tangent(x)))
 end
 function rrule!!(::CoDual{typeof(/)}, x::CoDual{P}, y::CoDual{<:Integer}) where {P<:TWP}
     _y = y.x
@@ -218,17 +306,29 @@ using Base: range_start_step_length
 @is_primitive(
     MinimalCtx, Tuple{typeof(range_start_step_length),T,T,Integer} where {T<:IEEEFloat}
 )
+# Narrow ranges store Float64 `ref` and `step` fields; only Float64 ranges store TWP fields.
+@inline function _range_lifted(::Val{N}, y, dref, dstep) where {N}
+    ref_v = map(d -> oftype(y.ref, d), dref)
+    step_v = map(d -> oftype(y.step, d), dstep)
+    if _storage_kind(typeof(y.ref)) isa NumericStorage
+        ref_v = NDual(y.ref, ref_v)
+        step_v = NDual(y.step, step_v)
+    end
+    nt = (ref=ref_v, step=step_v, len=NoDual(), offset=NoDual())
+    return Lifted{typeof(y),N}(y, ImmutableDual(nt))
+end
 function frule!!(
-    ::Dual{typeof(range_start_step_length)}, a::Dual{T}, st::Dual{T}, len::Dual{<:Integer}
-) where {T<:IEEEFloat}
+    ::Lifted{typeof(range_start_step_length),N},
+    a::Lifted{T,N,NDual{T,N}},
+    st::Lifted{T,N,NDual{T,N}},
+    len::Lifted{<:Integer},
+) where {N,T<:IEEEFloat}
     x = range_start_step_length(primal(a), primal(st), primal(len))
-    Tx = tangent_type(typeof(x))
     # `ref` is element `offset`. Keep `ref`'s precision: rounding `dref`
     # and `dstep` apart breaks `r[1] == ref - (offset-1)*step`.
-    R = typeof(x.ref)
-    dref = R(tangent(a)) + (x.offset - 1) * R(tangent(st))
-    dx = Tx((ref=dref, step=R(tangent(st)), len=NoTangent(), offset=NoTangent()))
-    return Dual(x, dx)
+    dst = map(d -> oftype(x.ref, d), tangent(st).partials)
+    dref = map((d, s) -> oftype(x.ref, d) + (x.offset - 1) * s, tangent(a).partials, dst)
+    return _range_lifted(Val(N), x, dref, dst)
 end
 function rrule!!(
     ::CoDual{typeof(range_start_step_length)},
@@ -247,13 +347,16 @@ using Base: unsafe_getindex
 const TWPStepRangeLen = StepRangeLen{<:Any,<:TWP,<:TWP}
 @is_primitive(MinimalCtx, Tuple{typeof(unsafe_getindex),TWPStepRangeLen,Integer})
 function frule!!(
-    ::Dual{typeof(unsafe_getindex)}, r::Dual{P}, i::Dual{<:Integer}
-) where {P<:TWPStepRangeLen}
-    x = unsafe_getindex(primal(r), primal(i))
-    dref = _get_tangent_field(tangent(r), :ref)
-    dstep = _get_tangent_field(tangent(r), :step)
-    dx = eltype(P)(dref + dstep * (primal(i) - primal(r).offset))
-    return Dual(x, dx)
+    ::Lifted{typeof(unsafe_getindex),N},
+    r::Lifted{P,N,<:ImmutableDual},
+    i::Lifted{<:Integer},
+) where {N,P<:TWPStepRangeLen}
+    _r, _i = primal(r), primal(i)
+    x = unsafe_getindex(_r, _i)
+    ref_v, step_v = tangent(r).fields.ref, tangent(r).fields.step
+    # `oftype`, not `eltype(P)(...)`: see the `sum` rule below.
+    dx = ntuple(k -> oftype(x, ref_v[k] + step_v[k] * (_i - _r.offset)), Val(N))
+    return Lifted{eltype(P),N}(x, NDual{eltype(P),N}(x, dx))
 end
 function rrule!!(
     ::CoDual{typeof(unsafe_getindex)}, r::CoDual{P}, i::CoDual{<:Integer}
@@ -273,14 +376,15 @@ end
 using Base: _getindex_hiprec
 @is_primitive(MinimalCtx, Tuple{typeof(_getindex_hiprec),TWPStepRangeLen,Integer})
 function frule!!(
-    ::Dual{typeof(_getindex_hiprec)}, r::Dual{P}, i::Dual{<:Integer}
-) where {P<:TWPStepRangeLen}
-    x = _getindex_hiprec(primal(r), primal(i))
-    offset = primal(r).offset
-    dstep = _get_tangent_field(tangent(r), :step)
-    dref = _get_tangent_field(tangent(r), :ref)
-    dx = (primal(i) - offset) * dstep + dref
-    return Dual(x, dx)
+    ::Lifted{typeof(_getindex_hiprec),N},
+    r::Lifted{P,N,<:ImmutableDual},
+    i::Lifted{<:Integer},
+) where {N,P<:TWPStepRangeLen}
+    _r, _i = primal(r), primal(i)
+    x = _getindex_hiprec(_r, _i)
+    ref_v, step_v = tangent(r).fields.ref, tangent(r).fields.step
+    dx = ntuple(k -> (_i - _r.offset) * step_v[k] + ref_v[k], Val(N))
+    return Lifted{typeof(x),N}(x, dx)
 end
 function rrule!!(
     ::CoDual{typeof(_getindex_hiprec)}, r::CoDual{P}, i::CoDual{<:Integer}
@@ -298,14 +402,17 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(:),P,P,P} where {P<:IEEEFloat}
 function frule!!(
-    ::Dual{typeof(:)}, start::Dual{P}, step::Dual{P}, stop::Dual{P}
-) where {P<:IEEEFloat}
+    ::Lifted{typeof(:),N},
+    start::Lifted{P,N,NDual{P,N}},
+    step::Lifted{P,N,NDual{P,N}},
+    stop::Lifted{P,N,NDual{P,N}},
+) where {N,P<:IEEEFloat}
     x = (:)(primal(start), primal(step), primal(stop))
-    T = tangent_type(typeof(x))
-    R = typeof(x.ref)
-    dref = R(tangent(start)) + (x.offset - 1) * R(tangent(step))
-    dx = T((ref=dref, step=R(tangent(step)), len=NoTangent(), offset=NoTangent()))
-    return Dual(x, dx)
+    dst = map(d -> oftype(x.ref, d), tangent(step).partials)
+    dref = map(
+        (d, s) -> oftype(x.ref, d) + (x.offset - 1) * s, tangent(start).partials, dst
+    )
+    return _range_lifted(Val(N), x, dref, dst)
 end
 function rrule!!(
     ::CoDual{typeof(:)}, start::CoDual{P}, step::CoDual{P}, stop::CoDual{P}
@@ -319,14 +426,19 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(sum),TWPStepRangeLen}
-function frule!!(::Dual{typeof(sum)}, x::Dual{P}) where {P<:TWPStepRangeLen}
-    y = sum(primal(x))
-    l = primal(x).len
-    offset = primal(x).offset
-    dref = _get_tangent_field(tangent(x), :ref)
-    dstep = _get_tangent_field(tangent(x), :step)
-    dy = dref * l + dstep * (0.5 * l * (l + 1) - l * offset)
-    return Dual(y, typeof(y)(dy))
+function frule!!(
+    ::Lifted{typeof(sum),N}, x::Lifted{P,N,<:ImmutableDual}
+) where {N,P<:TWPStepRangeLen}
+    _x = primal(x)
+    y = sum(_x)
+    l, offset = _x.len, _x.offset
+    ref_v, step_v = tangent(x).fields.ref, tangent(x).fields.step
+    # `oftype(y, ...)` rather than `typeof(y)(...)`: a type-valued capture is widened to
+    # `DataType` in the lane closure, which then converts dynamically when not inlined.
+    dy = ntuple(
+        k -> oftype(y, ref_v[k] * l + step_v[k] * (0.5 * l * (l + 1) - l * offset)), Val(N)
+    )
+    return Lifted{typeof(y),N}(y, NDual{typeof(y),N}(y, dy))
 end
 function rrule!!(::CoDual{typeof(sum)}, x::CoDual{P}) where {P<:TWPStepRangeLen}
     l = x.x.len
@@ -346,23 +458,22 @@ end
     Tuple{typeof(Base.range_start_stop_length),P,P,Integer} where {P<:IEEEFloat},
 )
 function frule!!(
-    ::Dual{typeof(Base.range_start_stop_length)},
-    start::Dual{P},
-    stop::Dual{P},
-    length::Dual{<:Integer},
-) where {P<:IEEEFloat}
+    ::Lifted{typeof(Base.range_start_stop_length),N},
+    start::Lifted{P,N,NDual{P,N}},
+    stop::Lifted{P,N,NDual{P,N}},
+    length::Lifted{<:Integer},
+) where {N,P<:IEEEFloat}
     # `_linspace1` stores `step == start - stop` when `length < 2`.
     # `Float64` avoids unsigned wrap, `Int` overflow and `BigInt` costs.
     l = primal(length) < 2 ? -1.0 : Float64(primal(length)) - 1
     y = Base.range_start_stop_length(primal(start), primal(stop), primal(length))
-    T = tangent_type(typeof(y))
-    R = typeof(y.ref)
-    dstep = (R(tangent(stop)) - R(tangent(start))) / l
+    dstart = map(d -> oftype(y.ref, d), tangent(start).partials)
+    dstop = map(d -> oftype(y.ref, d), tangent(stop).partials)
+    dstep = map((a, b) -> (b - a) / l, dstart, dstop)
     # Weighted, so a finite `dref` cannot overflow through `dstep`.
-    w = R(Float64(y.offset) - 1) / l
-    dref = R(tangent(start)) * (R(1) - w) + R(tangent(stop)) * w
-    dy = T((ref=dref, step=dstep, len=NoTangent(), offset=NoTangent()))
-    return Dual(y, dy)
+    w = oftype(y.ref, Float64(y.offset) - 1) / l
+    dref = map((a, b) -> a * (oftype(y.ref, 1) - w) + b * w, dstart, dstop)
+    return _range_lifted(Val(N), y, dref, dstep)
 end
 function rrule!!(
     ::CoDual{typeof(Base.range_start_stop_length)},
@@ -385,10 +496,12 @@ end
         typeof(Base._exp_allowing_twice64),TwicePrecision{Float64}
     }
     function frule!!(
-        ::Dual{typeof(Base._exp_allowing_twice64)}, x::Dual{TwicePrecision{Float64}}
-    )
+        ::Lifted{typeof(Base._exp_allowing_twice64),N},
+        x::Lifted{TwicePrecision{Float64},N,NTuple{N,TwicePrecision{Float64}}},
+    ) where {N}
         y = Base._exp_allowing_twice64(primal(x))
-        return Dual(y, typeof(y)(y * tangent(x)))
+        dy = map(t -> Float64(y * t), tangent(x))
+        return Lifted{Float64,N}(y, NDual{Float64,N}(y, dy))
     end
     function rrule!!(
         ::CoDual{typeof(Base._exp_allowing_twice64)}, x::CoDual{TwicePrecision{Float64}}
@@ -399,9 +512,14 @@ end
     end
 
     @is_primitive(MinimalCtx, Tuple{typeof(Base._log_twice64_unchecked),Float64})
-    function frule!!(::Dual{typeof(Base._log_twice64_unchecked)}, x::Dual{Float64})
-        y = Base._log_twice64_unchecked(primal(x))
-        return Dual(y, typeof(y)(tangent(x) / primal(x)))
+    function frule!!(
+        ::Lifted{typeof(Base._log_twice64_unchecked),N},
+        x::Lifted{Float64,N,NDual{Float64,N}},
+    ) where {N}
+        _x = primal(x)
+        y = Base._log_twice64_unchecked(_x)
+        dy = map(t -> TwicePrecision{Float64}(t / _x), tangent(x).partials)
+        return Lifted{TwicePrecision{Float64},N}(y, dy)
     end
     function rrule!!(::CoDual{typeof(Base._log_twice64_unchecked)}, x::CoDual{Float64})
         _x = x.x
@@ -469,6 +587,25 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:twice_precision})
         # offset == 3, so ref depends on `stop`.
         (false, :allocs, nothing, Base.range_start_stop_length, -3.0, 1.0, 4),
     ]
+    # Narrow ranges store Float64 `ref` and `step` fields.
+    push!(
+        test_cases,
+        (
+            false,
+            :allocs,
+            (mode=ForwardMode,),
+            Base.range_start_step_length,
+            CoDual(1.0f0, 3.0f0),
+            CoDual(0.5f0, 6.0f0),
+            4,
+        ),
+    )
+    # A narrower operand is promoted to the result's precision first.
+    for f in (+, /)
+        push!(
+            test_cases, (false, :allocs, (mode=ForwardMode,), f, TwicePrecision(2.0), 4.0f0)
+        )
+    end
     @static if VERSION >= v"1.11"
         extra_test_cases = Any[
             (
