@@ -191,10 +191,10 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
             end
             for i in 1:3
                 seeds = ntuple(k -> T(k==i), 3)
-                args = map(Mooncake.Dual, (a, b, x), seeds)
-                out = Mooncake.frule!!(Mooncake.zero_dual(beta_inc), args...)
-                @test Mooncake.tangent(out)[1] ≈ T((A, B, D)[i]) rtol=tol
-                @test Mooncake.tangent(out)[2] ≈ -T((A, B, D)[i]) rtol=tol
+                args = map(Mooncake.lift, (a, b, x), seeds)
+                out = Mooncake.frule!!(Mooncake.zero_lifted(Val(1), beta_inc), args...)
+                @test Mooncake.tangent(out, 1)[1] ≈ T((A, B, D)[i]) rtol=tol
+                @test Mooncake.tangent(out, 1)[2] ≈ -T((A, B, D)[i]) rtol=tol
             end
             args = ntuple(i -> NDual{T,3}((a, b, x)[i], ntuple(k -> T(k==i), 3)), 3)
             p, q = beta_inc(args...)
@@ -261,17 +261,17 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
             end
             for (adot, xdot) in ((one(T), zero(T)), (zero(T), one(T)), (zero(T), zero(T)))
                 args = (
-                    Mooncake.Dual(gamma_inc, Mooncake.NoTangent()),
-                    Mooncake.Dual(a, adot),
-                    Mooncake.Dual(x, xdot),
-                    Mooncake.Dual(ind, Mooncake.NoTangent()),
+                    Mooncake.lift(gamma_inc, Mooncake.NoTangent()),
+                    Mooncake.lift(a, adot),
+                    Mooncake.lift(x, xdot),
+                    Mooncake.lift(ind, Mooncake.NoTangent()),
                 )
                 result = Mooncake.frule!!(args...)
                 expected =
                     (iszero(adot) ? zero(T) : T(da)) + (iszero(xdot) ? zero(T) : T(dx))
                 @test Mooncake.primal(result) == gamma_inc(a, x, ind)
-                @test Mooncake.tangent(result)[1] ≈ expected rtol=max(4eps(T), 1e-12)
-                @test Mooncake.tangent(result)[2] ≈ -expected rtol=max(4eps(T), 1e-12)
+                @test Mooncake.tangent(result, 1)[1] ≈ expected rtol=max(4eps(T), 1e-12)
+                @test Mooncake.tangent(result, 1)[2] ≈ -expected rtol=max(4eps(T), 1e-12)
             end
         end
 
@@ -293,12 +293,12 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
             @test pb((seed, zero(seed)))[3] ≈ expected rtol=max(4eps(typeof(a)), 1e-12)
             @test pb((seed, -seed))[3] ≈ 2expected rtol=max(4eps(typeof(a)), 1e-12)
             result = Mooncake.frule!!(
-                Mooncake.zero_dual(gamma_inc),
-                Mooncake.Dual(a, zero(a)),
-                Mooncake.Dual(x, seed),
-                Mooncake.zero_dual(0),
+                Mooncake.zero_lifted(Val(1), gamma_inc),
+                Mooncake.lift(a, zero(a)),
+                Mooncake.lift(x, seed),
+                Mooncake.zero_lifted(Val(1), 0),
             )
-            @test Mooncake.tangent(result)[1] ≈ expected rtol=max(4eps(typeof(a)), 1e-12)
+            @test Mooncake.tangent(result, 1)[1] ≈ expected rtol=max(4eps(typeof(a)), 1e-12)
         end
 
         @test_throws DomainError Mooncake.rrule!!(

@@ -9,7 +9,8 @@ import Mooncake:
     @is_primitive,
     CoDual,
     DefaultCtx,
-    Dual,
+    Lifted,
+    NDualArray,
     MinimalCtx,
     NoRData,
     ReverseMode,
@@ -18,7 +19,8 @@ import Mooncake:
     increment_densified_tangent!!,
     primal,
     rrule!!,
-    tangent
+    tangent,
+    tangent_view
 
 @is_primitive MinimalCtx Tuple{typeof(exp),Matrix{<:IEEEFloat}}
 
@@ -34,10 +36,18 @@ function (pb::ExpPullback)(::NoRData)
     return NoRData(), NoRData()
 end
 
-function frule!!(::Dual{typeof(exp)}, X_dX::Dual{Matrix{P}}) where {P<:IEEEFloat}
-    X = copy(primal(X_dX))
-    dX = copy(tangent(X_dX))
-    return Dual(ChainRules.frule((ChainRules.NoTangent(), dX), LinearAlgebra.exp!, X)...)
+function frule!!(
+    ::Lifted{typeof(exp),Nw}, X_dX::Lifted{Matrix{P},Nw}
+) where {Nw,P<:IEEEFloat}
+    # `exp!` overwrites its argument, and ChainRules has no JVP-only path.
+    Ys = ntuple(Val(Nw)) do k
+        dX = collect(tangent_view(X_dX, k))
+        ChainRules.frule(
+            (ChainRules.NoTangent(), dX), LinearAlgebra.exp!, copy(primal(X_dX))
+        )
+    end
+    Y = first(Ys[1])
+    return Lifted{Matrix{P},Nw}(Y, NDualArray{P,Nw,2,Matrix{P}}(Y, map(last, Ys)))
 end
 
 function rrule!!(::CoDual{typeof(exp)}, X::CoDual{Matrix{P}}) where {P<:IEEEFloat}
