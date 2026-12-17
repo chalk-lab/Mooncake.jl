@@ -27,6 +27,17 @@
 # a zero gradient gives.
 #
 
+# The inner-value invariant makes the dual result's value the primal output, so read it there.
+@inline function _ndual_frule(
+    f::Lifted, x::Lifted{P,N}, xs::Vararg{Lifted{P,N}}
+) where {P<:IEEEFloat,N}
+    dy = primal(f)(tangent(x), map(tangent, xs)...)
+    y = map(Nfwd._nfwd_dual_value, dy)
+    return Lifted{_typeof(y),N}(y, map(d -> _ndual_rep(Val(N), d), dy))
+end
+@inline _ndual_rep(::Val, dy::NDual) = dy
+@inline _ndual_rep(w::Val, y::IEEEFloat) = zero_dual(w, y)
+
 # ── nfwd-backed unary scalar rules ─────────────────────────────────────────────
 for (f, derivative) in (
     (exp, :y),
@@ -105,16 +116,9 @@ for (f, derivative) in (
         )),
     ),
 )
-    # Call the primitive nfwd entrypoints directly here rather than constructing
-    # `Rule{...}()` / `RRule{...}()` on every call. These wrappers sit on hot scalar paths,
-    # so avoiding per-invocation wrapper construction keeps them allocation-free. See the
-    # file-level warning above for why hidden cached Rule/RRule state is also a bad fit
-    # for primitive rules.
     @eval begin
         @is_primitive MinimalCtx Tuple{typeof($f),P} where {P<:IEEEFloat}
-        function frule!!(fdual::Dual{typeof($f)}, x::Dual{P}) where {P<:IEEEFloat}
-            return NfwdMooncake._nfwd_primitive_frule_call(Val(1), fdual, x)
-        end
+        frule!!(f::Lifted{typeof($f)}, x::Lifted{<:IEEEFloat}) = _ndual_frule(f, x)
         function rrule!!(::CoDual{typeof($f)}, x_codual::CoDual{P}) where {P<:IEEEFloat}
             x = primal(x_codual)
             y = $f(x)
@@ -147,9 +151,9 @@ for (f, derivatives) in (
     @eval begin
         @is_primitive MinimalCtx Tuple{typeof($f),P,P} where {P<:IEEEFloat}
         function frule!!(
-            fdual::Dual{typeof($f)}, x1::Dual{P}, x2::Dual{P}
+            f::Lifted{typeof($f)}, x1::Lifted{P}, x2::Lifted{P}
         ) where {P<:IEEEFloat}
-            return NfwdMooncake._nfwd_primitive_frule_call(Val(1), fdual, x1, x2)
+            return _ndual_frule(f, x1, x2)
         end
         function rrule!!(
             fcodual::CoDual{typeof($f)}, x1::CoDual{P}, x2::CoDual{P}
@@ -194,12 +198,13 @@ end
     typeof(Base.FastMath.pow_fast),P,I
 } where {P<:IEEEFloat,I<:Integer}
 function frule!!(
-    ::Dual{typeof(Base.FastMath.pow_fast)}, x::Dual{P}, n::Dual{I}
-) where {P<:IEEEFloat,I<:Integer}
-    _x, dx = extract(x)
-    _n = primal(n)
+    ::Lifted{typeof(Base.FastMath.pow_fast),N}, x::Lifted{P,N}, n::Lifted{I,N}
+) where {P<:IEEEFloat,I<:Integer,N}
+    _x, _n = primal(x), primal(n)
     y = Base.FastMath.pow_fast(_x, _n)
-    return Dual(y, Nfwd._nfwd_pow_grad_x(_x, P(_n), float(y)) * dx)
+    g = Nfwd._nfwd_pow_grad_x(_x, P(_n), float(y))
+    # A zero lane stays zero where `g` is infinite (x == 0, n < 0).
+    return Lifted{P,N}(y, NDual{P,N}(y, Nfwd._pt_guarded_scale(tangent(x).partials, g)))
 end
 function rrule!!(
     ::CoDual{typeof(Base.FastMath.pow_fast)}, x::CoDual{P}, n::CoDual{I}
@@ -216,9 +221,9 @@ for f in (clamp,)
     @eval begin
         @is_primitive MinimalCtx Tuple{typeof($f),P,P,P} where {P<:IEEEFloat}
         function frule!!(
-            fdual::Dual{typeof($f)}, x1::Dual{P}, x2::Dual{P}, x3::Dual{P}
+            f::Lifted{typeof($f)}, x1::Lifted{P}, x2::Lifted{P}, x3::Lifted{P}
         ) where {P<:IEEEFloat}
-            return NfwdMooncake._nfwd_primitive_frule_call(Val(1), fdual, x1, x2, x3)
+            return _ndual_frule(f, x1, x2, x3)
         end
         function rrule!!(
             fcodual::CoDual{typeof($f)}, x1::CoDual{P}, x2::CoDual{P}, x3::CoDual{P}
@@ -247,9 +252,9 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(hypot),P,Vararg{P}} where {P<:IEEEFloat}
 function frule!!(
-    f::Dual{typeof(hypot)}, x::Dual{P}, xs::Vararg{Dual{P},M}
+    f::Lifted{typeof(hypot)}, x::Lifted{P}, xs::Vararg{Lifted{P},M}
 ) where {P<:IEEEFloat,M}
-    return NfwdMooncake._nfwd_primitive_frule_call(Val(1), f, x, xs...)
+    return _ndual_frule(f, x, xs...)
 end
 function rrule!!(
     f::CoDual{typeof(hypot)}, x::CoDual{P}, xs::Vararg{CoDual{P},M}

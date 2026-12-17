@@ -75,8 +75,17 @@ end
         mode=ForwardMode,
     )
 
-    # Construct a callable which performs reverse-mode.
+    # Construct a callable which performs reverse-mode, and apply forwards-mode over it.
     rule = Mooncake.build_rrule(Tuple{typeof(quadratic),Float64})
+    # Finite differences cannot perturb a compiled reverse rule: d/dx of 3x^2 at x = 5 is 30.
+    function oracle(_, f, rule, g, x)
+        cache = Mooncake.prepare_derivative_cache(f, rule, g, x)
+        seeds = ((f, NoTangent()), (rule, zero_tangent(rule)), (g, NoTangent()), (x, 1.0))
+        return Mooncake.value_and_derivative!!(cache, seeds...) == (75.0, 30.0)
+    end
+    TestUtils.test_rule(
+        StableRNG(123), low_level_gradient, rule, quadratic, 5.0; mode=ForwardMode, oracle
+    )
 
     # Check that the rrule for evaluating `MistyClosure`s errors appropriately.
     args = (low_level_gradient, rule, quadratic, 5.0)

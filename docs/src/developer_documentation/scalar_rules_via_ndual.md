@@ -13,9 +13,8 @@ If a primitive is fundamentally "a few scalar inputs in, a few scalar outputs ou
 
 In this setup:
 
-- `src/nfwd/Nfwd.jl` owns the scalar derivative semantics,
-- `src/nfwd/NfwdMooncake.jl` lifts those semantics into Mooncake's `Dual` / `CoDual` interface, and
-- `src/rules/rules_via_nfwd.jl` decides which primitive signatures should use that path.
+- `src/nfwd/Nfwd.jl` owns the scalar derivative semantics, and
+- `src/rules/rules_via_nfwd.jl` lifts them into Mooncake's `Lifted` interface through `_ndual_frule` and decides which primitive signatures should use that path.
 
 That gives forward mode one source of truth for:
 
@@ -50,33 +49,16 @@ Once that exists, the Mooncake primitive wrapper can stay thin:
 
 ```julia
 @is_primitive MinimalCtx Tuple{typeof(cospi),P} where {P<:IEEEFloat}
-function frule!!(f::Dual{typeof(cospi)}, x::Dual{P}) where {P<:IEEEFloat}
-    return NfwdMooncake._nfwd_primitive_frule_call(Val(1), f, x)
-end
+frule!!(f::Lifted{typeof(cospi)}, x::Lifted{<:IEEEFloat}) = _ndual_frule(f, x)
 ```
 
 The real registrations live in `src/rules/rules_via_nfwd.jl`.
 
-Here `Val(1)` means "run the shared `nfwd` path with chunk size 1".
-In other words, this primitive wrapper asks `nfwd` to propagate one tangent direction at a time through the `NDual` implementation of `cospi`.
-
-More generally, `Val(N)` is how these helpers receive the chunk size as a compile-time constant.
-Use:
-
-- `Val(1)` for the usual scalar primitive wrappers in `rules_via_nfwd.jl`,
-- `Val(N)` with `N > 1` when you are deliberately calling the lower-level `nfwd` machinery in chunked mode.
-
-The key point is that `N` is not an arity marker here.
-It is the number of tangent lanes carried by the `NDual` evaluation.
-
-`NfwdMooncake._nfwd_primitive_rrule_call`/`NfwdMooncake._nfwd_primitive_frule_call` are internal helpers for primitive wrappers, not
-a general public rule interface. They expect a stateless callable tangent, i.e. `NoTangent` or `NoFData`.
-More generally, `nfwd` only supports scalar leaves it can lift to `NDual` directly, and
-arrays or tuples only when their element types and tangent layouts are supported by the
-same lift/extract path.
+`_ndual_frule` runs `cospi` on the input's `NDual`, which carries all `N` tangent lanes,
+and reads the primal from the result. It is an internal helper for `IEEEFloat` inputs
+returning a scalar or a tuple of scalars, not a general public rule interface.
 
 The important part is that the `frule!!` does not re-encode the derivative.
-It just routes the primitive through the shared `nfwd` path.
 
 ## Why This Is Useful
 
