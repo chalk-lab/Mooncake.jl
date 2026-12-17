@@ -45,6 +45,63 @@ refined_fwd(x) = refined_fwd_outer(x)
 # Hide the callee to exercise dynamic rule caching.
 fwd_cache_dyn(x) = Base.inferencebarrier(sin)(x)::Float64 + x
 
+# A rule builds a constant's V once, so every read must reconcile it with the global's value.
+module FwdChangedGlobals
+mutable struct Params
+    scale::Float64
+end
+mutable struct Box
+    array::Any
+end
+const params = Params(3.0)
+const ref = Ref([3.0])
+const box = Box([3.0])
+const anyarray = Any[3.0]
+const dict = IdDict{Symbol,Any}(:a => 3.0)
+const tup = Ref((3.0, 4.0))
+const vector = [3.0]
+const anyvector = Any[3.0]
+const anyref = Ref(Any[3.0])
+const anytuple = (Any[3.0],)
+const dicttyped = Dict(:a => 3.0)
+const memref = Ref(VERSION >= v"1.11-rc4" ? Memory{Any}([3.0]) : Any[3.0])
+read_params(x) = x * params.scale
+read_ref(x) = x * ref[][end]
+read_box(x) = x * box.array[end]
+read_any(x) = x * sum(anyarray[1])
+read_dict(x) = x * get(dict, :z, 1.0)
+read_tup(x) = x * sum(tup[])
+read_sum(x) = x * sum(vector)
+read_anyvector(x) = x * sum(anyvector)
+read_anyref(x) = x * sum(anyref[])
+read_anytuple(x) = x * sum(anytuple[1])
+read_dicttyped(x) = x * dicttyped[:a]
+read_memref(x) = x * memref[][end]
+set_rehash!(d, v) = (d[:a]=v; Base.rehash!(d, 16Int(v)))
+# Past 32 fields a read refreshes a tuple in groups and a struct field by field.
+@eval struct Wide
+    $([:($(Symbol(:f, i))::Float64) for i in 1:40]...)
+end
+wide(v) = ntuple(i -> i == 40 ? v : 3.0, 40)
+const widetuple = Ref(wide(3.0))
+const widestruct = Ref(Wide(wide(3.0)...))
+read_widetuple(x) = x * widetuple[][40]
+read_widestruct(x) = x * widestruct[].f40
+struct Optional
+    r::Any
+    Optional() = new()
+    Optional(r) = new(r)
+end
+mutable struct MutableOptional
+    r::Any
+    MutableOptional() = new()
+end
+const optional = Ref(Optional())
+const mutopt = Ref(MutableOptional())
+read_optional(x) = (u=optional[]; isdefined(u, :r) ? x * u.r : 0.0)
+read_mutopt(x) = (m=mutopt[]; isdefined(m, :r) ? x * m.r : 0.0)
+end
+
 # WeakRefs expose premature collection of primal and partials storage without
 # dereferencing stale pointers.
 const GC_PRESERVE_OWNERS = Ref((WeakRef(nothing), WeakRef(nothing)))
@@ -151,6 +208,77 @@ end
             x = Mooncake.randn_lifted(Val(N), rng, 0.8)
             y = rule(f, x)
             @test all(k -> isnan(tangent(y, k)), 1:N)
+        end
+    end
+
+    @testset "globals changed between forward calls" begin
+        G = FwdChangedGlobals
+        call(rule, f, w) = rule(
+            Mooncake.zero_lifted(Val(w), f),
+            Lifted{Float64,w}(2.0, Mooncake.Nfwd.NDual(2.0, ntuple(_ -> 1.0, w))),
+        )
+        rules(f) = [(Mooncake.build_frule(f, 2.0; chunk_size=w), w) for w in (1, 8)]
+        @testset "$(nameof(f))" for (f, change!) in (
+            (G.read_params, v -> G.params.scale = v),
+            (G.read_ref, v -> G.ref[] = v == 3.0 ? [v] : [v - 1, v]),
+            (G.read_box, v -> G.box.array = v == 3.0 ? [v] : (v,)),
+            (G.read_any, v -> G.anyarray[1] = v == 3.0 ? v : [v]),
+            (G.read_dict, v -> v == 3.0 ? delete!(G.dict, :z) : (G.dict[:z] = v)),
+            (G.read_tup, v -> G.tup[] = (v, 0.0)),
+            (G.read_widetuple, v -> G.widetuple[] = G.wide(v)),
+            (G.read_widestruct, v -> G.widestruct[] = G.Wide(G.wide(v)...)),
+            (G.read_optional, v -> G.optional[] = v == 3.0 ? G.Optional() : G.Optional(v)),
+            (
+                G.read_mutopt,
+                v -> v == 3.0 ? (G.mutopt[] = G.MutableOptional()) : (G.mutopt[].r = v),
+            ),
+            (G.read_dicttyped, v -> G.set_rehash!(G.dicttyped, v)),
+            (G.read_memref, v -> G.memref[] = typeof(G.memref[])(v == 3.0 ? [v] : [0, v])),
+        )
+            change!(3.0)
+            built = rules(f)
+            try
+                for (rule, w) in built, v in (7.0, 4.0)
+                    change!(v)
+                    out = call(rule, f, w)
+                    @test primal(out) == 2v && all(k -> tangent(out, k) == v, 1:w)
+                end
+            finally
+                change!(3.0)
+            end
+        end
+        @testset "grown $(nameof(f))" for (f, a) in (
+            (G.read_sum, G.vector),
+            (G.read_anyref, G.anyref[]),
+            (G.read_anytuple, G.anytuple[1]),
+        )
+            resize!(a, 1)
+            Mooncake.empty_mooncake_caches!()
+            built = rules(f)
+            push!(a, 7.0)
+            try
+                for (rule, w) in built
+                    out = call(rule, f, w)
+                    @test primal(out) == 2f(1.0) && all(k -> tangent(out, k) == f(1.0), 1:w)
+                end
+            finally
+                resize!(a, 1)
+            end
+        end
+        # A constant's root V is built once, and growing a structural one outgrows it.
+        @testset "grown read_anyvector refused" begin
+            Mooncake.empty_mooncake_caches!()
+            built = rules(G.read_anyvector)
+            push!(G.anyvector, 7.0)
+            try
+                for (rule, w) in built
+                    @test_throws "resized outside differentiated code" call(
+                        rule, G.read_anyvector, w
+                    )
+                end
+            finally
+                resize!(G.anyvector, 1)
+            end
         end
     end
 
