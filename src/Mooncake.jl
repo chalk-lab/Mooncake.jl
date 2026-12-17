@@ -171,7 +171,6 @@ build_primitive_rrule(@nospecialize(sig::Type)) = rrule!!
 @stable default_mode = "disable" default_union_limit = 2 begin
 include("utils.jl")
 include(joinpath("tangents", "tangents.jl"))
-include(joinpath("tangents", "dual.jl"))
 include(joinpath("tangents", "fwds_rvs_data.jl"))
 include(joinpath("tangents", "codual.jl"))
 include(joinpath("nfwd", "Nfwd.jl"))
@@ -247,7 +246,6 @@ end
 #! format: on
 
 @public Config, value_and_pullback!!, prepare_pullback_cache
-@public Dual
 @public Lifted
 
 # Public, exported

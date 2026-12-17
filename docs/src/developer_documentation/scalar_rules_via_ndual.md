@@ -3,7 +3,7 @@
 For many scalar and low-dimensional primitives, the simplest strategy in Mooncake is:
 
 1. define the local derivative behavior once on `NDual`, and then
-1. expose that behavior to Mooncake through `nfwd`.
+1. expose that behavior to Mooncake through `_ndual_frule`.
 
 This keeps the forward-mode scalar semantics in one place.
 
@@ -76,7 +76,7 @@ This approach is a good fit when:
 
 - the primitive is scalar or low-dimensional,
 - the derivative behavior is local and numerical,
-- the output is already something `nfwd` can lift and extract cleanly.
+- the output is a floating-point scalar or a tuple of them.
 
 Typical examples are unary scalar functions, binary scalar functions, small tuple-output functions, and a few carefully chosen low-arity vararg cases.
 
@@ -95,5 +95,5 @@ In those cases, a hand-written Mooncake rule is usually clearer.
 
 If a primitive's AD behavior can be described as "small numerical semantics on a few scalar slots", start by asking whether `NDual` should own that behavior.
 
-If yes, implement it there first and expose it through `nfwd`.
+If yes, implement it there first and expose it through `_ndual_frule`.
 If not, write the Mooncake rule directly.

@@ -105,7 +105,6 @@ the same idea, stripped of the tag parameter and defined entirely within Mooncak
 
 | Type                         | Tangent width | Tag parameter | Use case                        |
 |------------------------------|---------------|---------------|---------------------------------|
-| `Dual{P,T}`                  | 1             | n/a           | Standard `frule!!` dispatch     |
 | `ForwardDiff.Dual{Tag,T,N}`  | N             | yes           | ForwardDiff chunk mode          |
 | `NDual{T,N}`                 | N             | no            | GPU kernel widening (this type) |
 
@@ -114,10 +113,7 @@ Removing the tag simplifies the type signature and eliminates the ForwardDiff
 dependency from GPU AD.  The arithmetic rules are identical: each operation applies
 the chain rule to all N slots at once.
 
-## NDual vs Dual: scalar leaves and flattening
-
-`Dual{P,T}` wraps any differentiable value `P` — it threads through Mooncake's
-tangent system and handles arbitrary structs transparently.
+## Scalar leaves and flattening
 
 `NDual{T,N}` only wraps **scalar IEEEFloat (or Complex{IEEEFloat}) leaves**.
 For a complex input type (e.g. a struct with several float fields), you must

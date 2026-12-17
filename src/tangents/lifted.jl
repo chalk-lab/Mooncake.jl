@@ -186,6 +186,7 @@ primal(d::Lifted) = d.primal
 tangent(d::Lifted) = d.rep
 
 # Extract the primal condition from a transformed branch.
+_primal(x) = x
 _primal(x::Lifted) = primal(x)
 
 extract(d::Lifted) = (primal(d), tangent(d))
