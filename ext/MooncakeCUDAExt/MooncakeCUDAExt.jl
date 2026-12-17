@@ -262,6 +262,12 @@ end
 @inline Nfwd._lane_views(a::NDualArray{E,N,D,A}) where {E,N,D,A<:CuArray} = ntuple(
     k -> Nfwd.tangent_view(a, k), Val(N)
 )
+# Lane k is column k of the block reshaped to (length, N): one call serves every lane.
+function _lane_columns(x::Lifted{<:Any,N}) where {N}
+    return reshape(getfield(tangent(x), :partials_block), :, N)
+end
+# `gemm_strided_batched!` operand of `n` slices shaped like `p`.
+_gemm_slices(a, p, n) = reshape(a, size(p, 1), size(p, 2), n)
 # The generic packer's scalar stores are refused on the device; copy whole lanes.
 @inline function _cu_pack_lane_major(p::CuArray, ts, Nw::Int)
     Nfwd._check_seed_axes(p, ts)
@@ -1205,11 +1211,13 @@ function frule!!(
     px = primal(x)
     y = norm(px)
     R = real(eltype(px))
-    x_partials = Nfwd._lane_views(tangent(x))
     if iszero(y)
         dy_lanes = ntuple(_ -> zero(R), Val(Nw))
     else
-        s_lanes = ntuple(k -> real(dot(px, x_partials[k])), Val(Nw))
+        # At width 1 a dot beats the gemv, which uploads alpha and beta and allocates.
+        dxs = _lane_columns(x)
+        s_host = Nw == 1 ? (dot(vec(dxs), vec(px)),) : Array(dxs' * vec(px))
+        s_lanes = ntuple(k -> real(s_host[k]), Val(Nw))
         # dot overflows once norm(px)*norm(dx) leaves the eltype's range, while the JVP it
         # divides down to is still representable — reachable in Float16, whose dot saturates
         # at 65504. The core `BLAS.nrm2` frule scales every element as it accumulates, which
@@ -1218,7 +1226,8 @@ function frule!!(
         y_finite = isfinite(y)
         dy_lanes = ntuple(Val(Nw)) do k
             s = s_lanes[k]
-            (isfinite(s) || !y_finite) ? s / y : real(dot(px ./ y, x_partials[k]))
+            (isfinite(s) || !y_finite) && return s / y
+            return real(dot(px ./ y, Nfwd.tangent_view(tangent(x), k)))
         end
     end
     return Lifted{R,Nw}(y, NDual{R,Nw}(y, dy_lanes))
@@ -1244,9 +1253,14 @@ function frule!!(
     py = primal(y)
     z = dot(px, py)
     R = eltype(px)
-    x_partials = Nfwd._lane_views(tangent(x))
-    y_partials = Nfwd._lane_views(tangent(y))
-    dz_lanes = ntuple(k -> dot(x_partials[k], py) + dot(px, y_partials[k]), Val(Nw))
+    dxs, dys = _lane_columns(x), _lane_columns(y)
+    # At width 1 two dots beat the gemvs, which upload alpha and beta and allocate outputs.
+    dz = if Nw == 1
+        (dot(vec(dxs), vec(py)) + dot(vec(px), vec(dys)),)
+    else
+        Array(transpose(dxs) * vec(py) + transpose(dys) * vec(px))
+    end
+    dz_lanes = ntuple(k -> dz[k], Val(Nw))
     return Lifted{R,Nw}(z, NDual{R,Nw}(z, dz_lanes))
 end
 function rrule!!(
@@ -1569,9 +1583,11 @@ function frule!!(
 ) where {Nw}
     px = primal(x)
     y = prod(px)
-    x_partials = Nfwd._lane_views(tangent(x))
     excl = _prod_exclusive(px, :, (;))
-    dy_lanes = ntuple(k -> sum(x_partials[k] .* excl), Val(Nw))
+    # At width 1 the gemv's alpha and beta uploads cost more than the broadcast it replaces.
+    dxs = _lane_columns(x)
+    dy = Nw == 1 ? (sum(vec(dxs) .* vec(excl)),) : Array(transpose(dxs) * vec(excl))
+    dy_lanes = ntuple(k -> dy[k], Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
 end
 function rrule!!(::CoDual{typeof(prod)}, x::CoDual{<:CuMaybeComplexArray})
@@ -1927,6 +1943,8 @@ function frule!!(
 ) where {Nw}
     px = primal(x)
     y = sum(px)
+    # Reduce each lane on its own: `sum(_; dims=1)` over the block orders a column's sum by
+    # the lane count, so its lanes would round differently from a width-1 run.
     x_partials = Nfwd._lane_views(tangent(x))
     dy_lanes = ntuple(k -> sum(x_partials[k]), Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
@@ -3574,13 +3592,11 @@ function frule!!(
     _1 = one(T)
     _0 = zero(T)
     cuBLAS.gemm!(tAv, tBv, _1, pA, pB, _0, pC)
-    C_partials = Nfwd._lane_views(tangent(C))
-    A_partials = Nfwd._lane_views(tangent(A))
-    B_partials = Nfwd._lane_views(tangent(B))
-    for k in 1:Nw
-        cuBLAS.gemm!(tAv, tBv, _1, A_partials[k], pB, _0, C_partials[k])
-        cuBLAS.gemm!(tAv, tBv, _1, pA, B_partials[k], _1, C_partials[k])
-    end
+    dA = _gemm_slices(_lane_columns(A), pA, Nw)
+    dB = _gemm_slices(_lane_columns(B), pB, Nw)
+    dC = _gemm_slices(_lane_columns(C), pC, Nw)
+    cuBLAS.gemm_strided_batched!(tAv, tBv, _1, dA, _gemm_slices(pB, pB, 1), _0, dC)
+    cuBLAS.gemm_strided_batched!(tAv, tBv, _1, _gemm_slices(pA, pA, 1), dB, _1, dC)
     return C
 end
 function rrule!!(
@@ -3669,12 +3685,11 @@ function frule!!(
     #               + dβ*C_old.  It runs before the primal so that the dβ term still sees the
     # old C, which the primal overwrites.
     C_partials = Nfwd._lane_views(tangent(C))
-    A_partials = Nfwd._lane_views(tangent(A))
-    B_partials = Nfwd._lane_views(tangent(B))
-    for k in 1:Nw
-        cuBLAS.gemm!(tAv, tBv, _α, A_partials[k], pB, _β, C_partials[k])
-        cuBLAS.gemm!(tAv, tBv, _α, pA, B_partials[k], _1, C_partials[k])
-    end
+    dA = _gemm_slices(_lane_columns(A), pA, Nw)
+    dB = _gemm_slices(_lane_columns(B), pB, Nw)
+    dC = _gemm_slices(_lane_columns(C), pC, Nw)
+    cuBLAS.gemm_strided_batched!(tAv, tBv, _α, dA, _gemm_slices(pB, pB, 1), _β, dC)
+    cuBLAS.gemm_strided_batched!(tAv, tBv, _α, _gemm_slices(pA, pA, 1), dB, _1, dC)
     for k in 1:Nw
         _geam_scalar_jvp!(C_partials[k], tangent(beta, k), 'N', pC)
     end
@@ -3919,15 +3934,14 @@ function frule!!(
     _check_complex_matvecmul_transpose(T, tAv)
     _1 = one(T)
     Y_partials = Nfwd._lane_views(tangent(Y))
-    A_partials = Nfwd._lane_views(tangent(A))
-    B_partials = Nfwd._lane_views(tangent(B))
+    dA = _gemm_slices(_lane_columns(A), pA, Nw)
+    dB = _gemm_slices(_lane_columns(B), pB, Nw)
+    dY = _gemm_slices(_lane_columns(Y), pY, Nw)
     # tangent (product rule): dY = av*op(dA)*pB + av*op(pA)*dB + bv*dY + dav*op(pA)*pB
     #                              + dbv*Y_old.  The dbv term needs the old Y, so the primal
     # runs last.
-    for k in 1:Nw
-        cuBLAS.gemv!(tAv, av, A_partials[k], pB, bv, Y_partials[k])
-        cuBLAS.gemv!(tAv, av, pA, B_partials[k], _1, Y_partials[k])
-    end
+    cuBLAS.gemm_strided_batched!(tAv, 'N', av, dA, _gemm_slices(pB, pB, 1), bv, dY)
+    cuBLAS.gemm_strided_batched!(tAv, 'N', av, _gemm_slices(pA, pA, 1), dB, _1, dY)
     for k in 1:Nw
         _geam_scalar_jvp!(Y_partials[k], tangent(beta, k), 'N', pY)
     end
