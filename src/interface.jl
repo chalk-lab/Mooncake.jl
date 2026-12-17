@@ -1255,8 +1255,8 @@ end
     )
 end
 
-# Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned seeds without
-# allocating. Each chunk copies `x` into them, so an in-place `f` never reaches the caller.
+# Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
+# allocating. `f` must see the caller's arrays, maybe as globals; the seeds keep backups.
 function value_and_gradient!!(
     cache::ForwardCache, f::F, x1::Vector{T}, x_rest::Vararg{Vector{T},M}
 ) where {F,T<:IEEEFloat,M}
@@ -1275,44 +1275,52 @@ function value_and_gradient!!(
     f_seed, arg_seeds, grad_bufs = seed
     f_slot = typeof(f_seed)(f, tangent(f_seed))
     W = _lifted_width(f_seed)
+    fits = _seeds_fit(arg_seeds, xs, W)
+    fits || return invoke(value_and_gradient!!, generic, cache, f, xs...)
+    saved = map(s -> tangent(s).primal, arg_seeds)
+    foreach(copyto!, saved, xs)
+    slots = map(arg_seeds, xs) do s, x
+        return typeof(s)(x, typeof(tangent(s))(x, getfield(tangent(s), :partials_block)))
+    end
     total_dim = sum(length, xs)
     local y
-    for start in 1:W:total_dim
-        offset = 0
-        for i in 1:(M + 1)
-            nda = tangent(arg_seeds[i])
-            # A rule that resized a seed left its partials block out of step with `x`. The
-            # generic path cannot infer `y`; asserting its type keeps the return unboxed.
-            if length(nda.primal) != length(xs[i])
-                rt = Core.Compiler.return_type(
-                    getfield(cache, :chunk_rule),
-                    Tuple{typeof(f_slot),map(typeof, arg_seeds)...},
-                )
-                y, g = invoke(value_and_gradient!!, generic, cache, f, xs...)
-                return y::_lifted_primal_type(rt), g
+    try
+        for start in 1:W:total_dim
+            if start > 1
+                foreach(_restore_vector!, xs, saved)
+                fits = _seeds_fit(arg_seeds, xs, W)
+                fits || break
             end
-            copyto!(nda.primal, xs[i])
-            block = Nfwd._block_storage(getfield(nda, :partials_block))
-            fill!(block, zero(T))
-            for k in 1:W
-                elem = start + k - 1 - offset
-                1 <= elem <= length(xs[i]) &&
-                    (block[Nfwd._lane_index(nda, elem, k)] = one(T))
+            offset = 0
+            for i in 1:(M + 1)
+                nda = tangent(slots[i])
+                block = Nfwd._block_storage(getfield(nda, :partials_block))
+                fill!(block, zero(T))
+                for k in 1:W
+                    elem = start + k - 1 - offset
+                    1 <= elem <= length(xs[i]) &&
+                        (block[Nfwd._lane_index(nda, elem, k)] = one(T))
+                end
+                offset += length(xs[i])
             end
-            offset += length(xs[i])
+            output = __call_rule(getfield(cache, :chunk_rule), (f_slot, slots...))
+            y = primal(output)
+            y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
+            offset = 0
+            for i in 1:(M + 1)
+                # `f` may have resized `xs[i]`; `saved[i]` keeps the length.
+                n = length(saved[i])
+                for k in 1:W
+                    elem = start + k - 1 - offset
+                    1 <= elem <= n && (grad_bufs[i][elem] = tangent(output, k))
+                end
+                offset += n
+            end
         end
-        output = __call_rule(getfield(cache, :chunk_rule), (f_slot, arg_seeds...))
-        y = primal(output)
-        y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
-        offset = 0
-        for i in 1:(M + 1)
-            for k in 1:W
-                elem = start + k - 1 - offset
-                1 <= elem <= length(xs[i]) && (grad_bufs[i][elem] = tangent(output, k))
-            end
-            offset += length(xs[i])
-        end
+    finally
+        foreach(_restore_vector!, xs, saved)
     end
+    fits || return invoke(value_and_gradient!!, generic, cache, f, xs...)
     native_gradients = (NoTangent(), grad_bufs...)
     if isnothing(cache.input_tangents)
         return y, native_gradients
@@ -1320,6 +1328,22 @@ function value_and_gradient!!(
     friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, xs...))
     return y,
     tangent_to_primal_internal!!(friendly_gradients, native_gradients, IdDict{Any,Any}())
+end
+
+# A rule that resized an argument left its partials block out of step with it.
+function _seeds_fit(seeds::Tuple, xs::Tuple, W::Int)
+    return all(
+        map(
+            (s, x) -> length(getfield(tangent(s), :partials_block)) == W * length(x),
+            seeds,
+            xs,
+        ),
+    )
+end
+
+function _restore_vector!(x::Vector, x0::Vector)
+    length(x) == length(x0) || resize!(x, length(x0))
+    return copyto!(x, x0)
 end
 
 """
