@@ -17,8 +17,9 @@
 
 # Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
 @is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
-function frule!!(::Dual{typeof(sum)}, x::Dual{<:Array{P}}) where {P<:IEEEFloat}
-    return Dual(sum(primal(x)), sum(tangent(x)))
+function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
+    px, dxs = arrayify(x, Val(:read))
+    return _lift_from_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
     dx = x.dx
@@ -31,9 +32,11 @@ end
 
 # Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
 @is_primitive(DefaultCtx, Tuple{typeof(sum),ContiguousSubVector{<:IEEEFloat}})
-function frule!!(::Dual{typeof(sum)}, x::Dual{ContiguousSubVector{P}}) where {P<:IEEEFloat}
-    px, dx = arrayify(x)
-    return Dual(sum(px), sum(dx))
+function frule!!(
+    ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
+) where {P<:IEEEFloat}
+    px, dxs = arrayify(x, Val(:read))
+    return _lift_from_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{ContiguousSubVector{P}}
@@ -49,9 +52,10 @@ end
 # Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
 @is_primitive(DefaultCtx, Tuple{typeof(sum),typeof(abs2),Array{<:IEEEFloat}})
 function frule!!(
-    ::Dual{typeof(sum)}, ::Dual{typeof(abs2)}, x::Dual{<:Array{P}}
+    ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
 ) where {P<:IEEEFloat}
-    return Dual(sum(abs2, primal(x)), 2 * dot(primal(x), tangent(x)))
+    px, dxs = arrayify(x, Val(:read))
+    return _lift_from_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:Array{P}}
@@ -68,14 +72,19 @@ end
 # the copy is pure overhead.
 @is_primitive DefaultCtx Tuple{typeof(*),Matrix{P},Matrix{P}} where {P<:BlasRealFloat}
 function frule!!(
-    ::Dual{typeof(*)}, A::Dual{<:Matrix{P}}, B::Dual{<:Matrix{P}}
-) where {P<:BlasRealFloat}
-    pA, dA = arrayify(A)
-    pB, dB = arrayify(B)
-    C = pA * pB
-    dC = dA * pB
-    mul!(dC, pA, dB, one(P), one(P))
-    return Dual(C, dC)
+    ::Lifted{typeof(*)}, A::Lifted{<:Matrix{P},N}, B::Lifted{<:Matrix{P},N}
+) where {P<:BlasRealFloat,N}
+    pA, pB = primal(A), primal(B)
+    C = uninit_lifted(Val(N), pA * pB)
+    sA, sB, sC = lane_scratch(A), lane_scratch(B), lane_scratch(C)
+    for k in 1:N
+        dA, dB = lane_gather!(sA, A, k), lane_gather!(sB, B, k)
+        dC = sC === nothing ? _blas_lane_partial(C, k) : sC
+        mul!(dC, dA, pB)
+        mul!(dC, pA, dB, one(P), one(P))
+        lane_scatter!(sC, C, k)
+    end
+    return C
 end
 function rrule!!(
     ::CoDual{typeof(*)}, A::CoDual{<:Matrix{P}}, B::CoDual{<:Matrix{P}}
@@ -185,37 +194,40 @@ function may_match_primitive(
 end
 
 @inline function frule!!(
-    ::Dual{typeof(mul!)},
-    c::Dual{<:_CPUStridedOrAdjTransVecOrMat{T}},
-    a::Dual{<:_CPUStridedOrAdjTransMatrix{T}},
-    b::Dual{<:_CPUStridedOrAdjTransVecOrMat{T}},
-    alpha::Dual{<:Union{Bool,IEEEFloat,T}},
-    beta::Dual{<:Union{Bool,IEEEFloat,T}},
+    ::Lifted{typeof(mul!)},
+    c::Lifted{<:_CPUStridedOrAdjTransVecOrMat{T}},
+    a::Lifted{<:_CPUStridedOrAdjTransMatrix{T}},
+    b::Lifted{<:_CPUStridedOrAdjTransVecOrMat{T}},
+    alpha::Lifted{<:Union{Bool,IEEEFloat,T}},
+    beta::Lifted{<:Union{Bool,IEEEFloat,T}},
 ) where {T<:Union{BlasFloat,HalfFloat}}
     return _mul_frule!!(c, a, b, alpha, beta)
 end
 
 @inline function _mul_frule!!(
-    c::Dual{<:_CPUStridedOrAdjTransVecOrMat{T}},
-    a::Dual{<:_CPUStridedOrAdjTransMatrix{T}},
-    b::Dual{<:_CPUStridedOrAdjTransVecOrMat{T}},
-    alpha::Dual{<:Union{Bool,IEEEFloat,T}},
-    beta::Dual{<:Union{Bool,IEEEFloat,T}},
-) where {T}
-    C, dC = arrayify(c)
-    A, dA = arrayify(a)
-    B, dB = arrayify(b)
-    dC = B isa AbstractVector && dC isa AbstractMatrix ? view(dC, :, 1) : dC
+    c::Lifted{<:_CPUStridedOrAdjTransVecOrMat{T},N},
+    a::Lifted{<:_CPUStridedOrAdjTransMatrix{T},N},
+    b::Lifted{<:_CPUStridedOrAdjTransVecOrMat{T},N},
+    alpha::Lifted{<:Union{Bool,IEEEFloat,T},N},
+    beta::Lifted{<:Union{Bool,IEEEFloat,T},N},
+) where {T,N}
+    C, A, B = primal(c), primal(a), primal(b)
+    sC, sA, sB = lane_scratch(c), lane_scratch(a), lane_scratch(b)
     pa, pb = primal(alpha), primal(beta)
-    da = pa isa Bool ? zero(T) : tangent(alpha)
-    db = pb isa Bool ? zero(T) : tangent(beta)
-    mul!(dC, dA, B, pa, pb)
-    mul!(dC, A, dB, pa, one(T))
-    iszero(da) || mul!(dC, A, B, da, one(T))
-    if !iszero(db)
-        @inbounds @simd for i in eachindex(IndexLinear(), C, dC)
-            dC[i] += db * C[i]
+    for k in 1:N
+        dCk = lane_gather!(sC, c, k)
+        dC = B isa AbstractVector && dCk isa AbstractMatrix ? view(dCk, :, 1) : dCk
+        da = pa isa Bool ? zero(T) : tangent(alpha, k)
+        db = pb isa Bool ? zero(T) : tangent(beta, k)
+        mul!(dC, lane_gather!(sA, a, k), B, pa, pb)
+        mul!(dC, A, lane_gather!(sB, b, k), pa, one(T))
+        iszero(da) || mul!(dC, A, B, da, one(T))
+        if !iszero(db)
+            @inbounds @simd for i in eachindex(IndexLinear(), C, dC)
+                dC[i] += db * C[i]
+            end
         end
+        lane_scatter!(sC, c, k)
     end
     mul!(C, A, B, pa, pb)
     return c
@@ -363,7 +375,7 @@ end
 _add_scaled!(C, X, δ) = (C .= _add_scaled.(C, X, δ))
 _add_scaled(c, x, δ) = iszero(δ) ? c : c + δ * x
 @is_primitive MinimalCtx Tuple{typeof(_add_scaled),Number,Number,Number}
-_coef_tangent(x::Dual) = tangent(x) isa NoTangent ? false : tangent(x)
+_coef_tangent(x::Lifted, k) = tangent(x, k) isa NoTangent ? false : tangent(x, k)
 function _coef_rdata(x, v)
     tangent_type(typeof(x)) == NoTangent && return NoRData()
     return oftype(x, x isa Real ? real(v) : v)
@@ -374,11 +386,15 @@ for P in Base.uniontypes(Union{BlasFloat,HalfFloat})
         typeof(_add_scaled!),_CPUStridedArray{$P},_CPUStridedArray{$P},Number
     }
 end
-function frule!!(::Dual{typeof(_add_scaled!)}, C::Dual, X::Dual, δ::Dual)
-    (_, dC), (pX, _) = arrayify(C), arrayify(X)
+function frule!!(
+    ::Lifted{typeof(_add_scaled!)}, C::Lifted{<:Any,N}, X::Lifted, δ::Lifted
+) where {N}
+    dCs, pX = last(arrayify(C)), primal(X)
     iszero(primal(δ)) || throw(ArgumentError("`_add_scaled!` rules require δ == 0"))
-    dδ = _coef_tangent(δ)
-    iszero(dδ) || (dC .+= _mul_guarded_scale.(dδ, pX))
+    for k in 1:N
+        dδ = _coef_tangent(δ, k)
+        iszero(dδ) || (dCs[k] .+= _mul_guarded_scale.(dδ, pX))
+    end
     return C
 end
 function rrule!!(::CoDual{typeof(_add_scaled!)}, C::CoDual, X::CoDual, δ::CoDual)
@@ -398,10 +414,19 @@ function rrule!!(::CoDual{typeof(_add_scaled!)}, C::CoDual, X::CoDual, δ::CoDua
     return C, add_scaled_pb!!
 end
 
-function frule!!(::Dual{typeof(_add_scaled)}, c::Dual, x::Dual, δ::Dual)
+function frule!!(
+    ::Lifted{typeof(_add_scaled)}, c::Lifted{<:Any,N}, x::Lifted, δ::Lifted
+) where {N}
     g, y = _mul_guarded_scale, _add_scaled(primal(c), primal(x), primal(δ))
-    dy = _coef_tangent(c) + g(_coef_tangent(δ), primal(x)) + g(primal(δ), _coef_tangent(x))
-    return tangent_type(typeof(y)) == NoTangent ? zero_dual(y) : Dual(y, _coef_rdata(y, dy))
+    tangent_type(typeof(y)) == NoTangent && return zero_lifted(Val(N), y)
+    dys = ntuple(Val(N)) do k
+        dy =
+            _coef_tangent(c, k) +
+            g(_coef_tangent(δ, k), primal(x)) +
+            g(primal(δ), _coef_tangent(x, k))
+        _coef_rdata(y, dy)
+    end
+    return _lift_from_lanes(y, dys)
 end
 function rrule!!(::CoDual{typeof(_add_scaled)}, c::CoDual, x::CoDual, δ::CoDual)
     pc, px, d = primal(c), primal(x), primal(δ)
@@ -417,9 +442,9 @@ end
 # Differentiating the generic implementation element by element costs more than the rules
 # either side of it; `Distances.pairwise(...; dims=1)` reaches it on every call.
 @is_primitive DefaultCtx Tuple{typeof(permutedims),Matrix{P}} where {P<:IEEEFloat}
-function frule!!(::Dual{typeof(permutedims)}, x::Dual{<:Matrix{P}}) where {P<:IEEEFloat}
-    px, dx = arrayify(x)
-    return Dual(permutedims(px), permutedims(dx))
+function frule!!(::Lifted{typeof(permutedims)}, x::Lifted{<:Matrix{P}}) where {P<:IEEEFloat}
+    px, dxs = arrayify(x)
+    return _lift_from_lanes(permutedims(px), map(permutedims, dxs))
 end
 function rrule!!(::CoDual{typeof(permutedims)}, x::CoDual{<:Matrix{P}}) where {P<:IEEEFloat}
     px, dx = arrayify(x)
@@ -473,24 +498,26 @@ end
     typeof(LinearAlgebra._kron!),_CPUStridedArray{T,2},KronFactor{T},KronFactor{T}
 } where {T<:IEEEFloat}
 function Mooncake.frule!!(
-    ::Dual{typeof(LinearAlgebra._kron!)},
-    out::Dual{<:_CPUStridedArray{<:T,2}},
-    x1::Dual{<:KronFactor{<:T}},
-    x2::Dual{<:KronFactor{<:T}},
-) where {T<:Base.IEEEFloat}
-    pout, dout = arrayify(out)
-    px1, dx1 = arrayify(x1)
-    px2, dx2 = arrayify(x2)
+    ::Lifted{typeof(LinearAlgebra._kron!),N},
+    out::Lifted{<:_CPUStridedArray{<:T,2}},
+    x1::Lifted{<:KronFactor{<:T}},
+    x2::Lifted{<:KronFactor{<:T}},
+) where {T<:Base.IEEEFloat,N}
+    pout, douts = arrayify(out)
+    px1, dx1s = arrayify(x1)
+    px2, dx2s = arrayify(x2)
     LinearAlgebra._kron!(pout, px1, px2)
     # manually compute dout .= kron(dx1, px2) .+ kron(px1, dx2), otherwise performance
     # suffers
-    m = firstindex(dout)
-    for j in axes(px1, 2), l in axes(px2, 2), i in axes(px1, 1)
-        x1ij = px1[i, j]
-        dx1ij = dx1[i, j]
-        for k in axes(px2, 1)
-            dout[m] = (x1ij * dx2[k, l]) + (dx1ij * px2[k, l])
-            m += 1
+    for (dout, dx1, dx2) in zip(douts, dx1s, dx2s)
+        m = firstindex(dout)
+        for j in axes(px1, 2), l in axes(px2, 2), i in axes(px1, 1)
+            x1ij = px1[i, j]
+            dx1ij = dx1[i, j]
+            for k in axes(px2, 1)
+                dout[m] = (x1ij * dx2[k, l]) + (dx1ij * px2[k, l])
+                m += 1
+            end
         end
     end
     return out
@@ -871,6 +898,12 @@ function derived_rule_test_cases(rng_ctor, ::Val{:performance_patches})
             ),
         )
     push!(test_cases, (false, :none, nothing, f, zeros(ComplexF16, 1)))
+
+    # A non-concrete eltype gives an element-wise forward value, not an `NDualArray`.
+    union_vec = x -> Union{Float32,Float64}[x[1], x[2], x[3]]
+    for g in (sum, x -> sum(view(x, 1:2)))
+        push!(test_cases, (false, :none, nothing, g ∘ union_vec, randn(rng, 3)))
+    end
     memory = Any[]
     return test_cases, memory
 end

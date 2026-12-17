@@ -96,10 +96,15 @@ function _square_factor(A)
 end
 
 @is_primitive MinimalCtx Tuple{typeof(inv),DenseMat{P}} where {P<:BlasRealFloat}
-function frule!!(::Dual{typeof(inv)}, A_dA::Dual{<:DenseMat{P}}) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+function frule!!(
+    ::Lifted{typeof(inv)}, A_dA::Lifted{<:DenseMat{P},N}
+) where {P<:BlasRealFloat,N}
+    # A wide lane is a stride-N view, which the products below would not hand to BLAS.
+    A, dAs = arrayify(A_dA, Val(N > 1))
     Y = inv(A)
-    return Dual(Y, mul!(similar(Y), Y, dA * Y, -one(P), zero(P)))
+    return _lift_from_lanes(
+        Y, map(dA -> mul!(similar(Y), Y, _dense(dA) * Y, -one(P), zero(P)), dAs)
+    )
 end
 function rrule!!(
     ::CoDual{typeof(inv)}, A_dA::CoDual{<:DenseMat{P}}
@@ -138,15 +143,19 @@ end
     Tuple{typeof(_det_and_grad),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 )
 function frule!!(
-    ::Dual{typeof(_det_and_grad)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(_det_and_grad)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     d, G = _det_and_grad(A)
-    dd = dot(G, dA)
+    dds = map(dA -> dot(G, dA), dAs)
     F = lu(Matrix{P}(A); check=false)
-    issuccess(F) || return Dual((d, G), (dd, _cofactor_derivative(A, dA)))
+    issuccess(F) || return _lift_from_lanes(
+        (d, G), map((dd, dA) -> (dd, _cofactor_derivative(A, dA)), dds, dAs)
+    )
     W = ldiv!(F', Matrix{P}(I, size(A)))
-    return Dual((d, G), (dd, dd .* W .- d .* (W * dA' * W)))
+    return _lift_from_lanes(
+        (d, G), map((dd, dA) -> (dd, dd .* W .- d .* (W * dA' * W)), dds, dAs)
+    )
 end
 
 # The derivative of `G`, the transposed adjugate, along `dA`. Its entries are the cofactors
@@ -166,11 +175,11 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(det),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 function frule!!(
-    ::Dual{typeof(det)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(det)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     d, G = _det_and_grad(A)
-    return Dual(d, dot(G, dA))
+    return _lift_from_lanes(d, map(dA -> dot(G, dA), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -203,21 +212,21 @@ end
     Tuple{typeof(_logabsdet_and_grad),DenseMatOrAdj{P}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(_logabsdet_and_grad)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(_logabsdet_and_grad)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
-    return Dual((ld, s, G), (dot(G, dA), zero(P), -G * dA' * G))
+    return _lift_from_lanes((ld, s, G), map(dA -> (dot(G, dA), zero(s), -G * dA' * G), dAs))
 end
 
 @is_primitive MinimalCtx Tuple{typeof(logabsdet),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 function frule!!(
-    ::Dual{typeof(logabsdet)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(logabsdet)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
-    _check_logabsdet(s, dA)
-    return Dual((ld, s), (dot(G, dA), zero(P)))
+    foreach(dA -> _check_logabsdet(s, dA), dAs)
+    return _lift_from_lanes((ld, s), map(dA -> (dot(G, dA), zero(s)), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(logabsdet)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -281,28 +290,37 @@ _q_mul!(trans, F, x) = LAPACK.ormqr!('L', trans, getfield(F, :factors), getfield
     Tuple{typeof(\),DenseMatOrAdj{P},DenseVecOrMatArg{P}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(\)}, A_dA::Dual{<:DenseMatOrAdj{P}}, B_dB::Dual{<:DenseVecOrMatArg{P}}
-) where {P<:BlasRealFloat}
-    A, dA = map(_dense, arrayify(A_dA))
-    B, dB = matrixify(B_dB)
-    m, n = size(A)
-    size(B, 1) == m ||
+    ::Lifted{typeof(\)},
+    A_dA::Lifted{<:DenseMatOrAdj{P},N},
+    B_dB::Lifted{<:DenseVecOrMatArg{P},N},
+) where {P<:BlasRealFloat,N}
+    # A wide lane is a stride-N view, which the products below would not hand to BLAS.
+    Ap, dAs = arrayify(A_dA, Val(N > 1))
+    A = _dense(Ap)
+    Bp, dBs = arrayify(B_dB, Val(N > 1))
+    B = first(matrixify(Bp, Bp))
+    size(B, 1) == size(A, 1) ||
         throw(DimensionMismatch("`A` and `B` must have the same number of rows."))
-    if m == n
-        F = lu!(Matrix{P}(A))
-        X = F \ B
-        dX = F \ (dB - dA * X)
-    elseif m > n
-        F = _tall_qr(A)
-        X = F \ B
-        dX = _pinv_ldiv(F, dB - dA * X) + _gram_ldiv(F, dA' * (B - A * X))
-    else
-        F = _tall_qr(A')
-        X = _pinv_adj_ldiv(F, B)
-        W = dA' * _gram_ldiv(F, B)
-        dX = W + _pinv_adj_ldiv(F, dB - dA * X - A * W)
+    m, n = size(A)
+    m == n && return _ldiv_lift(lu!(Matrix{P}(A)), A, B, Bp, dAs, dBs)
+    return _ldiv_lift(_tall_qr(m > n ? A : A'), A, B, Bp, dAs, dBs)
+end
+
+# The value of `A \ B` and its derivative along each lane, behind a function barrier so the
+# factorization's type stays concrete in the lane closure on 1.10.
+function _ldiv_lift(F, A, B, Bp, dAs, dBs)
+    X = size(A, 1) < size(A, 2) ? _pinv_adj_ldiv(F, B) : F \ B
+    dXs = map(dAs, dBs) do dA, dB
+        _like(Bp, _ldiv_jvp(F, A, B, X, _dense(dA), last(matrixify(Bp, dB))))
     end
-    return Dual(_like(primal(B_dB), X), _like(primal(B_dB), dX))
+    return _lift_from_lanes(_like(Bp, X), dXs)
+end
+function _ldiv_jvp(F, A, B, X, dA, dB)
+    m, n = size(A)
+    m == n && return F \ (dB - dA * X)
+    m > n && return _pinv_ldiv(F, dB - dA * X) + _gram_ldiv(F, dA' * (B - A * X))
+    W = dA' * _gram_ldiv(F, B)
+    return W + _pinv_adj_ldiv(F, dB - dA * X - A * W)
 end
 
 # Undo `matrixify(B_dB)`, which avoids type-unstable matrix-vector products on Julia 1.10.
