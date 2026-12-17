@@ -10,11 +10,14 @@ using Mooncake: lgetfield
 using Mooncake.TestUtils:
     test_tangent_interface,
     test_tangent_splitting,
-    test_rule,
     test_rule_throws,
     test_frule_interface,
     test_rrule_interface
 using LinearAlgebra, Statistics
+
+# Fit CI's 60-minute CUDA budget; local runs keep width-8 checks.
+const _ci = get(ENV, "CI", "false") == "true"
+test_rule(args...; kw...) = Mooncake.TestUtils.test_rule(args...; skip_chunked=_ci, kw...)
 
 @testset "nonfinite tangents" for row in Mooncake.TestResources.cuda_tangent_cases(CuArray)
     interface_only, perf_flag, opts, f, args... = row
@@ -43,6 +46,7 @@ end
             @testset "tangent representation" begin
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
+                @test_throws DimensionMismatch Mooncake.lift(x, CuArray(P[1 1]))
             end
             @testset "$name" for (name, f, args, opts) in [
                 ("sum", sum, (x,), (;)),
@@ -89,9 +93,17 @@ end
                     ),
                 ),
                 (
-                    "mixed-eltype product",
+                    "mixed-eltype product reverse",
                     x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
-                    (; msg="It is not permissible to bitcast to a differentiable type"),
+                    (;
+                        mode=Mooncake.ReverseMode,
+                        msg="It is not permissible to bitcast to a differentiable type",
+                    ),
+                ),
+                (
+                    "mixed-eltype product forward",
+                    x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
+                    (; mode=Mooncake.ForwardMode, msg="no partials storage"),
                 ),
                 (
                     if VERSION >= v"1.12-"
@@ -99,10 +111,7 @@ end
                         [(
                             "mixed-eltype dot forward",
                             x -> dot(x, CUDA.fill(1.0f0, size(x))),
-                            (;
-                                mode=Mooncake.ForwardMode,
-                                msg="It is not permissible to bitcast to a differentiable type",
-                            ),
+                            (; mode=Mooncake.ForwardMode, msg="no partials storage"),
                         ),]
                     else
                         []
@@ -151,6 +160,16 @@ end
             )
         end
 
+        @testset "an array repeated across arguments has one derivative" begin
+            g2(a, b) = sum(a .* b)
+            x = CuArray([1.0, 2.0])
+            cache = Mooncake.prepare_derivative_cache(g2, x, x)
+            dx1, dx2 = CuArray([1.0, 0.0]), CuArray([0.0, 1.0])
+            @test_throws "conflicting tangents" Mooncake.value_and_derivative!!(
+                cache, (g2, Mooncake.NoTangent()), (x, dx1), (x, dx2)
+            )
+        end
+
         @testset "$f ($T, distribution=$distribution) restores arrays but not the RNG" for (
             f, T, distribution
         ) in vcat(
@@ -190,15 +209,18 @@ end
             @test Random.rand(rng, Float32, 8) == expected_next
 
             Random.seed!(rng, 123)
+            x_slot = Mooncake.zero_lifted(Val(1), x)
+            _, x_partials = Mooncake.arrayify(x_slot)
+            fill!(x_partials[1], 2.0f0)
             out = Mooncake.frule!!(
-                Mooncake.zero_dual(f),
-                map(Mooncake.zero_dual, args)...,
-                Mooncake.Dual(x, dx),
+                Mooncake.zero_lifted(Val(1), f),
+                map(a -> Mooncake.zero_lifted(Val(1), a), args)...,
+                x_slot,
             )
             @test Mooncake.primal(out) === x
-            @test Mooncake.tangent(out) === dx
+            @test Mooncake.tangent(out) === Mooncake.tangent(x_slot)
             @test x == expected_x
-            @test all(iszero, dx)
+            @test all(iszero, x_partials[1])
             @test Random.rand(rng, Float32, 8) == expected_next
 
             test_rule(
@@ -728,26 +750,10 @@ end
         _min_idx_init(a, x) = minimum(CuArray([1, 2, 3]); init=a) * sum(x)
         _host_rand = (rng, size...) -> randn(rng, size...)
         @testset "_new_ interface" begin
-            # Test the `_new_` frule!!/rrule!! interfaces directly.
-            # `test_rule` would create `randn_dual` inputs for `CuDataRef`, which would
-            # require custom `randn_tangent_internal`/`zero_tangent_internal` methods.
-            # We avoid that because those methods would mainly exist to satisfy the test helper.
-            #
-            # NOTE: test_frule_interface and test_rrule_interface both take full tangents
-            # (tangent_type) in the second Dual/CoDual slot, then extract fdata internally
-            # via to_fwds before calling the rule.  Non-differentiable args therefore take
-            # NoTangent() here — NOT NoFData(), even for the rrule interface test.
+            # Reverse only: forward mode has no `_new_` rule for CuArray. `test_rule` cannot
+            # randomise a DataRef, and the interface test takes full tangents (`NoTangent`).
             for ET in (Float64, ComplexF64)
                 data = getfield(_rand(rng, ET, 64, 32), :data)
-                test_frule_interface(
-                    Mooncake.Dual(Mooncake._new_, Mooncake.NoTangent()),
-                    Mooncake.Dual(CuArray{ET,2,CUDA.DeviceMemory}, Mooncake.NoTangent()),
-                    Mooncake.Dual(data, copy(data)),
-                    Mooncake.Dual(2048, Mooncake.NoTangent()),
-                    Mooncake.Dual(0, Mooncake.NoTangent()),
-                    Mooncake.Dual((64, 32), Mooncake.NoTangent());
-                    frule=Mooncake.frule!!,
-                )
                 test_rrule_interface(
                     Mooncake.CoDual(Mooncake._new_, Mooncake.NoTangent()),
                     Mooncake.CoDual(CuArray{ET,2,CUDA.DeviceMemory}, Mooncake.NoTangent()),
@@ -759,9 +765,11 @@ end
                 )
             end
         end
-        case(fargs...; interface_only=false, is_primitive=false) = (
-            interface_only, is_primitive, fargs...
+        case(fargs...; interface_only=false, is_primitive=false, mode=nothing) = (
+            interface_only, is_primitive, mode, fargs...
         )
+        # Forward mode refuses partial views of a `CuArray`.
+        reverse_case(fargs...) = case(fargs...; mode=Mooncake.ReverseMode)
         primitive_case(fargs...; interface_only=false) = case(
             fargs...; interface_only, is_primitive=true
         )
@@ -1056,7 +1064,7 @@ end
             case(_accumulate_init_outdim3, 1.0f0, _rand(rng, Float32, 2, 3)),
             case(_bcast_kill, CuArray([0.3, -0.7, 1.2, 2.5])),
             case(_bcast_kill_mid, CuArray([0.3, -0.7, 1.2, 2.5])),
-            case(_bcast_kill_view, CuArray([0.3, -0.7, 1.2, 2.5])),
+            reverse_case(_bcast_kill_view, CuArray([0.3, -0.7, 1.2, 2.5])),
             case(_bcast_kill_cast, CuArray([0.3, -0.7, 1.2, 2.5])),
             case(_hoisted_capture, 3.0, _rand(rng, 4)),
             case(_int_capture, _rand(rng, 4)),
@@ -1078,12 +1086,12 @@ end
             case(_gather_mask_bits, _rand(rng, Float32, 4)),
             case(_gather_mask_cx, _rand(rng, ComplexF32, 4)),
             case(_gather_mask_none, _rand(rng, Float32, 4)),
-            case(_view_sum, view(_rand(rng, Float32, 8), 3:8)),
-            case(_view_weighted, view(_rand(rng, Float32, 8), 3:8)),
+            reverse_case(_view_sum, view(_rand(rng, Float32, 8), 3:8)),
+            reverse_case(_view_weighted, view(_rand(rng, Float32, 8), 3:8)),
             case(_view_reshaped, view(_rand(rng, Float32, 8), 3:8)),
-            case(_view_of_view, view(_rand(rng, Float32, 8), 3:8)),
-            case(_view_cols, view(_rand(rng, Float32, 3, 4), :, 2:3)),
-            case(_view_weighted_cx, view(_rand(rng, ComplexF32, 8), 3:8)),
+            reverse_case(_view_of_view, view(_rand(rng, Float32, 8), 3:8)),
+            reverse_case(_view_cols, view(_rand(rng, Float32, 3, 4), :, 2:3)),
+            reverse_case(_view_weighted_cx, view(_rand(rng, ComplexF32, 8), 3:8)),
             case(_bcast_cast_cx_narrow, _rand(rng, ComplexF64, 4)),
             case(_bcast_cast_cx_widen, _rand(rng, ComplexF32, 4)),
             case(_bcast_cast_real_to_cx, _rand(rng, Float64, 4)),
@@ -1265,8 +1273,8 @@ end
             case(_cpu_to_gpu_sum, _rand(rng, 16)),
             # CuPtr{T} + Integer — differentiable T (Float32): view(x, range) internally
             # calls unsafe_convert(CuPtr{Float32}, SubArray) = unsafe_convert(parent) + offset.
-            case(_view_sum, _rand(rng, 16)),
-            case(_view_sum_cx, _rand(rng, ComplexF64, 16)),
+            reverse_case(_view_sum, _rand(rng, 16)),
+            reverse_case(_view_sum_cx, _rand(rng, ComplexF64, 16)),
             # Bool-masked sum: CuArray{Bool} is non-differentiable; gradient flows through x.
             # Test both Float32 (original) and Float64 (regression for DataRef zero_tangent).
             case(_view_bool_gate_sum, _rand_pos(rng, 16)),
@@ -1497,7 +1505,7 @@ end
                 end
             end
         end
-        @testset "$(typeof(fargs))" for (interface_only, is_primitive, fargs...) in
+        @testset "$(typeof(fargs))" for (interface_only, is_primitive, mode, fargs...) in
                                         test_cases
 
             argtypes = join(string.(typeof.(fargs[2:end])), ", ")
@@ -1505,9 +1513,23 @@ end
             # CUDA.jl internal dispatch patterns produce spurious JET/AllocCheck hits
             # unrelated to our rules, so stability checks are not meaningful on GPU.
             test_rule(
-                StableRNG(123), fargs...; perf_flag=:none, is_primitive, interface_only
+                StableRNG(123),
+                fargs...;
+                perf_flag=:none,
+                is_primitive,
+                interface_only,
+                mode,
             )
         end
+        test_rule(
+            StableRNG(123),
+            _view_sum,
+            CuArray(Float32[1, 2, 3]);
+            mode=Mooncake.ForwardMode,
+            is_primitive=false,
+            throws=(; err=ArgumentError, msg="partial view"),
+        )
+        @test_throws DimensionMismatch Mooncake.lift(CUDA.ones(2, 3), CUDA.ones(3, 2))
 
         @testset "triangular mutation cotangent history" begin
             x = CuArray(reshape(Float32.(1:12), 3, 4))
@@ -1581,23 +1603,23 @@ end
             # ── frule!! — differentiable T ────────────────────────────────────────────
             # Both primal and tangent pointers must advance by the same byte offset n.
             p32 = CuPtr{Float32}(UInt64(4096))
-            dp32 = Mooncake.Dual(p32, CuPtr{Float32}(UInt64(4096)))  # Mooncake.tangent = same base addr
-            dn = Mooncake.Dual(Int64(64), Mooncake.NoTangent())
+            dp32 = Mooncake.lift(p32, CuPtr{Float32}(UInt64(4096)))  # tangent at lane 1 = same base addr
+            dn = Mooncake.lift(Int64(64), Mooncake.NoTangent())
             result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(+, Mooncake.NoTangent()), dp32, dn
+                Mooncake.lift(+, Mooncake.NoTangent()), dp32, dn
             )
             @test Mooncake.primal(result) == p32 + 64
-            @test Mooncake.tangent(result) == CuPtr{Float32}(UInt64(4096)) + 64
+            @test Mooncake.tangent(result, 1) == CuPtr{Float32}(UInt64(4096)) + 64
 
             # ── frule!! — non-differentiable T (Cvoid) ───────────────────────────────
             # Only primal advances; tangent must remain NoTangent (not crash or wrong type).
             pv = CuPtr{Cvoid}(UInt64(4096))
-            dpv = Mooncake.Dual(pv, Mooncake.NoTangent())
+            dpv = Mooncake.lift(pv, Mooncake.NoTangent())
             result_v = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(+, Mooncake.NoTangent()), dpv, dn
+                Mooncake.lift(+, Mooncake.NoTangent()), dpv, dn
             )
             @test Mooncake.primal(result_v) == pv + 64
-            @test Mooncake.tangent(result_v) isa Mooncake.NoTangent
+            @test Mooncake.tangent(result_v, 1) isa Mooncake.NoTangent
 
             # ── rrule!! — differentiable T ────────────────────────────────────────────
             # Output tangent (fdata) must be the offset tangent pointer.
@@ -1629,20 +1651,18 @@ end
         #     not exist (DataRef is opaque — it has no numerical content to randomise).
         @testset "Core.finalizer frule!! / rrule!!" begin
             # Core.finalizer(f, x) registers f as a GC finalizer for x; returns nothing.
-            # The rule simply calls the primal and returns Dual(nothing, NoTangent()) /
-            # CoDual(nothing, NoFData()).
+            # Both rules return `nothing` with no derivative storage.
             fin = _ -> nothing
             arr = _rand(rng, Float32, 4)
             tarr = Mooncake.zero_tangent(arr)
 
-            # frule!!: output is Dual(nothing, NoTangent()).
             result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(Core.finalizer, Mooncake.NoTangent()),
-                Mooncake.Dual(fin, Mooncake.NoTangent()),
-                Mooncake.Dual(arr, tarr),
+                Mooncake.lift(Core.finalizer, Mooncake.NoTangent()),
+                Mooncake.lift(fin, Mooncake.NoTangent()),
+                Mooncake.lift(arr, tarr),
             )
             @test Mooncake.primal(result) === nothing
-            @test Mooncake.tangent(result) isa Mooncake.NoTangent
+            @test Mooncake.tangent(result, 1) isa Mooncake.NoTangent
 
             # rrule!!: output fdata is NoFData; pullback returns NoRData for all inputs.
             out, pb = _MooncakeCUDAExt.rrule!!(
@@ -1662,11 +1682,11 @@ end
                 expected = hasfieldcount(T)
 
                 result = _MooncakeCUDAExt.frule!!(
-                    Mooncake.Dual(hasfieldcount, Mooncake.NoTangent()),
-                    Mooncake.Dual(T, Mooncake.NoTangent()),
+                    Mooncake.lift(hasfieldcount, Mooncake.NoTangent()),
+                    Mooncake.lift(T, Mooncake.NoTangent()),
                 )
                 @test Mooncake.primal(result) === expected
-                @test Mooncake.tangent(result) isa Mooncake.NoTangent
+                @test Mooncake.tangent(result, 1) isa Mooncake.NoTangent
 
                 out, pb = _MooncakeCUDAExt.rrule!!(
                     Mooncake.CoDual(hasfieldcount, Mooncake.NoFData()),
@@ -1686,12 +1706,12 @@ end
             tref = copy(ref)
 
             result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(copy, Mooncake.NoTangent()), Mooncake.Dual(ref, tref)
+                Mooncake.lift(copy, Mooncake.NoTangent()), Mooncake.lift(ref, tref)
             )
             @test Mooncake.primal(result) isa typeof(ref)
             @test Mooncake.primal(result) !== ref    # must be a new handle, not the same object
-            @test Mooncake.tangent(result) isa typeof(tref)
-            @test Mooncake.tangent(result) !== tref  # Mooncake.tangent DataRef also copied
+            # A `NoDual` lane materialises as the reverse tangent type, the handle.
+            @test Mooncake.tangent(result, 1) isa typeof(ref)
 
             out, pb = _MooncakeCUDAExt.rrule!!(
                 Mooncake.CoDual(copy, Mooncake.NoFData()), Mooncake.CoDual(ref, tref)
@@ -1742,9 +1762,9 @@ end
         @testset "sum(abs2) forward inference" begin
             X = CuArray{Float32,2,CUDA.DeviceMemory}
             args = (
-                Mooncake.Dual{typeof(sum),Mooncake.NoTangent},
-                Mooncake.Dual{typeof(abs2),Mooncake.NoTangent},
-                Mooncake.Dual{X,X},
+                typeof(Mooncake.zero_lifted(Val(1), sum)),
+                typeof(Mooncake.zero_lifted(Val(1), abs2)),
+                Mooncake.Lifted{X,1,Mooncake.dual_type(Val(1), X)},
             )
             @test isconcretetype(only(Base.return_types(Mooncake.frule!!, args)))
         end
@@ -1761,44 +1781,42 @@ end
             )
                 @test !isfinite(dot(x, dx))  # the input the guard exists for
                 d = _MooncakeCUDAExt.frule!!(
-                    Mooncake.Dual(norm, Mooncake.NoTangent()), Mooncake.Dual(x, dx)
+                    Mooncake.lift(norm, Mooncake.NoTangent()), Mooncake.lift(x, dx)
                 )
                 # dx === x here, so the JVP is norm(x) itself.
-                @test Mooncake.tangent(d) ≈ norm(x) rtol = 1.0f-3
+                @test Mooncake.tangent(d, 1) ≈ norm(x) rtol = 1.0f-3
             end
             # A well-scaled input must still take the single-dot path unchanged.
             x = _rand(rng, Float32, 64)
             dx = _rand(rng, Float32, 64)
             d = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(norm, Mooncake.NoTangent()), Mooncake.Dual(x, dx)
+                Mooncake.lift(norm, Mooncake.NoTangent()), Mooncake.lift(x, dx)
             )
-            @test Mooncake.tangent(d) == real(dot(x, dx)) / norm(x)
+            @test Mooncake.tangent(d, 1) == real(dot(x, dx)) / norm(x)
         end
 
         @testset "unsafe_free! frule!! / rrule!!" begin
             # unsafe_free! releases GPU memory early; pure side-effect, no gradient.
-            # frule!!: returns Dual(nothing, NoTangent()); both primal and tangent freed.
-            # rrule!!: returns CoDual(nothing, NoFData()) — regression test for the bug
-            #          where NoTangent() was incorrectly used in the fdata slot.
+            # Forward frees the primal and partial storage; both modes return canonical
+            # non-differentiable slots for `nothing`.
             arr = _rand(rng, Float32, 4)
             tarr = Mooncake.zero_tangent(arr)
 
             result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(unsafe_free!, Mooncake.NoTangent()), Mooncake.Dual(arr, tarr)
+                Mooncake.lift(unsafe_free!, Mooncake.NoTangent()), Mooncake.lift(arr, tarr)
             )
             @test Mooncake.primal(result) === nothing
-            @test Mooncake.tangent(result) isa Mooncake.NoTangent
+            @test Mooncake.tangent(result, 1) isa Mooncake.NoTangent
 
-            # The claim covers index and mask arrays as well, whose forward tangent is
-            # `NoTangent`; guarding against the reverse mode's `NoFData` let that through
-            # and tried to free it.
+            # The claim covers index and mask arrays as well, whose forward V is `NoDual`:
+            # there is no per-lane storage to free, and the rule must free the primal alone.
             idx = CuArray([1, 2, 3])
             idx_result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(unsafe_free!, Mooncake.NoTangent()),
-                Mooncake.Dual(idx, Mooncake.NoTangent()),
+                Mooncake.lift(unsafe_free!, Mooncake.NoTangent()),
+                Mooncake.lift(idx, Mooncake.NoTangent()),
             )
             @test Mooncake.primal(idx_result) === nothing
-            @test Mooncake.tangent(idx_result) isa Mooncake.NoTangent
+            @test Mooncake.tangent(idx_result, 1) isa Mooncake.NoTangent
 
             arr2 = _rand(rng, Float32, 4)
             tarr2 = Mooncake.zero_tangent(arr2)
@@ -1811,26 +1829,20 @@ end
             @test all(x -> x isa Mooncake.NoRData, pb(Mooncake.NoRData()))
         end
 
-        # unsafe_convert dispatch — invariant type-parameter regression test.
-        #
-        # Issue: the original rules were declared as frule!!(x::Dual{CuArray{T},CuArray{T}})
-        # and rrule!!(x::CoDual{CuArray{T},CuArray{T}}).  Julia's type parameters are
-        # invariant, so a concrete CuArray{Float32,2,DeviceMemory} does NOT match the
-        # UnionAll CuArray{Float32} as a type parameter, and dispatch silently misses.
-        # Fix: use Dual{X,X} / CoDual{X,X} where X<:CuArray{T} to push subtyping into
-        # the where-clause, allowing X to be unified with the fully-specified concrete type.
+        # CuArray type parameters are invariant: rule bounds must admit the concrete
+        # element, rank and memory parameters.
         @testset "unsafe_convert frule!! / rrule!! dispatch on concrete CuArray" begin
             arr = _rand(rng, Float32, 4, 4)  # CuArray{Float32,2,DeviceMemory} — 3 type params
             tarr = Mooncake.zero_tangent(arr)
 
             # frule!!: both primal and tangent pointers returned.
             result = _MooncakeCUDAExt.frule!!(
-                Mooncake.Dual(unsafe_convert, Mooncake.NoTangent()),
-                Mooncake.Dual(CuPtr{Float32}, Mooncake.NoTangent()),
-                Mooncake.Dual(arr, tarr),
+                Mooncake.lift(unsafe_convert, Mooncake.NoTangent()),
+                Mooncake.lift(CuPtr{Float32}, Mooncake.NoTangent()),
+                Mooncake.lift(arr, tarr),
             )
             @test Mooncake.primal(result) isa CuPtr{Float32}
-            @test Mooncake.tangent(result) isa CuPtr{Float32}
+            @test Mooncake.tangent(result, 1) isa CuPtr{Float32}
 
             # rrule!!: output is CoDual of primal and tangent pointers; pullback is NoPullback.
             arr2 = _rand(rng, Float32, 4, 4)
@@ -1971,7 +1983,7 @@ end
         end
 
         @testset "rejected reduction preserves captured storage" for (rule, wrap) in (
-            (Mooncake.frule!!, Mooncake.zero_dual),
+            (Mooncake.frule!!, x -> Mooncake.zero_lifted(Val(1), x)),
             (Mooncake.rrule!!, Mooncake.zero_fcodual),
         )
             idx = CuArray(Int32[1, 2])
@@ -2139,7 +2151,9 @@ end
                     "kernel launch without a rule",
                     x -> sum(reverse(x)),
                     (x32,),
-                    (; msg="It is not permissible to bitcast to a differentiable type"),
+                    (;
+                        msg=r"not permissible to bitcast to a differentiable|no partials storage"
+                    ),
                 ),
                 (
                     283,
@@ -2383,7 +2397,7 @@ end
                     "range from a differentiated endpoint",
                     (a, z) -> sum(z .* range(a, 1.0f0; length=4)),
                     (0.0f0, _rand(rng, Float32, 4)),
-                    (; msg=r"would silently be zero"),
+                    (; msg=r"Materialise the range first"),
                 ),
                 # A reinterpret that changes the underlying real field would hand back a
                 # tangent whose elements are bit-halves of the primal's.
@@ -2512,9 +2526,9 @@ end
                 )
 
                 @test_throws r"mix of GPU" _MooncakeCUDAExt.frule!!(
-                    Mooncake.Dual(vcat, Mooncake.NoTangent()),
-                    Mooncake.Dual(gpu1, tgpu1),
-                    Mooncake.Dual(s, zero(s)),
+                    Mooncake.lift(vcat, Mooncake.NoTangent()),
+                    Mooncake.lift(gpu1, tgpu1),
+                    Mooncake.lift(s, zero(s)),
                 )
                 @test_throws r"mix of GPU" _MooncakeCUDAExt.rrule!!(
                     Mooncake.CoDual(hcat, Mooncake.NoFData()),
@@ -2522,11 +2536,11 @@ end
                     Mooncake.CoDual(cpu_mat, tcpu_mat),
                 )
                 @test_throws r"mix of GPU" _MooncakeCUDAExt.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((dims=1,), Mooncake.NoTangent()),
-                    Mooncake.Dual(cat, Mooncake.NoTangent()),
-                    Mooncake.Dual(gpu1, tgpu1),
-                    Mooncake.Dual(cpu_vec, tcpu_vec),
+                    Mooncake.lift(Core.kwcall, Mooncake.NoTangent()),
+                    Mooncake.lift((dims=1,), Mooncake.NoTangent()),
+                    Mooncake.lift(cat, Mooncake.NoTangent()),
+                    Mooncake.lift(gpu1, tgpu1),
+                    Mooncake.lift(cpu_vec, tcpu_vec),
                 )
 
                 # N-arg: CPU array sandwiched between two GPU arrays.
@@ -2669,13 +2683,13 @@ end
                 # The frule scales the reduced sum by λ = Inf; the constant NaN primal
                 # must still get a zero JVP, not 0 * Inf = NaN.
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
-                    Mooncake.Dual(varm, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, Mooncake.zero_tangent(x)),
-                    Mooncake.Dual(m, CUDA.ones(Float32, 1, 3)),
+                    Mooncake.zero_lifted(Val(1), Core.kwcall),
+                    Mooncake.zero_lifted(Val(1), (; dims=1, corrected=false)),
+                    Mooncake.zero_lifted(Val(1), varm),
+                    Mooncake.lift(x, Mooncake.zero_tangent(x)),
+                    Mooncake.lift(m, CUDA.ones(Float32, 1, 3)),
                 )
-                @test Array(Mooncake.tangent(d)) == zeros(Float32, 1, 3)
+                @test Array(Mooncake.tangent(d, 1)) == zeros(Float32, 1, 3)
             end
             @testset "scalar m must match x's underlying precision" begin
                 # Mixed precision makes Statistics' scalar-m varm infer
@@ -2705,14 +2719,14 @@ end
                 # NaN at n==0, so the JVP must be 0, not the divide-after 0/0 = NaN.
                 x = CuArray(Float32[])
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; corrected=true), Mooncake.NoTangent()),
-                    Mooncake.Dual(varm, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, Mooncake.zero_tangent(x)),
-                    Mooncake.Dual(0.0f0, 0.0f0),
+                    Mooncake.zero_lifted(Val(1), Core.kwcall),
+                    Mooncake.zero_lifted(Val(1), (; corrected=true)),
+                    Mooncake.zero_lifted(Val(1), varm),
+                    Mooncake.lift(x, Mooncake.zero_tangent(x)),
+                    Mooncake.lift(0.0f0, 0.0f0),
                 )
                 @test isnan(Mooncake.primal(d))
-                @test Mooncake.tangent(d) === 0.0f0
+                @test Mooncake.tangent(d, 1) === 0.0f0
             end
             @testset "Float16 dims=1 avoids overflow on large magnitudes" begin
                 # Regression: summing raw squares rather than squared deviations
@@ -2740,14 +2754,14 @@ end
                 # would give Inf * 0 = NaN.
                 for μ in (m, CUDA.zeros(Float32, 1))
                     d = Mooncake.frule!!(
-                        Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                        Mooncake.Dual((; dims=1, corrected=false), Mooncake.NoTangent()),
-                        Mooncake.Dual(varm, Mooncake.NoTangent()),
-                        Mooncake.Dual(x, CUDA.ones(Float16, 70000)),
-                        Mooncake.Dual(μ, zero(μ)),
+                        Mooncake.zero_lifted(Val(1), Core.kwcall),
+                        Mooncake.zero_lifted(Val(1), (; dims=1, corrected=false)),
+                        Mooncake.zero_lifted(Val(1), varm),
+                        Mooncake.lift(x, CUDA.ones(Float16, 70000)),
+                        Mooncake.lift(μ, zero(μ)),
                     )
                     @test isinf(only(Array(Mooncake.primal(d))))
-                    @test isinf(only(Array(Mooncake.tangent(d))))
+                    @test isinf(only(Array(Mooncake.tangent(d, 1))))
                 end
             end
             @testset "scalar m: Float16 huge n matches the generic primal" begin
@@ -2769,13 +2783,13 @@ end
                 # is finite (2 · 1 · 0.5 = 1) and the Inf16-promoted denominator zeroes the
                 # quotient; a λ-prescaled form would give ≈1.4e-5 instead.
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; corrected=true), Mooncake.NoTangent()),
-                    Mooncake.Dual(varm, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, CUDA.fill(Float16(0.5), 70000)),
-                    Mooncake.Dual(m, Float16(0)),
+                    Mooncake.zero_lifted(Val(1), Core.kwcall),
+                    Mooncake.zero_lifted(Val(1), (; corrected=true)),
+                    Mooncake.zero_lifted(Val(1), varm),
+                    Mooncake.lift(x, CUDA.fill(Float16(0.5), 70000)),
+                    Mooncake.lift(m, Float16(0)),
                 )
-                @test Mooncake.tangent(d) === Float16(0)
+                @test Mooncake.tangent(d, 1) === Float16(0)
             end
             @testset "scalar m: Float16 residual overflow keeps dm finite" begin
                 # Regression: m's cotangent used a precomputed raw sum(diff), which
@@ -2819,22 +2833,22 @@ end
                 # Forward-mode counterpart: the primal is a constant NaN, so the JVP
                 # is the zero map — not the 0/0 = NaN of the divide-after formula.
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; dims=:), Mooncake.NoTangent()),
-                    Mooncake.Dual(mean, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, Mooncake.zero_tangent(x)),
+                    Mooncake.zero_lifted(Val(1), Core.kwcall),
+                    Mooncake.zero_lifted(Val(1), (; dims=:)),
+                    Mooncake.zero_lifted(Val(1), mean),
+                    Mooncake.lift(x, Mooncake.zero_tangent(x)),
                 )
                 @test isnan(Mooncake.primal(d))
-                @test Mooncake.tangent(d) === 0.0f0
+                @test Mooncake.tangent(d, 1) === 0.0f0
                 # Same for empty slices along explicit dims, where mean of the tangent is NaN.
                 e = CuArray(zeros(Float32, 0, 3))
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; dims=1), Mooncake.NoTangent()),
-                    Mooncake.Dual(mean, Mooncake.NoTangent()),
-                    Mooncake.Dual(e, Mooncake.zero_tangent(e)),
+                    Mooncake.lift(Core.kwcall, Mooncake.NoTangent()),
+                    Mooncake.lift((; dims=1), Mooncake.NoTangent()),
+                    Mooncake.lift(mean, Mooncake.NoTangent()),
+                    Mooncake.lift(e, Mooncake.zero_tangent(e)),
                 )
-                @test Array(Mooncake.tangent(d)) == zeros(Float32, 1, 3)
+                @test Array(Mooncake.tangent(d, 1)) == zeros(Float32, 1, 3)
             end
             @testset "dims=: gradient matches bare mean (Float16, n > 65504)" begin
                 # Regression: the Colon primal divides AFTER summing, so its true
@@ -2851,24 +2865,24 @@ end
                 # Pin the frule's divide-after arithmetic too: sum(0.5-tangents) is finite
                 # (35000 < 65504) and / Float16(70000) = / Inf16 gives 0; λ-prescaled ≈ 0.5.
                 d = Mooncake.frule!!(
-                    Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                    Mooncake.Dual((; dims=:), Mooncake.NoTangent()),
-                    Mooncake.Dual(mean, Mooncake.NoTangent()),
-                    Mooncake.Dual(x, CUDA.fill(Float16(0.5), 70000)),
+                    Mooncake.zero_lifted(Val(1), Core.kwcall),
+                    Mooncake.zero_lifted(Val(1), (; dims=:)),
+                    Mooncake.zero_lifted(Val(1), mean),
+                    Mooncake.lift(x, CUDA.fill(Float16(0.5), 70000)),
                 )
-                @test Mooncake.tangent(d) === Float16(0)
+                @test Mooncake.tangent(d, 1) === Float16(0)
                 for f in (identity, abs2)
                     d = Mooncake.frule!!(
-                        Mooncake.Dual(Core.kwcall, Mooncake.NoTangent()),
-                        Mooncake.Dual((; dims=1), Mooncake.NoTangent()),
-                        Mooncake.Dual(mean, Mooncake.NoTangent()),
-                        Mooncake.Dual(f, Mooncake.NoTangent()),
-                        Mooncake.Dual(x, CUDA.fill(Float16(0.5), 70000)),
+                        Mooncake.zero_lifted(Val(1), Core.kwcall),
+                        Mooncake.zero_lifted(Val(1), (; dims=1)),
+                        Mooncake.zero_lifted(Val(1), mean),
+                        Mooncake.zero_lifted(Val(1), f),
+                        Mooncake.lift(x, CUDA.fill(Float16(0.5), 70000)),
                     )
                     expected = mean(
                         CUDA.fill(Float16(f === identity ? 0.5 : 1), 70000); dims=1
                     )
-                    @test isequal(Mooncake.tangent(d), expected)
+                    @test isequal(Mooncake.tangent(d, 1), expected)
                     g = z -> sum(mean(f, z; dims=1))
                     _, (_, dx) = value_and_gradient!!(Mooncake.build_rrule(g, x), g, x)
                     scale = if pkgversion(CUDA.CUDACore.GPUArrays) < v"12.2.0"
@@ -2921,11 +2935,12 @@ end
                     y = f(x)
                     d = Mooncake.value_and_derivative!!(
                         Mooncake.build_frule(f, x),
-                        Mooncake.Dual(f, Mooncake.NoTangent()),
-                        Mooncake.Dual(x, CUDA.ones(Float32, shape)),
+                        Mooncake.zero_lifted(Val(1), f),
+                        Mooncake.lift(x, CUDA.ones(Float32, shape)),
                     )
                     @test isequal(Mooncake.primal(d), y)
-                    @test typeof(Mooncake.tangent(d)) === Mooncake.tangent_type(typeof(y))
+                    @test typeof(Mooncake.tangent(d, 1)) ===
+                        Mooncake.tangent_type(typeof(y))
                     seed = if Mooncake.tangent_type(typeof(y)) === Mooncake.NoTangent
                         Mooncake.NoTangent()
                     else
@@ -2956,13 +2971,13 @@ end
                     x = CUDA.fill(op === sum ? 0.0f0 : 1.0f0, shape...)
                     kw = (; dims, init=2.0f0)
                     d = Mooncake.frule!!(
-                        Mooncake.zero_dual(Core.kwcall),
-                        Mooncake.Dual(kw, (; dims=Mooncake.NoTangent(), init=1.0f0)),
-                        Mooncake.zero_dual(op),
-                        Mooncake.zero_dual(x),
+                        Mooncake.zero_lifted(Val(1), Core.kwcall),
+                        Mooncake.lift(kw, (; dims=Mooncake.NoTangent(), init=1.0f0)),
+                        Mooncake.zero_lifted(Val(1), op),
+                        Mooncake.zero_lifted(Val(1), x),
                     )
                     @test all(==(2.0f0), Array(Mooncake.primal(d)))
-                    @test all(isone, Array(Mooncake.tangent(d)))
+                    @test all(isone, Array(Mooncake.tangent(d, 1)))
                     y, pb = Mooncake.rrule!!(
                         Mooncake.zero_fcodual(Core.kwcall),
                         Mooncake.zero_fcodual(kw),
@@ -3019,11 +3034,11 @@ end
                     @test da == expected
                     d = Mooncake.value_and_derivative!!(
                         Mooncake.build_frule(f, a, x),
-                        Mooncake.zero_dual(f),
-                        Mooncake.Dual(a, 1.0),
-                        Mooncake.zero_dual(x),
+                        Mooncake.zero_lifted(Val(1), f),
+                        Mooncake.lift(a, 1.0),
+                        Mooncake.zero_lifted(Val(1), x),
                     )
-                    @test Mooncake.tangent(d) == expected
+                    @test Mooncake.tangent(d, 1) == expected
                 end
             end
             @testset "init derivative follows reduction semantics" begin
@@ -3111,8 +3126,8 @@ end
                         )
                         @test_throws "reducing over an empty collection" Mooncake.value_and_derivative!!(
                             Mooncake.build_frule(f, e),
-                            Mooncake.Dual(f, Mooncake.NoTangent()),
-                            Mooncake.Dual(e, CuArray(zeros(Float32, 0, 3))),
+                            Mooncake.lift(f, Mooncake.NoTangent()),
+                            Mooncake.lift(e, CuArray(zeros(Float32, 0, 3))),
                         )
                     else
                         # GPUArrays 11 returns an identity; AD must preserve its value and shape.
@@ -3122,11 +3137,11 @@ end
                         @test size(grads[2]) == (0, 3)
                         d = Mooncake.value_and_derivative!!(
                             Mooncake.build_frule(f, e),
-                            Mooncake.Dual(f, Mooncake.NoTangent()),
-                            Mooncake.Dual(e, CuArray(zeros(Float32, 0, 3))),
+                            Mooncake.lift(f, Mooncake.NoTangent()),
+                            Mooncake.lift(e, CuArray(zeros(Float32, 0, 3))),
                         )
                         @test Mooncake.primal(d) === reduction_identity
-                        @test Mooncake.tangent(d) == 0.0f0
+                        @test Mooncake.tangent(d, 1) == 0.0f0
                     end
                 end
             end
