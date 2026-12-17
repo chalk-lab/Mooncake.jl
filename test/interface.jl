@@ -1638,4 +1638,61 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test cache_grad.tangents[3] == -4y
         end
     end
+
+    @testset "arguments that share storage share one derivative" begin
+        # The gradient through `a[1] *= x` is lost if `b` gets storage of its own.
+        arr(a, b, x) = (a[1] *= x; a[1] * b[1])
+        for prepare in (prepare_gradient_cache, build_rrule)
+            a = [2.0]
+            _, (_, da, db, dx) = value_and_gradient!!(
+                prepare(arr, a, a, 0.7), arr, a, a, 0.7
+            )
+            @test dx ≈ 5.6
+            @test da === db
+        end
+        x = [1.0, 2.0]
+        cubic = y -> sum(y .* y .* x)
+        cache = prepare_hvp_cache(cubic, x)
+        @test value_and_hvp!!(cache, cubic, [1.0, 0.0], x) == (9.0, [3.0, 12.0], [6.0, 0.0])
+        @test_throws "different headers" prepare_hvp_cache(dot, x, reshape(x, 2, 1))
+        tt(t) = sum(t[1] .* t[2])
+        friendly = Mooncake.Config(; friendly_tangents=true)
+        cache = Mooncake.prepare_derivative_cache(tt, (x, x); config=friendly)
+        @test_throws "conflicting tangents" Mooncake.value_and_derivative!!(
+            cache, (tt, tt), ((x, x), ([1.0, 0.0], [0.0, 1.0]))
+        )
+    end
+
+    @testset "prepared caches refuse inputs their storage cannot serve" begin
+        refused = Mooncake.PreparedCacheError
+        friendly = Mooncake.Config(; friendly_tangents=true)
+        nested(x) = sum(sum, x)
+        pick(x, t) = sum(x[t[1]])
+        g2(a, b) = sum(a .* b)
+        a, b = [1.0, 2.0], [3.0, 4.0]
+        for (prepare, f, x0, x) in (
+            (prepare_gradient_cache, nested, ([a, b],), ([a, [3.0]],)),
+            (Mooncake.prepare_derivative_cache, nested, ([a, b],), ([a, [3.0]],)),
+            (prepare_gradient_cache, pick, (a, ([1],)), (a, ([1, 2],))),
+            (prepare_gradient_cache, g2, (a, b), (a, a)),
+            (prepare_gradient_cache, g2, (a, a), (a, b)),
+        )
+            cache = prepare(f, x0...; config=friendly)
+            @test_throws refused value_and_gradient!!(cache, f, x...)
+        end
+
+        # A returned gradient passed back as the argument.
+        sq(x) = sum(abs2, x)
+        for (cache, x) in (
+            (prepare_gradient_cache(sq, [1.0 2.0]), [1.0 2.0]),
+            (Mooncake.prepare_derivative_cache(sq, a), a),
+            (Mooncake.prepare_derivative_cache(sq, a; config=friendly), a),
+        )
+            g = value_and_gradient!!(cache, sq, x)[2][2]
+            @test_throws refused value_and_gradient!!(cache, sq, reshape(vec(g), size(g)))
+        end
+        cache = prepare_hessian_cache(sq, a)
+        g = value_gradient_and_hessian!!(cache, sq, a)[2]
+        @test_throws refused value_gradient_and_hessian!!(cache, sq, g)
+    end
 end

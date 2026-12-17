@@ -146,6 +146,17 @@ function _tangent_internal(
     )
     return cache[primal(x)] = t
 end
+
+# A prepared cache's tangent fits when its callable's does, which `dobj_ref` hides.
+function Mooncake._misfit!(
+    seen::IdDict{Any,Any}, p::FunctionWrapper, t::FunctionWrapperTangent, exact::Bool
+)
+    sig = Tuple{IdDict{Any,Any},Any,Any,Bool}
+    why = invoke(Mooncake._misfit!, sig, seen, p, t, exact)
+    isnothing(why) || return why
+    return Mooncake._misfit!(seen, p.obj[], t.dobj_ref[], exact)
+end
+
 # The compiled closures hold no derivatives, so tangents agree when their callables' do.
 function Mooncake._seed_eq(a::FunctionWrapperTangent, b::FunctionWrapperTangent, seen)
     return Mooncake._seed_eq(a.dobj_ref[], b.dobj_ref[], seen)

@@ -179,6 +179,14 @@ end
             v, w = Mooncake.tangent(Mooncake.lift((x, z), (dx, dz)))
             fill!(getfield(v, :partials_block), 3.0)
             @test Array(getfield(w, :partials_block)) == [3.0 + 3.0im;;]
+            g2(a, b) = sum(a .* b)
+            for cache in (
+                Mooncake.prepare_derivative_cache(g2, x, x),
+                Mooncake.prepare_gradient_cache(g2, x, x),
+            )
+                _, (_, da, db) = Mooncake.value_and_gradient!!(cache, g2, x, x)
+                @test Array(da) == Array(db) == [2.0, 4.0]
+            end
             # A captured `part` may overlap the captured `x`, but not the argument.
             part = view(x, 1:1)
             f = a -> sum(a) * sum(x) * sum(part)
