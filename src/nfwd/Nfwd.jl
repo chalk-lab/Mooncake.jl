@@ -2025,6 +2025,9 @@ end
         col == 1 && return partials_ref
         return Core.memoryrefnew(partials_ref, (col - 1) * N + 1, false)
     end
+    @inline function _column_ref(v::NDualMemoryRef{E,N}) where {E,N}
+        return _block_column_ref(getfield(v, :partials_ref), getfield(v, :col), N)
+    end
 
     # Read the `N` contiguous lanes starting at `colref` (position 1 == `colref` itself), and
     # write them. Alloc-free (`memoryref` ops + an isbits `ntuple`).
