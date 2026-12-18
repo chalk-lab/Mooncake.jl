@@ -193,7 +193,9 @@ include(joinpath("tangents", "dual.jl"))
 include(joinpath("tangents", "fwds_rvs_data.jl"))
 include(joinpath("tangents", "codual.jl"))
 include(joinpath("nfwd", "Nfwd.jl"))
-using .Nfwd: NDual, NDualArray, PartialsBlock, NDualRef, tangent_view
+using .Nfwd:
+    NDual, NDualArray, PartialsBlock, NDualRef, tangent_view, _scalar_ndual,
+    _nfwd_dual_partial
 @static if VERSION >= v"1.11-rc4"
     using .Nfwd: NDualMemoryRef
 end
