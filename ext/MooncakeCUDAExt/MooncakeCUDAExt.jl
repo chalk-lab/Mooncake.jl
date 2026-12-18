@@ -1511,11 +1511,11 @@ function _scan_pullback(dy, d)
     (isempty(dy) || d > ndims(dy)) && return dy
     return reverse(cumsum(reverse(dy; dims=d); dims=d); dims=d)
 end
-# Same boundary seen from `init`: on that identity path CUDA's scan copies the input and
-# returns before applying `init`, so the primal does not depend on it and neither may the
-# derivative.
+# Same boundary seen from `init`: before Julia 1.14, on that identity path the scan copies the
+# input and returns before applying `init`, so the primal does not depend on it and neither
+# may the derivative. From Julia 1.14 the scan applies `init` there too.
 _scan_applies_init(px, ::Nothing) = true
-_scan_applies_init(px, d) = d <= ndims(px)
+_scan_applies_init(px, d) = VERSION >= v"1.14-" || d <= ndims(px)
 
 # Rules for `accumulate(+, x)` — identical to cumsum but via the accumulate interface.
 # Other operators are not supported and throw an informative error (catch-all below).
@@ -1688,7 +1688,7 @@ end
 # The array carries no derivative, but a float `init` widens the output to a float array and
 # adds to every element of it, so it collects the whole cotangent — the same accounting the
 # differentiable accumulate rules do, including the identity path where the scan dimension
-# exceeds the array's and `init` never reaches the result.
+# exceeds the array's and, before Julia 1.14, `init` never reaches the result.
 function frule!!(
     ::Dual{typeof(Core.kwcall)},
     kw::Dual{<:NamedTuple},
