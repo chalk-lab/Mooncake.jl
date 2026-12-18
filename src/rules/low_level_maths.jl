@@ -29,6 +29,13 @@
 # Many scalar smooth rules now route through `nfwd` in `rules_via_nfwd.jl`.
 @zero_derivative MinimalCtx Tuple{typeof(log),Int}
 
+# On aarch64, Julia 1.10 and 1.11 call LLVM directly in minmax, bypassing our min/max rules.
+@static if isdefined(Base.Math, :llvm_min)
+    @mooncake_overlay function Base.minmax(x::T, y::T) where {T<:Union{Float32,Float64}}
+        return min(x, y), max(x, y)
+    end
+end
+
 # AD through Base's complex code loses axis/cut derivatives; sqrt/asin/acos/acosh error.
 const _complex_derivatives = (
     (exp, :y),
@@ -229,4 +236,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:low_level_maths})
     return test_cases, memory
 end
 
-derived_rule_test_cases(rng_ctor, ::Val{:low_level_maths}) = Any[], Any[]
+function derived_rule_test_cases(rng_ctor, ::Val{:low_level_maths})
+    test_cases = [(false, :allocs, nothing, minmax, T(2), T(3)) for T in (Float32, Float64)]
+    return test_cases, Any[]
+end
