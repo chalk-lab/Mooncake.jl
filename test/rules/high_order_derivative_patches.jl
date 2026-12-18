@@ -42,6 +42,11 @@ function _compute_hessian(f, x::Vector{Float64})
     return H
 end
 
+# Custom V needs both cached and cache-free seed factories; test_lifted checks both.
+let rule = build_rrule(Tuple{typeof(_throw_empty_fdata_exception),Float64})
+    test_lifted(Xoshiro(123456), rule)
+end
+
 @testset "hessian_scalar_functions" begin
     @testset "sum" begin
         g(x) = sum(x)

@@ -58,6 +58,12 @@ end
     ir.argtypes[1] = Tuple{Float64}
     mc2 = Mooncake.MistyClosure(ir, 5.0)
     @test mc2(4.0) == 9.0
+    TestUtils.test_lifted(StableRNG(123), mc2)
+    # Equal isbits captures are separate values, so each closure keeps its own seed.
+    mc3 = Mooncake.replace_captures(mc2, (5.0,))
+    seeds = map(t -> Mooncake.MistyClosureTangent((t,), nothing), (1.0, 2.0))
+    vs = tangent(Mooncake.lift((mc2, mc3), seeds))
+    @test map(v -> tangent(v.captures_tangent)[1].partials, vs) == ((1.0,), (2.0,))
     TestUtils.test_rule(
         StableRNG(123),
         mc2,
@@ -71,36 +77,24 @@ end
 
     # Construct a callable which performs reverse-mode, and apply forwards-mode over it.
     rule = Mooncake.build_rrule(Tuple{typeof(quadratic),Float64})
+    # Finite differences cannot perturb a compiled reverse rule: d/dx of 3x^2 at x = 5 is 30.
     TestUtils.test_rule(
         StableRNG(123),
         low_level_gradient,
         rule,
         quadratic,
-        5.0;
-        interface_only=true,
+        CoDual(5.0, 1.0);
         is_primitive=false,
         perf_flag=:none,
         unsafe_perturb=true,
         mode=ForwardMode,
+        oracle=(_, f, x...) -> Mooncake._codual_jvp(f, x...) == (75.0, 30.0),
     )
 
     # Check that the rrule for evaluating `MistyClosure`s errors appropriately.
     args = (low_level_gradient, rule, quadratic, 5.0)
     higher_rule = Mooncake.build_rrule(args...)
     @test_throws(ArgumentError, higher_rule(map(zero_fcodual, args)...))
-
-    # Manually test that this correctly computes the second derivative.
-    frule = Mooncake.build_frule(
-        Mooncake.get_interpreter(Mooncake.ForwardMode),
-        Tuple{typeof(low_level_gradient),typeof(rule),typeof(quadratic),Float64},
-    )
-    result = frule(
-        zero_dual(low_level_gradient),
-        zero_dual(rule),
-        zero_dual(quadratic),
-        Mooncake.Dual(5.0, 1.0),
-    )
-    @test tangent(result) == 6 * 5.0
 
     # Test for world-age mismatch fix in _dual_mc (Julia 1.12+ only).
     # See: https://github.com/chalk-lab/Mooncake.jl/issues/916

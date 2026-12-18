@@ -244,6 +244,8 @@ import ..Mooncake:
     frule!!,
     CoDual,
     Dual,
+    Lifted,
+    NDual,
     primal,
     tangent,
     zero_tangent,
@@ -309,18 +311,18 @@ macro inactive_intrinsic(name)
         function rrule!!(f::CoDual{typeof($name)}, args::Vararg{Any,N}) where {N}
             return Mooncake.zero_adjoint(f, args...)
         end
-        function frule!!(f::Dual{typeof($name)}, args::Vararg{Dual,N}) where {N}
-            f_primal = primal(f)
-            args_primal = map(primal, args)
-            return zero_dual(f_primal(args_primal...))
+        function frule!!(f::Lifted{typeof($name)}, args::Vararg{Lifted,N}) where {N}
+            return Mooncake.zero_derivative(f, args...)
         end
     end
     return esc(expr)
 end
 
 @intrinsic abs_float
-function frule!!(::Dual{typeof(abs_float)}, x)
-    return Dual(abs_float(primal(x)), sign(primal(x)) * tangent(x))
+function frule!!(
+    ::Lifted{typeof(abs_float),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(abs_float(primal(x)), sign(primal(x)) * tangent(x))
 end
 function rrule!!(::CoDual{typeof(abs_float)}, x)
     abs_float_pullback!!(dy) = NoRData(), sign(primal(x)) * dy
@@ -329,8 +331,10 @@ function rrule!!(::CoDual{typeof(abs_float)}, x)
 end
 
 @intrinsic add_float
-function frule!!(::Dual{typeof(add_float)}, a, b)
-    return Dual(add_float(primal(a), primal(b)), add_float(tangent(a), tangent(b)))
+function frule!!(
+    ::Lifted{typeof(add_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(add_float(primal(a), primal(b)), tangent(a) + tangent(b))
 end
 function rrule!!(::CoDual{typeof(add_float)}, a, b)
     add_float_pb!!(c̄) = NoRData(), c̄, c̄
@@ -339,10 +343,14 @@ function rrule!!(::CoDual{typeof(add_float)}, a, b)
 end
 
 @intrinsic add_float_fast
-function frule!!(::Dual{typeof(add_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(add_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = add_float_fast(primal(a), primal(b))
-    dc = add_float_fast(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) + tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(add_float_fast)}, a, b)
     add_float_fast_pb!!(c̄) = NoRData(), c̄, c̄
@@ -566,10 +574,14 @@ end
 @inactive_intrinsic checked_usub_int
 
 @intrinsic copysign_float
-function frule!!(::Dual{typeof(copysign_float)}, x, y)
+function frule!!(
+    ::Lifted{typeof(copysign_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     z = copysign_float(primal(x), primal(y))
-    dz = flipsign(sign(primal(x)), primal(y)) * tangent(x)
-    return Dual(z, dz)
+    s = flipsign(sign(primal(x)), primal(y))
+    return Lifted{T,Nw}(z, NDual{T,Nw}(z, s .* tangent(x).partials))
 end
 function rrule!!(::CoDual{typeof(copysign_float)}, x, y)
     _x = primal(x)
@@ -584,13 +596,19 @@ end
 @inactive_intrinsic cttz_int
 
 @intrinsic div_float
-function frule!!(::Dual{typeof(div_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(div_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     c = div_float(primal(a), primal(b))
-    da = tangent(a)
-    db = tangent(b)
+    da = tangent(a).partials
+    db = tangent(b).partials
     # Strict sequential divisions avoid an out-of-range `b^2`.
-    dc = div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b)
-    return Dual(c, dc)
+    dc = map(
+        (da, db) -> div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b),
+        da,
+        db,
+    )
+    return Lifted{T,Nw}(c, NDual{T,Nw}(c, dc))
 end
 function rrule!!(::CoDual{typeof(div_float)}, a, b)
     _a = primal(a)
@@ -601,12 +619,20 @@ function rrule!!(::CoDual{typeof(div_float)}, a, b)
 end
 
 @intrinsic div_float_fast
-function frule!!(::Dual{typeof(div_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(div_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = div_float_fast(primal(a), primal(b))
-    da = tangent(a)
-    db = tangent(b)
-    dc = div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b)
-    return Dual(c, dc)
+    da = tangent(a).partials
+    db = tangent(b).partials
+    dc = map(
+        (da, db) -> div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b),
+        da,
+        db,
+    )
+    return Lifted{T,Nw}(c, NDual{T,Nw}(c, dc))
 end
 function rrule!!(::CoDual{typeof(div_float_fast)}, a, b)
     _a = primal(a)
@@ -625,10 +651,14 @@ end
 @inactive_intrinsic floor_llvm
 
 @intrinsic fma_float
-function frule!!(::Dual{typeof(fma_float)}, x, y, z)
-    a = fma_float(primal(x), primal(y), primal(z))
-    da = fma_float(tangent(x), primal(y), fma_float(primal(x), tangent(y), tangent(z)))
-    return Dual(a, da)
+function frule!!(
+    ::Lifted{typeof(fma_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+    z::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
+    dy = fma(tangent(x), tangent(y), tangent(z))
+    return Lifted{T,Nw}(dy.value, dy)
 end
 function rrule!!(::CoDual{typeof(fma_float)}, x, y, z)
     _x = primal(x)
@@ -639,9 +669,9 @@ end
 
 @intrinsic fpext
 function frule!!(
-    ::Dual{typeof(fpext)}, ::Dual{Type{Pext}}, x::Dual{P}
-) where {Pext<:IEEEFloat,P<:IEEEFloat}
-    return Dual(fpext(Pext, primal(x)), fpext(Pext, tangent(x)))
+    ::Lifted{typeof(fpext),Nw}, ::Lifted{Type{Pext},Nw}, x::Lifted{P,Nw,NDual{P,Nw}}
+) where {Nw,Pext<:IEEEFloat,P<:IEEEFloat}
+    return Lifted{Pext,Nw}(fpext(Pext, primal(x)), NDual{Pext,Nw}(tangent(x)))
 end
 function rrule!!(
     ::CoDual{typeof(fpext)}, ::CoDual{Type{Pext}}, x::CoDual{P}
@@ -656,9 +686,9 @@ end
 
 @intrinsic fptrunc
 function frule!!(
-    ::Dual{typeof(fptrunc)}, ::Dual{Type{Ptrunc}}, x::Dual{P}
-) where {Ptrunc<:IEEEFloat,P<:IEEEFloat}
-    return Dual(fptrunc(Ptrunc, primal(x)), fptrunc(Ptrunc, tangent(x)))
+    ::Lifted{typeof(fptrunc),Nw}, ::Lifted{Type{Ptrunc},Nw}, x::Lifted{P,Nw,NDual{P,Nw}}
+) where {Nw,Ptrunc<:IEEEFloat,P<:IEEEFloat}
+    return Lifted{Ptrunc,Nw}(fptrunc(Ptrunc, primal(x)), NDual{Ptrunc,Nw}(tangent(x)))
 end
 function rrule!!(
     ::CoDual{typeof(fptrunc)}, ::CoDual{Type{Ptrunc}}, x::CoDual{P}
@@ -679,10 +709,15 @@ end
 
 @static if VERSION >= v"1.12.0-rc2"
     @intrinsic max_float
-    function frule!!(::Dual{typeof(max_float)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(max_float),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = max_float(primal(a), primal(b))
-        t = ifelse(primal(a) > primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        # `NDual` `max` selects as the primal does; `>` is wrong for NaN and signed zeros.
+        t = max(tangent(a), tangent(b))
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(max_float)}, a::CoDual{P}, b::CoDual{P}
@@ -700,10 +735,14 @@ end
     end
 
     @intrinsic max_float_fast
-    function frule!!(::Dual{typeof(max_float_fast)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(max_float_fast),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = max_float_fast(primal(a), primal(b))
         t = ifelse(primal(a) > primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(max_float_fast)}, a::CoDual{P}, b::CoDual{P}
@@ -721,10 +760,14 @@ end
     end
 
     @intrinsic min_float
-    function frule!!(::Dual{typeof(min_float)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(min_float),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = min_float(primal(a), primal(b))
-        t = ifelse(primal(a) < primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        t = min(tangent(a), tangent(b))
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(min_float)}, a::CoDual{P}, b::CoDual{P}
@@ -742,10 +785,14 @@ end
     end
 
     @intrinsic min_float_fast
-    function frule!!(::Dual{typeof(min_float_fast)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(min_float_fast),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = min_float_fast(primal(a), primal(b))
         t = ifelse(primal(a) < primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(min_float_fast)}, a::CoDual{P}, b::CoDual{P}
@@ -764,10 +811,12 @@ end
 end
 
 @intrinsic mul_float
-function frule!!(::Dual{typeof(mul_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(mul_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     p = mul_float(primal(a), primal(b))
-    dp = add_float(mul_float(primal(a), tangent(b)), mul_float(primal(b), tangent(a)))
-    return Dual(p, dp)
+    dp = tangent(a) * tangent(b)
+    return Lifted{T,Nw}(p, dp)
 end
 function rrule!!(::CoDual{typeof(mul_float)}, a, b)
     _a = primal(a)
@@ -777,10 +826,14 @@ function rrule!!(::CoDual{typeof(mul_float)}, a, b)
 end
 
 @intrinsic mul_float_fast
-function frule!!(::Dual{typeof(mul_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(mul_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = mul_float_fast(primal(a), primal(b))
-    dc = mul_float_fast(primal(a), tangent(b)) + mul_float_fast(tangent(a), primal(b))
-    return Dual(c, dc)
+    dc = tangent(a) * tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(mul_float_fast)}, a, b)
     _a = primal(a)
@@ -792,11 +845,14 @@ end
 @inactive_intrinsic mul_int
 
 @intrinsic muladd_float
-function frule!!(::Dual{typeof(muladd_float)}, x, y, z)
-    a = muladd_float(primal(x), primal(y), primal(z))
-    dz = tangent(z)
-    da = muladd_float(tangent(x), primal(y), muladd_float(primal(x), tangent(y), dz))
-    return Dual(a, da)
+function frule!!(
+    ::Lifted{typeof(muladd_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+    z::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
+    dy = muladd(tangent(x), tangent(y), tangent(z))
+    return Lifted{T,Nw}(dy.value, dy)
 end
 function rrule!!(::CoDual{typeof(muladd_float)}, x, y, z)
     _x = primal(x)
@@ -811,7 +867,11 @@ end
 @inactive_intrinsic ne_int
 
 @intrinsic neg_float
-frule!!(::Dual{typeof(neg_float)}, x) = Dual(neg_float(primal(x)), neg_float(tangent(x)))
+function frule!!(
+    ::Lifted{typeof(neg_float),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(neg_float(primal(x)), -tangent(x))
+end
 function rrule!!(::CoDual{typeof(neg_float)}, x)
     _x = primal(x)
     neg_float_pullback!!(dy) = NoRData(), -dy
@@ -819,8 +879,10 @@ function rrule!!(::CoDual{typeof(neg_float)}, x)
 end
 
 @intrinsic neg_float_fast
-function frule!!(::Dual{typeof(neg_float_fast)}, x)
-    return Dual(neg_float_fast(primal(x)), neg_float_fast(tangent(x)))
+function frule!!(
+    ::Lifted{typeof(neg_float_fast),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(neg_float_fast(primal(x)), -tangent(x))
 end
 function rrule!!(::CoDual{typeof(neg_float_fast)}, x)
     _x = primal(x)
@@ -896,11 +958,13 @@ end
 @inactive_intrinsic slt_int
 
 @intrinsic sqrt_llvm
-function frule!!(::Dual{typeof(sqrt_llvm)}, x)
+function frule!!(
+    ::Lifted{typeof(sqrt_llvm),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     _x, dx = extract(x)
     y = sqrt_llvm(_x)
-    dy = nan_tangent_guard(dx, dx / (2 * y))
-    return Dual(y, dy)
+    dy = NDual{T,Nw}(y, Mooncake.Nfwd._pt_guarded_scale(dx.partials, inv(2 * y)))
+    return Lifted{T,Nw}(y, dy)
 end
 function rrule!!(::CoDual{typeof(sqrt_llvm)}, x::CoDual{P}) where {P}
     _y = sqrt_llvm(primal(x))
@@ -912,11 +976,13 @@ function rrule!!(::CoDual{typeof(sqrt_llvm)}, x::CoDual{P}) where {P}
 end
 
 @intrinsic sqrt_llvm_fast
-function frule!!(::Dual{typeof(sqrt_llvm_fast)}, x)
+function frule!!(
+    ::Lifted{typeof(sqrt_llvm_fast),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     _x, dx = extract(x)
     y = sqrt_llvm_fast(_x)
-    dy = nan_tangent_guard(dx, dx / (2 * y))
-    return Dual(y, dy)
+    dy = NDual{T,Nw}(y, Mooncake.Nfwd._pt_guarded_scale(dx.partials, inv(2 * y)))
+    return Lifted{T,Nw}(y, dy)
 end
 function rrule!!(::CoDual{typeof(sqrt_llvm_fast)}, x::CoDual{P}) where {P}
     _y = sqrt_llvm_fast(primal(x))
@@ -930,10 +996,12 @@ end
 @inactive_intrinsic srem_int
 
 @intrinsic sub_float
-function frule!!(::Dual{typeof(sub_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(sub_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     c = sub_float(primal(a), primal(b))
-    dc = sub_float(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) - tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(sub_float)}, a, b)
     _a = primal(a)
@@ -943,10 +1011,14 @@ function rrule!!(::CoDual{typeof(sub_float)}, a, b)
 end
 
 @intrinsic sub_float_fast
-function frule!!(::Dual{typeof(sub_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(sub_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = sub_float_fast(primal(a), primal(b))
-    dc = sub_float_fast(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) - tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(sub_float_fast)}, a, b)
     _a = primal(a)
@@ -1006,12 +1078,14 @@ end
 __vec_to_tuple(v::Vector) = Tuple(v)
 
 @is_primitive MinimalCtx Tuple{typeof(__vec_to_tuple),Vector}
-function frule!!(::Dual{typeof(__vec_to_tuple)}, v::Dual{<:Vector})
+@inline function frule!!(
+    ::Lifted{typeof(__vec_to_tuple),Nw}, v::Lifted{<:Vector,Nw,<:AbstractVector}
+) where {Nw}
     x = __vec_to_tuple(primal(v))
-    if tangent_type(_typeof(x)) == NoTangent
-        return zero_dual(x)
+    if dual_type(Val(Nw), typeof(x)) === NoDual
+        return zero_lifted(Val(Nw), x)
     else
-        return Dual(x, __vec_to_tuple(tangent(v)))
+        return Lifted{typeof(x),Nw}(x, Tuple(tangent(v)))
     end
 end
 
@@ -1043,13 +1117,13 @@ end
 # Core._setsuper!
 # Core._structtype
 
+@foldable @inline dual_type(::Val{N}, ::Type{Core.SimpleVector}) where {N} = Vector{Any}
 function frule!!(
-    ::Dual{typeof(Core._svec_ref)}, v::Dual{Core.SimpleVector}, _ind::Dual{Int}
-)
+    ::Lifted{typeof(Core._svec_ref),Nw}, v::Lifted{Core.SimpleVector}, _ind::Lifted{Int}
+) where {Nw}
     ind = primal(_ind)
     pv = Core._svec_ref(primal(v), ind)
-    tv = getindex(tangent(v), ind)
-    return Dual(pv, tv)
+    return Lifted{typeof(pv),Nw}(pv, tangent(v)[ind])
 end
 function rrule!!(
     f::CoDual{typeof(Core._svec_ref)}, _v::CoDual{Core.SimpleVector}, _ind::CoDual{Int}
@@ -1077,11 +1151,50 @@ function _svec_ref_rrule(f, _v, _ind, pv, tv)
     end
 end
 
-function frule!!(f::Dual{typeof(svec)}, args::Vararg{Any,N}) where {N}
+function frule!!(f::Lifted{typeof(svec),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = svec(map(primal, args)...)
     # Tangent type for `SimpleVector` is `Vector{Any}`
     dual_output = collect(Any, map(tangent, args))
-    return Dual(primal_output, dual_output)
+    return Lifted{Core.SimpleVector,Nw}(primal_output, dual_output)
+end
+
+for f in (:_zero_dual_internal, :_uninit_dual_internal)
+    @eval function $f(::Val{N}, v::Core.SimpleVector, c::MaybeCache) where {N}
+        return Any[$f(Val(N), v[i], c) for i in 1:length(v)]
+    end
+end
+function _randn_dual_internal(
+    ::Val{N}, rng::AbstractRNG, v::Core.SimpleVector, c::MaybeCache
+) where {N}
+    return Any[_randn_dual_internal(Val(N), rng, v[i], c) for i in 1:length(v)]
+end
+# The generic fieldcount-0 fallback would return `NTuple{N,Vector{Any}}`.
+for f in (:zero_dual, :uninit_dual)
+    @eval function $f(::Val{N}, v::Core.SimpleVector) where {N}
+        return Any[$f(Val(N), v[i]) for i in 1:length(v)]
+    end
+end
+function randn_dual(::Val{N}, rng::AbstractRNG, v::Core.SimpleVector) where {N}
+    return Any[randn_dual(Val(N), rng, v[i]) for i in 1:length(v)]
+end
+lift(v::Core.SimpleVector, ẋ::Vector{Any}) = lift(v, ẋ, nothing)
+function lift(v::Core.SimpleVector, ẋ::Vector{Any}, c::Union{Nothing,IdDict})
+    _check_seed_size(v, ẋ)
+    # Share a cache across elements so aliased arrays share one V.
+    d = c === nothing ? IdDict() : c
+    return Lifted{Core.SimpleVector,1}(
+        v, Any[tangent(lift(v[i], ẋ[i], d)) for i in 1:length(v)]
+    )
+end
+function _materialise_lane(
+    x::Lifted{Core.SimpleVector,N,Vector{Any}}, lane::Integer, cache::IdDict
+) where {N}
+    p = primal(x)
+    v = tangent(x)
+    return Any[
+        _materialise_lane(Lifted{typeof(p[i]),N}(p[i], v[i]), lane, cache) for
+        i in 1:length(p)
+    ]
 end
 
 function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
@@ -1100,8 +1213,8 @@ function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
 end
 
 @static if VERSION > v"1.12-"
-    function frule!!(f::Dual{typeof(Core._svec_len)}, v)
-        return zero_dual(Core._svec_len(primal(v)))
+    function frule!!(f::Lifted{typeof(Core._svec_len)}, v::Lifted)
+        return Mooncake.zero_derivative(f, v)
     end
     function rrule!!(f::CoDual{typeof(Core._svec_len)}, v)
         return zero_fcodual(Core._svec_len(primal(v))), NoPullback(f, v)
@@ -1109,26 +1222,28 @@ end
 end
 
 # Core._typebody!
-function frule!!(::Dual{typeof(Core._typevar)}, args...)
-    return zero_dual(Core._typevar(map(primal, args)...))
+function frule!!(::Lifted{typeof(Core._typevar),Nw}, args...) where {Nw}
+    y = Core._typevar(map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, NoDual())
 end
 function rrule!!(f::CoDual{typeof(Core._typevar)}, args...)
     return zero_fcodual(Core._typevar(map(primal, args)...)), NoPullback(f, args...)
 end
 
-function frule!!(::Dual{typeof(Core.apply_type)}, args...)
-    return zero_dual(Core.apply_type(map(primal, args)...))
+function frule!!(::Lifted{typeof(Core.apply_type),Nw}, args...) where {Nw}
+    y = Core.apply_type(map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, NoDual())
 end
 function rrule!!(f::CoDual{typeof(Core.apply_type)}, args...)
     T = Core.apply_type(tuple_map(primal, args)...)
     return CoDual{_typeof(T),NoFData}(T, NoFData()), NoPullback(f, args...)
 end
 
-function frule!!(::Dual{typeof(compilerbarrier)}, setting::Dual{Symbol}, v::Dual)
-    return Dual(
-        compilerbarrier(primal(setting), primal(v)),
-        compilerbarrier(primal(setting), tangent(v)),
-    )
+function frule!!(
+    ::Lifted{typeof(compilerbarrier),Nw}, setting::Lifted{Symbol,Nw}, v::Lifted{P,Nw}
+) where {Nw,P}
+    s = primal(setting)
+    return Lifted{P,Nw}(compilerbarrier(s, primal(v)), compilerbarrier(s, tangent(v)))
 end
 function rrule!!(::CoDual{typeof(compilerbarrier)}, setting::CoDual{Symbol}, val::CoDual)
     compilerbarrier_pb(dout) = NoRData(), NoRData(), dout
@@ -1139,9 +1254,10 @@ end
 # Core.finalizer
 # Core.get_binding_type
 
-function frule!!(::Dual{typeof(Core.ifelse)}, cond::Dual{Bool}, a::Dual, b::Dual)
-    _cond = primal(cond)
-    return Dual(ifelse(_cond, primal(a), primal(b)), ifelse(_cond, tangent(a), tangent(b)))
+@inline function frule!!(
+    ::Lifted{typeof(Core.ifelse),Nw}, cond::Lifted{Bool,Nw}, a::Lifted, b::Lifted
+) where {Nw}
+    return primal(cond) ? a : b
 end
 function rrule!!(f::CoDual{typeof(Core.ifelse)}, cond, a::A, b::B) where {A,B}
     _cond = primal(cond)
@@ -1175,30 +1291,34 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(applicable),Vararg}
 @zero_derivative MinimalCtx Tuple{typeof(fieldtype),Vararg}
 
-const StandardTangentType = Union{Tuple,NamedTuple,Tangent,MutableTangent,NoTangent}
 const StandardFDataType = Union{Tuple,NamedTuple,FData,MutableTangent,NoFData}
 
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual
-) where {P}
-    _name = primal(name)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name))
-    else
-        return Dual(getfield(primal(x), _name), _get_tangent_field(tangent(x), _name))
-    end
-end
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual, inbounds::Dual
-) where {P}
-    _name = primal(name)
-    _inbounds = primal(inbounds)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name, _inbounds))
-    else
-        y = getfield(primal(x), _name, _inbounds)
-        dy = _get_tangent_field(tangent(x), _name, _inbounds)
-        return Dual(y, dy)
+for bounds in ((), (:inbounds,))
+    bounds_args = [:($b::Lifted) for b in bounds]
+    bounds_vals = [:(primal($b)) for b in bounds]
+    @eval begin
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw}, x::Lifted, name::Lifted, $(bounds_args...)
+        ) where {Nw}
+            # Not via `lgetfield`: `Val(_name)` of a runtime name dispatches dynamically.
+            _name = primal(name)
+            y = getfield(primal(x), _name, $(bounds_vals...))
+            # A NoDual parent can have a differentiable field (a SimpleVector, say).
+            # Its zero partials are minted per read, so a write through the field is lost.
+            tangent(x) isa NoDual && return zero_lifted(Val(Nw), y)
+            V_i = _get_lifted_field(tangent(x), _name)
+            return _read_lifted(Val(Nw), y, V_i, x, _name, $(bounds_vals...))
+        end
+        # NDualRef keeps its partials apart, so rebuild the scalar V as lgetfield does.
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw},
+            x::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+            name::Lifted,
+            $(bounds_args...),
+        ) where {Nw,P<:FloatOrComplex}
+            v = getfield(primal(x), primal(name), $(bounds_vals...))
+            return Lifted{P,Nw}(v, _scalar_ndual(v, tangent(x).partials[]))
+        end
     end
 end
 function rrule!!(
@@ -1278,9 +1398,11 @@ is_homogeneous_and_immutable(::Any) = false
 
 # replacefield!
 
-function frule!!(::Dual{typeof(setfield!)}, value::Dual, name::Dual, x::Dual)
-    literal_name = zero_dual(Val(primal(name)))
-    return frule!!(zero_dual(lsetfield!), value, literal_name, x)
+function frule!!(
+    ::Lifted{typeof(setfield!),Nw}, value::Lifted, name::Lifted, x::Lifted
+) where {Nw}
+    literal_name = zero_lifted(Val(Nw), Val(primal(name)))
+    return frule!!(zero_lifted(Val(Nw), lsetfield!), value, literal_name, x)
 end
 function rrule!!(::CoDual{typeof(setfield!)}, value::CoDual, name::CoDual, x::CoDual)
     literal_name = uninit_fcodual(Val(primal(name)))
@@ -1289,14 +1411,14 @@ end
 
 # swapfield!
 
-frule!!(::Dual{typeof(throw)}, args::Dual...) = throw(map(primal, args)...)
+frule!!(::Lifted{typeof(throw)}, args::Lifted...) = throw(map(primal, args)...)
 function rrule!!(::CoDual{typeof(throw)}, args::CoDual...)
     throw(map(primal, args)...), _ -> (NoRData(), map(_ -> NoRData(), args)...)
 end
 
 # Only defined in v1.12+
 @static if isdefined(Core, :throw_methoderror)
-    frule!!(::Dual{typeof(Core.throw_methoderror)}, args::Dual...) = Core.throw_methoderror(
+    frule!!(::Lifted{typeof(Core.throw_methoderror)}, args::Lifted...) = Core.throw_methoderror(
         map(primal, args)...
     )
     function rrule!!(::CoDual{typeof(Core.throw_methoderror)}, args::CoDual...)
@@ -1307,7 +1429,7 @@ end
     end
 end
 
-function frule!!(::Dual{typeof(Core.throw_inexacterror)}, args::Dual...)
+function frule!!(::Lifted{typeof(Core.throw_inexacterror)}, args::Lifted...)
     Core.throw_inexacterror(map(primal, args)...)
 end
 function rrule!!(::CoDual{typeof(Core.throw_inexacterror)}, args::CoDual...)
@@ -1329,12 +1451,13 @@ end
 
 @inline tuple_pullback(dy::NoRData) = NoRData()
 
-function frule!!(f::Dual{typeof(tuple)}, args::Vararg{Any,N}) where {N}
+function frule!!(f::Lifted{typeof(tuple),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = tuple(map(primal, args)...)
-    if tangent_type(_typeof(primal_output)) == NoTangent
-        return zero_dual(primal_output)
+    if dual_type(Val(Nw), _typeof(primal_output)) === NoDual
+        return zero_lifted(Val(Nw), primal_output)
     else
-        return Dual(primal_output, tuple(map(tangent, args)...))
+        # Not `_typeof`: it sharpens `DataType` elements to `Type{X}`, which the value is not.
+        return Lifted{typeof(primal_output),Nw}(primal_output, map(tangent, args))
     end
 end
 
@@ -1351,8 +1474,10 @@ function rrule!!(f::CoDual{typeof(tuple)}, args::Vararg{Any,N}) where {N}
     end
 end
 
-function frule!!(::Dual{typeof(typeassert)}, x::Dual, type::Dual)
-    return Dual(typeassert(primal(x), primal(type)), tangent(x))
+function frule!!(
+    ::Lifted{typeof(typeassert),Nw}, x::Lifted{P,Nw}, type::Lifted
+) where {Nw,P}
+    return Lifted{P,Nw}(typeassert(primal(x), primal(type)), tangent(x))
 end
 function rrule!!(::CoDual{typeof(typeassert)}, x::CoDual, type::CoDual)
     typeassert_pullback(dy) = NoRData(), dy, NoRData()
@@ -1377,6 +1502,15 @@ function __pointers_to_pointers()
     dc_new_val = randn(3)
     dcs = (dc_1, dc_2, dc, dc_new_val)
     return cs, dcs
+end
+
+# Forward value and derivative of `f(x...)`, seeded with each `CoDual`'s tangent and zero
+# elsewhere.
+function _codual_jvp(f, x...)
+    slot(z) = z isa CoDual ? lift(primal(z), tangent(z)) : zero_lifted(Val(1), z)
+    fx = map(slot, (f, x...))
+    y = build_frule(map(primal, fx)...)(fx...)
+    return primal(y), tangent(y, 1)
 end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
@@ -1537,12 +1671,12 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, IntrinsicsWrappers.floor_llvm, 4.1),
         (false, :stability, nothing, IntrinsicsWrappers.fma_float, 5.0, 4.0, 3.0),
         (false, :stability, nothing, IntrinsicsWrappers.fma_float, 5.0f0, 4.0f0, 3.0f0),
-        (true, :stability_and_allocs, nothing, IntrinsicsWrappers.fpext, Float64, 5.0f0),
+        (false, :stability_and_allocs, nothing, IntrinsicsWrappers.fpext, Float64, 5.0f0),
         (false, :stability, nothing, IntrinsicsWrappers.fpiseq, 4.1, 4.0),
         (false, :stability, nothing, IntrinsicsWrappers.fpiseq, 4.0f1, 4.0f0),
         (false, :stability, nothing, IntrinsicsWrappers.fptosi, UInt32, 4.1),
         (false, :stability, nothing, IntrinsicsWrappers.fptoui, Int32, 4.1),
-        (true, :stability, nothing, IntrinsicsWrappers.fptrunc, Float32, 5.0),
+        (false, :stability, nothing, IntrinsicsWrappers.fptrunc, Float32, 5.0),
         (true, :stability, nothing, IntrinsicsWrappers.have_fma, Float64),
         (false, :stability, nothing, IntrinsicsWrappers.le_float, 4.1, 4.0),
         (false, :stability, nothing, IntrinsicsWrappers.le_float, 4.0f1, 4.0f0),
@@ -1709,6 +1843,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (true, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :b),
+        (false, :none, nothing, getfield, Pair(1.0, (Float64, Int)), :second),
         # Integer field lookup still merits a slightly wider bound than symbol lookup.
         (true, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0), 1),
         (false, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0, randn(5)), 1),
@@ -1752,6 +1887,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :none, _range, setfield!, MutableFoo(5.0, randn(5)), 2, randn(5)),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, false), 1, 4),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, true), 2, false),
+        (false, :none, _range, setfield!, Ref(5.0), :x, 4.0),
+        (false, :none, _range, setfield!, Ref(5.0), 1, 4.0),
+        (false, :none, _range, getfield, Ref(5.0), :x),
+        (false, :none, _range, getfield, Ref(5.0), :x, false),
+        (false, :none, _range, getfield, Ref(1.0 + 2.0im), :x),
         # swapfield! -- NEEDS IMPLEMENTING AND TESTING
         (false, :stability_and_allocs, nothing, tuple, 5.0, 4.0),
         (false, :stability_and_allocs, nothing, tuple, randn(5), 5.0),
@@ -1780,6 +1920,39 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
             push!(test_cases, (false, :stability_and_allocs, nothing, f, P(5.0), P(4.0)))
             push!(test_cases, (false, :stability_and_allocs, nothing, f, P(2.0), P(3.1)))
         end
+    end
+    # Finite differences cannot resolve NaN values or the singular derivative at zero.
+    for (x, y) in ((-1.0, NaN), (0.0, 0.0))
+        function oracle(_, f, x)
+            return isequal(_codual_jvp(f, x), (y, 0.0))
+        end
+        push!(
+            test_cases,
+            (
+                false,
+                :none,
+                (; oracle, mode=ForwardMode),
+                IntrinsicsWrappers.sqrt_llvm,
+                CoDual(x, 0.0),
+            ),
+        )
+    end
+    # A select must carry the returned operand's partials: `NaN > 1.0` is false.
+    @static if VERSION >= v"1.12.0-rc2"
+        push!(
+            test_cases,
+            (
+                false,
+                :none,
+                (
+                    oracle=(_, f, x...) -> isequal(_codual_jvp(f, x...), (NaN, 1.0)),
+                    mode=ForwardMode,
+                ),
+                IntrinsicsWrappers.max_float,
+                CoDual(NaN, 1.0),
+                CoDual(1.0, 2.0),
+            ),
+        )
     end
     return test_cases, memory
 end
