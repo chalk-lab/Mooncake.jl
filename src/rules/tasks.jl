@@ -50,16 +50,6 @@ rdata_type(::Type{TaskTangent}) = NoRData
 
 tangent(t::TaskTangent, ::NoRData) = t
 
-@inline function _get_tangent_field(t::TaskTangent, f)
-    f === :rngState0 && return NoTangent()
-    f === :rngState1 && return NoTangent()
-    f === :rngState2 && return NoTangent()
-    f === :rngState3 && return NoTangent()
-    f === :rngState4 && return NoTangent()
-    # All other Task fields (:storage, :code, :donenotify, :result, :logstate, :next,
-    # :queue, :sticky, etc.) are non-differentiable runtime infrastructure.
-    return NoTangent()
-end
 @inline function _get_fdata_field(_, t::TaskTangent, f)
     f === :rngState0 && return NoFData()
     f === :rngState1 && return NoFData()
@@ -82,11 +72,32 @@ function get_tangent_field(t::TaskTangent, f)
     return NoTangent()
 end
 
-const TaskDual = Dual{Task,TaskTangent}
+const TaskDual = Lifted{Task,<:Any,TaskTangent}
 const TaskCoDual = CoDual{Task,TaskTangent}
 
-function frule!!(::Dual{typeof(lgetfield)}, x::TaskDual, ::Dual{Val{f}}) where {f}
-    return Dual(getfield(primal(x), f), _get_tangent_field(tangent(x), f))
+# Task support is limited to RNG-state queries. Its fieldless V is width-independent.
+@foldable @inline dual_type(::Val{N}, ::Type{Task}) where {N} = TaskTangent
+
+# Task fields have no counterparts in TaskTangent, so bypass structural lifting.
+for f in (:_zero_dual_internal, :_uninit_dual_internal)
+    @eval @inline $f(::Val{N}, ::Task, ::MaybeCache) where {N} = TaskTangent()
+end
+@inline function _randn_dual_internal(
+    ::Val{N}, ::AbstractRNG, ::Task, ::MaybeCache
+) where {N}
+    return TaskTangent()
+end
+for f in (:zero_dual, :uninit_dual)
+    @eval @inline $f(::Val{N}, ::Task) where {N} = TaskTangent()
+end
+@inline randn_dual(::Val{N}, ::AbstractRNG, ::Task) where {N} = TaskTangent()
+@inline _lane_tangent(::Lifted{Task,N,TaskTangent}, ::Integer) where {N} = TaskTangent()
+@inline lift(x::Task, ẋ::TaskTangent) = Lifted{Task,1}(x, ẋ)
+@inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
+
+function frule!!(::Lifted{typeof(lgetfield),N}, x::TaskDual, ::Lifted{Val{f}}) where {N,f}
+    y = getfield(primal(x), f)
+    return Lifted{typeof(y),N}(y, NoDual())
 end
 function rrule!!(::CoDual{typeof(lgetfield)}, x::TaskCoDual, ::CoDual{Val{f}}) where {f}
     dx = x.dx
@@ -98,14 +109,15 @@ function rrule!!(::CoDual{typeof(lgetfield)}, x::TaskCoDual, ::CoDual{Val{f}}) w
     return y, mutable_lgetfield_pb!!
 end
 
-function frule!!(::Dual{typeof(getfield)}, x::TaskDual, f::Dual)
-    return Dual(getfield(primal(x), primal(f)), _get_tangent_field(tangent(x), primal(f)))
+function frule!!(::Lifted{typeof(getfield),N}, x::TaskDual, f::Lifted) where {N}
+    y = getfield(primal(x), primal(f))
+    return Lifted{typeof(y),N}(y, NoDual())
 end
 function rrule!!(::CoDual{typeof(getfield)}, x::TaskCoDual, f::CoDual)
     return rrule!!(zero_fcodual(lgetfield), x, zero_fcodual(Val(primal(f))))
 end
 
-function frule!!(::Dual{typeof(lsetfield!)}, task::TaskDual, name::Dual, val::Dual)
+function frule!!(::Lifted{typeof(lsetfield!)}, task::TaskDual, name::Lifted, val::Lifted)
     return lsetfield_frule(task, name, val)
 end
 function rrule!!(::CoDual{typeof(lsetfield!)}, task::TaskCoDual, name::CoDual, val::CoDual)
@@ -131,6 +143,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:tasks})
             Val(:rngState1),
             UInt64(5),
         ),
+        (false, :none, nothing, setfield!, Task(() -> nothing), :rngState1, UInt64(5)),
         (false, :stability, nothing, current_task),
     ]
     memory = Any[]

@@ -87,7 +87,9 @@ Rules dispatch on `Lifted{P, N}` and read a slot with `primal`, `tangent` and, f
 `tangent(slot, k)`. They build outputs with `Lifted{P, N}(primal, rep)`, which infers `V`;
 given a type `X` as its primal, it sets `P` to `Type{X}`, whatever `P` the caller wrote.
 
-Width `N == 1` is ordinary forward mode; `N >= 2` is chunked forward mode.
+Width `N == 1` is ordinary forward mode; `N >= 2` is chunked forward mode. A
+`MistyClosure`'s forward value keeps its captures in an internal `Lifted` slot, the one
+exception to unnested representations.
 """
 struct Lifted{P,N,V}
     primal::P
@@ -283,12 +285,14 @@ end
     return Base.inferencebarrier(out)
 end
 @inline _read_key(parent, name, rest...) = getfield(parent, name, rest...)
+@inline _read_key(parent::IdDict, key) = parent[key]
 # Immutable parents retain stale V, so replaced storage is rebuilt on every read.
 @inline _store_v!(parent, key, v) = nothing
 @inline function _store_v!(parent::MutableDual, key::Union{Symbol,Int}, v)
     name = key isa Int ? fieldname(typeof(getfield(parent, :fields)), key) : key
     return _setfield_tangent!(parent, name, v)
 end
+@inline _store_v!(parent::IdDict, key, v) = (parent[key]=v; nothing)
 
 @noinline function _throw_noncanonical_v(P, N, V, Vexp)
     throw(
@@ -2162,6 +2166,10 @@ end
     return (typeof(v)(inner), c)
 end
 
+# A `MistyClosure`'s V holds its captures in a `Lifted` slot.
+function _basis_seed!!(v::Lifted{P,N}, slots::NTuple{N,Int}, cursor, dict) where {P,N}
+    return Lifted{P,N}(primal(v), _basis_seed!!(tangent(v), slots, cursor, dict))
+end
 function _basis_seed!!(
     v::Union{NoDual,PointerDual,NDual,Complex{<:NDual}}, slots::NTuple, cursor, _dict
 )

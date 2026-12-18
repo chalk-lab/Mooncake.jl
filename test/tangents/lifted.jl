@@ -200,9 +200,19 @@ const NDAC_VecC64 = NDualArray{
                 @test_throws DimensionMismatch lift((memoryref(m, 2),), (memoryref(m, 1),))
             end
         end
+        push!(
+            seeds,
+            (Core.svec(1.0, 2.0), Any[1.0], Any[1.0, 1.0, 1.0]),
+            (
+                IdDict(:a => 1.0, :b => 2.0),
+                IdDict(:a => 1.0),
+                IdDict(:a => 1.0, :b => 1.0, :c => 1.0),
+            ),
+        )
         @testset for (x, short, long) in seeds, s in (short, long)
             @test_throws DimensionMismatch lift((x,), (s,))
         end
+        @test_throws DimensionMismatch lift(IdDict(:a => 1.0), IdDict(:b => 1.0))
 
         # Pointer metadata must match the slot's width and share one buffer.
         p, q = Ptr{Float64}(16), Ptr{Cvoid}(16)
@@ -347,7 +357,6 @@ const NDAC_VecC64 = NDualArray{
             @NamedTuple{a::ND{Float64,2},b::Mooncake.PossiblyUninitTangent{NDA_VecF64}}
         }
         # A fieldless differentiable type carries one tangent per lane.
-        @test dual_type(Val(2), Core.SimpleVector) === NTuple{2,Vector{Any}}
         if isdefined(Core, :BFloat16)
             @test dual_type(Val(2), Core.BFloat16) === NTuple{2,Core.BFloat16}
             # A pair of such leaves has the same V type, but entries per element, not lane.
@@ -729,7 +738,11 @@ const NDAC_VecC64 = NDualArray{
         # Headers over one storage share one seed, so they have no basis positions of their
         # own; one object reached twice is one header.
         let a = [1.0, 2.0], b = Any[1.0, 2.0]
-            shared = Any[(a, reshape(a, 1, 2)), (b, vec(reshape(b, 1, 2)))]
+            shared = Any[
+                (a, reshape(a, 1, 2)),
+                (b, vec(reshape(b, 1, 2))),
+                Core.svec(a, reshape(a, 1, 2)),
+            ]
             @static if VERSION >= v"1.11-rc4"
                 h = sizehint!([1.0, 2.0], 8)
                 # The empty `y` reaches the `Memory` first; both later headers carry.
@@ -993,8 +1006,6 @@ const NDAC_VecC64 = NDualArray{
             # self-referential primal overflows the stack there — only the cache-threading
             # path can seed one. Detect the cycle rather than listing the cases, so a new
             # cyclic table entry needs no bookkeeping here.
-            # `SimpleVector`'s V is defined beside its rules.
-            p isa Core.SimpleVector && continue
             test_lifted(Xoshiro(123456), p; cache_free=(!_self_referential(p)))
         end
 

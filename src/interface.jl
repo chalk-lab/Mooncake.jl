@@ -1127,8 +1127,7 @@ them (complex values count real then imaginary). An object reached twice counts 
 Throws an `ArgumentError` if `x` reaches one storage through two headers that both carry a
 derivative: a `reshape` or `vec`, an `Array` beside its own `Memory`, or a 1.11 `Memory`
 slice. Headers that carry none, such as empty arrays or `Any` arrays holding only integers,
-may share storage with each other and with a header that does. Headers inside a
-`Core.SimpleVector` are not checked.
+may share storage with each other and with a header that does.
 """
 function tangent_dim(x)
     _shares_headers(x) && _throw_shared_headers()
