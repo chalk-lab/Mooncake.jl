@@ -31,9 +31,9 @@
 
 # On aarch64, Julia 1.10 and 1.11 call LLVM directly in minmax, bypassing our min/max rules.
 @static if isdefined(Base.Math, :llvm_min)
-    @mooncake_overlay function Base.minmax(x::T, y::T) where {T<:Union{Float32,Float64}}
-        return min(x, y), max(x, y)
-    end
+    @mooncake_overlay Base.minmax(x::T, y::T) where {T<:Union{Float32,Float64}} = (
+        min(x, y), max(x, y)
+    )
 end
 
 # AD through Base's complex code loses axis/cut derivatives; sqrt/asin/acos/acosh error.
