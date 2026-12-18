@@ -1125,6 +1125,7 @@ __get_primals(xs) = map(x -> x isa Union{Lifted,CoDual} ? primal(x) : x, xs)
         frule=nothing,
         rrule=nothing,
         max_fd_step::Union{Nothing,Real}=nothing,
+        throws::Union{Nothing,NamedTuple}=nothing,
         chunk_size::Union{Nothing,Int}=nothing,
         skip_chunked::Bool=false,
     )
@@ -1238,6 +1239,9 @@ along the same combination of the seeds. Pass `skip_chunked=true` for inputs wit
 seeds, such as raw pointers. A `CoDual` argument pins lane `k` to `k` times its tangent.
 A ready-made `Lifted` argument needs width one, `mode=ForwardMode`, and `chunk_size=1` or
 `skip_chunked=true`.
+
+`throws` asserts instead that differentiating the call throws: its fields are the `err`,
+`msg` and `primal` keywords of [`test_rule_throws`](@ref), e.g. `(; err=ArgumentError)`.
 """
 function test_rule(
     rng::AbstractRNG,
@@ -1256,9 +1260,11 @@ function test_rule(
     rrule=nothing,
     max_fd_step::Union{Nothing,Real}=nothing,
     oracle=nothing,
+    throws::Union{Nothing,NamedTuple}=nothing,
     chunk_size::Union{Nothing,Int}=nothing,
     skip_chunked::Bool=false,
 )
+    isnothing(throws) || return test_rule_throws(rng, x...; mode, chunk_size, throws...)
     isnothing(oracle) || return @test oracle(mode, deepcopy(x)...)
     N = skip_chunked ? 1 : something(chunk_size, 8)
     # Independently seeded arguments require independent primal copies.
@@ -1512,11 +1518,21 @@ function run_derived_rule_test_cases(rng_ctor, v::Val, mode::Type{<:Mode})
     # GC.@preserve keeps backing objects alive for tests involving pointer-backed
     # types: without it, the GC may collect them mid-test.
     GC.@preserve memory @testset "$mode, $f, $(typeof(x))" for (
-        interface_only, perf_flag, _, f, x...
+        interface_only, perf_flag, options, f, x...
     ) in test_cases
 
+        opts =
+            options isa NamedTuple ? Base.structdiff(options, NamedTuple{(:lb, :ub)}) : (;)
+        get(opts, :mode, mode) === mode || continue
         test_rule(
-            rng_ctor(123), f, x...; interface_only, perf_flag, is_primitive=false, mode
+            rng_ctor(123),
+            f,
+            x...;
+            interface_only,
+            perf_flag,
+            is_primitive=false,
+            mode,
+            opts...,
         )
     end
 end
