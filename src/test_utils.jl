@@ -1215,7 +1215,7 @@ function test_rule(
             # Test that the interface is basically satisfied (checks types / memory addresses).
             @testset "Interface (1)" begin
                 test_fwd && test_frule_interface(x_ẋ...; frule)
-                test_rvs && test_rrule_interface(x_x̄...; rrule)
+                test_rvs && test_rrule_interface(_deepcopy(x_x̄)...; rrule)
             end
 
             # Test that answers are numerically correct / consistent.
@@ -1241,8 +1241,8 @@ function test_rule(
 
             # Test the performance of the rule.
             @testset "Performance" begin
-                test_fwd && test_frule_performance(perf_flag, frule, x_ẋ...)
-                test_rvs && test_rrule_performance(perf_flag, rrule, x_x̄...)
+                test_fwd && test_frule_performance(perf_flag, frule, _deepcopy(x_ẋ)...)
+                test_rvs && test_rrule_performance(perf_flag, rrule, _deepcopy(x_x̄)...)
             end
 
             # Verify that rules have been cached.
@@ -1314,17 +1314,20 @@ function test_rule_throws(
         )
     end
     primal && _test_throws(err, msg) do
-        f(x...)
+        px = _deepcopy((f, x...))
+        px[1](px[2:end]...)
     end
     if mode in [nothing, ReverseMode]
+        px = _deepcopy((f, x...))
         _test_throws(err, msg) do
-            Mooncake.value_and_gradient!!(build_rrule(f, x...), f, x...)
+            Mooncake.value_and_gradient!!(build_rrule(px...), px...)
         end
     end
     if mode in [nothing, ForwardMode]
-        duals = map(v -> randn_dual(rng, v), (f, x...))
+        px = _deepcopy((f, x...))
+        duals = map(v -> randn_dual(rng, v), px)
         _test_throws(err, msg) do
-            Mooncake.value_and_derivative!!(build_frule(f, x...), duals...)
+            Mooncake.value_and_derivative!!(build_frule(px...), duals...)
         end
     end
     return nothing
