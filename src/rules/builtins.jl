@@ -1117,13 +1117,13 @@ end
 # Core._setsuper!
 # Core._structtype
 
+@foldable @inline dual_type(::Val{N}, ::Type{Core.SimpleVector}) where {N} = Vector{Any}
 function frule!!(
-    ::Dual{typeof(Core._svec_ref)}, v::Dual{Core.SimpleVector}, _ind::Dual{Int}
-)
+    ::Lifted{typeof(Core._svec_ref),Nw}, v::Lifted{Core.SimpleVector}, _ind::Lifted{Int}
+) where {Nw}
     ind = primal(_ind)
     pv = Core._svec_ref(primal(v), ind)
-    tv = getindex(tangent(v), ind)
-    return Dual(pv, tv)
+    return Lifted{typeof(pv),Nw}(pv, tangent(v)[ind])
 end
 function rrule!!(
     f::CoDual{typeof(Core._svec_ref)}, _v::CoDual{Core.SimpleVector}, _ind::CoDual{Int}
@@ -1151,11 +1151,50 @@ function _svec_ref_rrule(f, _v, _ind, pv, tv)
     end
 end
 
-function frule!!(f::Dual{typeof(svec)}, args::Vararg{Any,N}) where {N}
+function frule!!(f::Lifted{typeof(svec),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = svec(map(primal, args)...)
     # Tangent type for `SimpleVector` is `Vector{Any}`
     dual_output = collect(Any, map(tangent, args))
-    return Dual(primal_output, dual_output)
+    return Lifted{Core.SimpleVector,Nw}(primal_output, dual_output)
+end
+
+for f in (:_zero_dual_internal, :_uninit_dual_internal)
+    @eval function $f(::Val{N}, v::Core.SimpleVector, c::MaybeCache) where {N}
+        return Any[$f(Val(N), v[i], c) for i in 1:length(v)]
+    end
+end
+function _randn_dual_internal(
+    ::Val{N}, rng::AbstractRNG, v::Core.SimpleVector, c::MaybeCache
+) where {N}
+    return Any[_randn_dual_internal(Val(N), rng, v[i], c) for i in 1:length(v)]
+end
+# The generic fieldcount-0 fallback would return `NTuple{N,Vector{Any}}`.
+for f in (:zero_dual, :uninit_dual)
+    @eval function $f(::Val{N}, v::Core.SimpleVector) where {N}
+        return Any[$f(Val(N), v[i]) for i in 1:length(v)]
+    end
+end
+function randn_dual(::Val{N}, rng::AbstractRNG, v::Core.SimpleVector) where {N}
+    return Any[randn_dual(Val(N), rng, v[i]) for i in 1:length(v)]
+end
+lift(v::Core.SimpleVector, ẋ::Vector{Any}) = lift(v, ẋ, nothing)
+function lift(v::Core.SimpleVector, ẋ::Vector{Any}, c::Union{Nothing,IdDict})
+    _check_seed_size(v, ẋ)
+    # Share a cache across elements so aliased arrays share one V.
+    d = c === nothing ? IdDict() : c
+    return Lifted{Core.SimpleVector,1}(
+        v, Any[tangent(lift(v[i], ẋ[i], d)) for i in 1:length(v)]
+    )
+end
+function _materialise_lane(
+    x::Lifted{Core.SimpleVector,N,Vector{Any}}, lane::Integer, cache::IdDict
+) where {N}
+    p = primal(x)
+    v = tangent(x)
+    return Any[
+        _materialise_lane(Lifted{typeof(p[i]),N}(p[i], v[i]), lane, cache) for
+        i in 1:length(p)
+    ]
 end
 
 function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
@@ -1174,8 +1213,8 @@ function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
 end
 
 @static if VERSION > v"1.12-"
-    function frule!!(f::Dual{typeof(Core._svec_len)}, v)
-        return zero_dual(Core._svec_len(primal(v)))
+    function frule!!(f::Lifted{typeof(Core._svec_len)}, v::Lifted)
+        return Mooncake.zero_derivative(f, v)
     end
     function rrule!!(f::CoDual{typeof(Core._svec_len)}, v)
         return zero_fcodual(Core._svec_len(primal(v))), NoPullback(f, v)
