@@ -1,3 +1,14 @@
+_bad_lanes(x::Float64) = 2x
+Mooncake.@is_primitive MinimalCtx ForwardMode Tuple{typeof(_bad_lanes),Float64}
+function Mooncake.frule!!(::Lifted{typeof(_bad_lanes),N}, x::Lifted{Float64,N}) where {N}
+    y, d = 2 * primal(x), 2 * tangent(x).partials[1]
+    return Lifted{Float64,N}(y, Mooncake.Nfwd.NDual(y, ntuple(_ -> d, Val(N))))
+end
+
+import Test: FallbackTestSet
+# `@testset` constructs its type from a description.
+FallbackTestSet(::AbstractString; kw...) = FallbackTestSet()
+
 @testset "test_utils" begin
     @testset "has_equal_data" begin
         @test !has_equal_data(5.0, 4.0)
@@ -168,5 +179,16 @@
             print_results=false,
             max_fd_step=1e-3,
         )
+    end
+    @testset "chunked check catches a rule wrong above width one" begin
+        rule(x; kw...) = TestUtils.test_rule(
+            StableRNG(123), _bad_lanes, x; mode=ForwardMode, print_results=false, kw...
+        )
+        rule(1.3; skip_chunked=true)
+        for x in (1.3, CoDual(1.3, 1.0))
+            @test_throws Test.FallbackTestSetException redirect_stdout(devnull) do
+                @testset FallbackTestSet rule(x)
+            end
+        end
     end
 end
