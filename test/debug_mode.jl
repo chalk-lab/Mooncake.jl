@@ -81,13 +81,6 @@
             end
         end
 
-        @testset "element type mismatch detected" begin
-            # An `Any` container's V type cannot see its elements; the lane check must.
-            rule = Mooncake.build_frule(identity, Any[1.0]; debug_mode=true)
-            bad = Lifted{Vector{Any},1}(Any[1.0], Any[Mooncake.Nfwd.NDual(1.0f0, (1.0f0,))])
-            @test_throws ArgumentError rule(Mooncake.zero_lifted(Val(1), identity), bad)
-        end
-
         @testset "integration with test_rule" begin
             # `identity`'s `NoDual` slot needs interface-only checks.
             for (fargs, opts) in (

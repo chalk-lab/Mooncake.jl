@@ -1252,30 +1252,34 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(applicable),Vararg}
 @zero_derivative MinimalCtx Tuple{typeof(fieldtype),Vararg}
 
-const StandardTangentType = Union{Tuple,NamedTuple,Tangent,MutableTangent,NoTangent}
 const StandardFDataType = Union{Tuple,NamedTuple,FData,MutableTangent,NoFData}
 
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual
-) where {P}
-    _name = primal(name)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name))
-    else
-        return Dual(getfield(primal(x), _name), _get_tangent_field(tangent(x), _name))
-    end
-end
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual, inbounds::Dual
-) where {P}
-    _name = primal(name)
-    _inbounds = primal(inbounds)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name, _inbounds))
-    else
-        y = getfield(primal(x), _name, _inbounds)
-        dy = _get_tangent_field(tangent(x), _name, _inbounds)
-        return Dual(y, dy)
+for bounds in ((), (:inbounds,))
+    bounds_args = [:($b::Lifted) for b in bounds]
+    bounds_vals = [:(primal($b)) for b in bounds]
+    @eval begin
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw}, x::Lifted, name::Lifted, $(bounds_args...)
+        ) where {Nw}
+            # Not via `lgetfield`: `Val(_name)` of a runtime name dispatches dynamically.
+            _name = primal(name)
+            y = getfield(primal(x), _name, $(bounds_vals...))
+            # A NoDual parent can have a differentiable field (a SimpleVector, say).
+            # Its zero partials are minted per read, so a write through the field is lost.
+            tangent(x) isa NoDual && return zero_lifted(Val(Nw), y)
+            V_i = _get_lifted_field(tangent(x), _name)
+            return _read_lifted(Val(Nw), y, V_i, x, _name, $(bounds_vals...))
+        end
+        # NDualRef keeps its partials apart, so rebuild the scalar V as lgetfield does.
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw},
+            x::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+            name::Lifted,
+            $(bounds_args...),
+        ) where {Nw,P<:FloatOrComplex}
+            v = getfield(primal(x), primal(name), $(bounds_vals...))
+            return Lifted{P,Nw}(v, _scalar_ndual(v, tangent(x).partials[]))
+        end
     end
 end
 function rrule!!(
@@ -1355,9 +1359,11 @@ is_homogeneous_and_immutable(::Any) = false
 
 # replacefield!
 
-function frule!!(::Dual{typeof(setfield!)}, value::Dual, name::Dual, x::Dual)
-    literal_name = zero_dual(Val(primal(name)))
-    return frule!!(zero_dual(lsetfield!), value, literal_name, x)
+function frule!!(
+    ::Lifted{typeof(setfield!),Nw}, value::Lifted, name::Lifted, x::Lifted
+) where {Nw}
+    literal_name = zero_lifted(Val(Nw), Val(primal(name)))
+    return frule!!(zero_lifted(Val(Nw), lsetfield!), value, literal_name, x)
 end
 function rrule!!(::CoDual{typeof(setfield!)}, value::CoDual, name::CoDual, x::CoDual)
     literal_name = uninit_fcodual(Val(primal(name)))
@@ -1789,6 +1795,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (true, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :b),
+        (false, :none, nothing, getfield, Pair(1.0, (Float64, Int)), :second),
         # Integer field lookup still merits a slightly wider bound than symbol lookup.
         (true, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0), 1),
         (false, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0, randn(5)), 1),
@@ -1832,6 +1839,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :none, _range, setfield!, MutableFoo(5.0, randn(5)), 2, randn(5)),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, false), 1, 4),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, true), 2, false),
+        (false, :none, _range, setfield!, Ref(5.0), :x, 4.0),
+        (false, :none, _range, setfield!, Ref(5.0), 1, 4.0),
+        (false, :none, _range, getfield, Ref(5.0), :x),
+        (false, :none, _range, getfield, Ref(5.0), :x, false),
+        (false, :none, _range, getfield, Ref(1.0 + 2.0im), :x),
         # swapfield! -- NEEDS IMPLEMENTING AND TESTING
         (false, :stability_and_allocs, nothing, tuple, 5.0, 4.0),
         (false, :stability_and_allocs, nothing, tuple, randn(5), 5.0),
