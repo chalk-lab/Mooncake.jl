@@ -99,8 +99,8 @@ stop_gradient(x) = x
 
 @is_primitive MinimalCtx Tuple{typeof(stop_gradient),Any}
 
-function frule!!(::Dual{typeof(stop_gradient)}, x::Dual)
-    return zero_dual(primal(x))
+function frule!!(::Lifted{typeof(stop_gradient),Nw}, x::Lifted) where {Nw}
+    return zero_lifted(Val(Nw), primal(x))
 end
 
 function rrule!!(::CoDual{typeof(stop_gradient)}, x::CoDual)
@@ -287,8 +287,11 @@ end
 
 @static if VERSION < v"1.11"
     @is_primitive MinimalCtx Tuple{typeof(copy),Dict}
-    function frule!!(::Dual{typeof(copy)}, a::Dual{<:Dict})
-        return Dual(copy(primal(a)), _copy_dict_tangent(tangent(a)))
+    function frule!!(::Lifted{typeof(copy)}, a::Lifted{<:Dict,N,<:MutableDual}) where {N}
+        new_primal = copy(primal(a))
+        return Lifted{typeof(new_primal),N}(
+            new_primal, _copy_dict_tangent(new_primal, tangent(a))
+        )
     end
     function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Dict})
         dx = tangent(a)
@@ -307,11 +310,18 @@ end
 end
 
 @zero_derivative MinimalCtx Tuple{typeof(sortperm),Vector{<:IEEEFloat}}
-@is_primitive MinimalCtx Tuple{typeof(sort),Vector{<:IEEEFloat}}
+@is_primitive MinimalCtx ReverseMode Tuple{typeof(sort),Vector{<:IEEEFloat}}
+# A union eltype has structural storage, so `sort` is derived for it in forward mode.
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(sort),Union{Vector{Float16},Vector{Float32},Vector{Float64}}
+}
 
-function frule!!(::Dual{typeof(sort)}, x::Dual{<:Vector{<:IEEEFloat}})
+function frule!!(::Lifted{typeof(sort),N}, x::Lifted{Vector{T},N,<:NDualArray}) where {N,T}
     p = sortperm(primal(x))
-    return Dual(primal(x)[p], tangent(x)[p])
+    y = primal(x)[p]
+    dy = NDualArray{T,N,1,Vector{T}}(y)
+    copyto!(getfield(dy, :partials_block), view(Nfwd._covered_block(tangent(x)), :, p))
+    return Lifted{Vector{T},N}(y, dy)
 end
 
 function rrule!!(::CoDual{typeof(sort)}, x::CoDual{<:Vector{<:IEEEFloat}})
