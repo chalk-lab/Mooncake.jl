@@ -57,7 +57,7 @@ end
     T === NoDual ||
         T === Nothing ||
         T === NoTangent ||
-        _carries_partials(T) ||
+        _has_tangent(T) ||
         return _pointer_source(NoTangent)
     source = UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), T))
     return source | UInt(isbitstype(T) && T === tangent_type(T) && sizeof(T) > 0)
@@ -122,6 +122,7 @@ end
 # other storage or another type; `nothing` tells the read site to rebuild over the current
 # primal.
 @inline function _read_lifted(::Val{N}, p::P, v) where {N,P}
+    # A stale pointer V is safe: dereferencing rules refuse a constant's `NoDual`-source V.
     p isa Ptr &&
         return v isa Union{PointerDual{N},NTuple{N,Ptr}} ? Lifted{P,N}(p, v) : nothing
     v isa dual_type(Val(N), P) || return nothing
@@ -1636,7 +1637,7 @@ end
 # A seed has no tangent buffer to point at: its lanes repeat a non-differentiable pointee's
 # address, as `uninit_tangent` does, and are null for a differentiable one.
 @inline function uninit_dual(::Val{N}, x::Ptr) where {N}
-    p = _carries_partials(typeof(x)) ? oftype(x, C_NULL) : x
+    p = _has_tangent(typeof(x)) ? oftype(x, C_NULL) : x
     return PointerDual{N}(ntuple(_ -> bitcast(Ptr{Cvoid}, p), Val(N)), NoDual)
 end
 @inline zero_dual(w::Val{N}, x::Ptr) where {N} = uninit_dual(w, x)

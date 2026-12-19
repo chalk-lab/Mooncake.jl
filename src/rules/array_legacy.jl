@@ -353,17 +353,36 @@ function _tangent_array_ptr(x::Array, dx::Array{V}) where {V}
     return bitcast(Ptr{V}, _build_tangent_ptr(dx_ptr, x, dx))
 end
 
+# Element-major lane partials have stride N, which a raw pointer cannot retain.
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_array_ptr}},
-    ::Dual{Val{Ptr{T}}},
-    ::Dual{Tuple{Val{Any}}},
-    ::Dual, # nreq
-    ::Dual, # calling convention
-    a::Dual{<:Array{T},<:Array{V}},
-) where {T,V}
+    ::Lifted{typeof(_foreigncall_),N},
+    ::Lifted{Val{:jl_array_ptr},N},
+    ::Lifted{Val{Ptr{T}},N},
+    ::Lifted{Tuple{Val{Any}},N},
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    a::Lifted{Array{T,D},N,<:NDualArray{T,N,D,Array{T,D}}},
+) where {N,T<:FloatOrComplex,D}
     y = ccall(:jl_array_ptr, Ptr{T}, (Any,), primal(a))
-    return Dual(y, _tangent_array_ptr(primal(a), tangent(a)))
+    Nfwd._check_block(tangent(a))
+    block_parent = getfield(getfield(tangent(a), :partials_block), :parent)
+    dy = N == 1 ? ccall(:jl_array_ptr, Ptr{T}, (Any,), block_parent) : Ptr{T}(C_NULL)
+    return Lifted{Ptr{T},N}(y, ntuple(_ -> dy, Val(N)))
+end
+# Element-wise arrays yield one Ptr{E}; non-differentiable ones prove their pointers cannot
+# address partials.
+function frule!!(
+    ::Lifted{typeof(_foreigncall_),N},
+    ::Lifted{Val{:jl_array_ptr},N},
+    ::Lifted{Val{Ptr{P}},N},
+    ::Lifted{Tuple{Val{Any}},N},
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    a::Lifted{<:Array,N,<:Array{E}},
+) where {P,E,N}
+    y = ccall(:jl_array_ptr, Ptr{P}, (Any,), primal(a))
+    E === NoDual && return _read_lifted(Val(N), y, Ptr{NoTangent}(C_NULL))
+    return _read_lifted(Val(N), y, ccall(:jl_array_ptr, Ptr{E}, (Any,), tangent(a)))
 end
 function rrule!!(
     ::CoDual{typeof(_foreigncall_)},
@@ -729,7 +748,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (
             true,
             :none,
-            nothing,
+            (skip_chunked=true,),
             _foreigncall_,
             Val(:jl_array_ptr),
             Val(Ptr{Float64}),
@@ -808,7 +827,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (
             false,
             :none,
-            nothing,
+            (skip_chunked=true,),
             Base._unsafe_copyto!,
             fill!(Matrix{Real}(undef, 5, 4), 1.0),
             3,
@@ -816,6 +835,8 @@ function derived_rule_test_cases(rng_ctor, ::Val{:array_legacy})
             2,
             4,
         ),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 3), 2, randn(2), 1, 2),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 1, 3), randn(1, 3)),
         (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 1, 4),
         (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 2, 1, 3),
         (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 2, 3),

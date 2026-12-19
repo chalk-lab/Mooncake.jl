@@ -199,6 +199,13 @@ end
 @inline function _arrayify_lane(x::DenseArray, V::Array, lane::Integer, ::Val{:read})
     return copyto!(similar(x), (v.partials[lane] for v in V))
 end
+@inline function _arrayify_lane(
+    p::Ptr{T}, V::PointerDual{N}, lane::Integer, ::Val
+) where {N,T}
+    dx = IntrinsicsWrappers._lane_ptrs(T, p, V)[lane]
+    N == 1 || IntrinsicsWrappers._throw_unsupported_ptr(V, T)
+    return dx
+end
 @inline function _arrayify_lane(x::SubArray, V::ImmutableDual, lane::Integer, d::Val)
     return view(_arrayify_lane(x.parent, V.fields.parent, lane, d), x.indices...)
 end
@@ -2383,6 +2390,16 @@ function derived_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloat})
 
     # nrm2
     push!(test_cases, (false, :none, nothing, BLAS.nrm2, randn(rng, P, 105)))
+    push!(
+        test_cases,
+        (
+            false,
+            :none,
+            (chunk_size=1,),
+            x -> (GC.@preserve x BLAS.nrm2(length(x), pointer(x), 1)),
+            randn(rng, P, 8),
+        ),
+    )
 
     #
     # BLAS LEVEL 3

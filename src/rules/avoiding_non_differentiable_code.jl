@@ -2,10 +2,37 @@
 # because we drop the gradient, because the tangent type of integers is NoTangent.
 # https://github.com/JuliaLang/julia/blob/9f9e989f241fad1ae03c3920c20a93d8017a5b8f/base/pointer.jl#L282
 @is_primitive MinimalCtx Tuple{typeof(Base.:(+)),Ptr,Integer}
-function frule!!(::Dual{typeof(Base.:(+))}, x::Dual{<:Ptr}, y::Dual{<:Integer})
-    # A null tangent must stay null: an offset one passes every check and segfaults.
-    dx = tangent(x)
-    return Dual(primal(x) + primal(y), dx == C_NULL ? dx : dx + primal(y))
+@inline function frule!!(
+    ::Lifted{typeof(Base.:(+)),Nw}, x::Lifted{P,Nw,PointerDual{Nw}}, y::Lifted{<:Integer}
+) where {Nw,P<:Ptr}
+    n = primal(y)
+    v = tangent(x)
+    T = eltype(P)
+    # An odd source marks partials laid out like the primal, so a byte offset carries over.
+    offset =
+        if iszero(n) ||
+            all(==(C_NULL), v.lanes) ||
+            isodd(v.source) ||
+            v.source === _pointer_source(NoDual) ||
+            v.source === _pointer_source(NoTangent)
+            n
+        elseif v.source === _pointer_source(dual_type(Val(Nw), T))
+            stride = Base.elsize(Vector{T})
+            !Base.isbitsunion(T) && stride > 0 && iszero(rem(n, stride)) || throw(
+                ArgumentError("Forward-mode pointer offsets must span whole elements.")
+            )
+            div(n, stride) * Base.elsize(Vector{dual_type(Val(Nw), T)})
+        else
+            # Re-typed and object storage have no known dual stride.
+            throw(
+                ArgumentError(
+                    "Forward-mode pointer offsets through re-typed or object storage " *
+                    "cannot locate the partials. Use reverse mode.",
+                ),
+            )
+        end
+    lanes = map(d -> d == C_NULL ? d : d + offset, v.lanes)
+    return Lifted{P,Nw}(primal(x) + n, PointerDual(lanes, v))
 end
 function rrule!!(f::CoDual{typeof(Base.:(+))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
     dx = tangent(x)
@@ -133,7 +160,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiab
             (
                 true,
                 :stability_and_allocs,
-                nothing,
+                (skip_chunked=true,),
                 +,
                 CoDual(
                     bitcast(Ptr{Float64}, pointer_from_objref(_x)),

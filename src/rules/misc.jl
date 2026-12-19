@@ -198,6 +198,17 @@ end
         end
         return NoDual()
     end
+    @inline function _get_lifted_field(
+        V::NDualArray{T,N,1,Memory{T}}, name::Union{Symbol,Int}
+    ) where {T,N}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        name === :ptr || return NoDual()
+        Nfwd._check_block(V)
+        ref = NDualMemoryRef{T,N,Memory{T}}(
+            Core.memoryrefnew(V.primal), getfield(V, :partials_block), 1
+        )
+        return _get_lifted_field(ref, :ptr_or_offset)
+    end
     # Project the whole Memory over the ref's backing, so writes through either alias.
     @inline function _get_lifted_field(
         V::Nfwd.NDualMemoryRef{T,N,M}, name::Union{Symbol,Int}
@@ -225,6 +236,12 @@ end
             end
             flat = _new_(Vector{T}, ref, (N * len,))
             return Nfwd.NDualArray{T,N,1,M}(primal_mem, PartialsBlock{T,2}(flat, (N, len)))
+        elseif name === :ptr_or_offset
+            # Element-major lane partials have stride N, which a raw pointer cannot retain.
+            N == 1 || return ntuple(_ -> Ptr{T}(C_NULL), Val(N))
+            lane_ref = Nfwd._column_ref(V)
+            # `Ptr{T}` tags the lanes with `T`, so access through a re-typed pointer refuses.
+            return (Base.bitcast(Ptr{T}, getfield(lane_ref, :ptr_or_offset)),)
         end
         return NoDual()
     end
@@ -232,12 +249,28 @@ end
         name = name isa Int ? fieldname(typeof(V), name) : name
         return name === :ref ? getfield(V, :ref) : NoDual()
     end
+    # The pointer is typed for the dual element so `unsafe_copyto!` uses its stride.
     @inline function _get_lifted_field(V::MemoryRef, name::Union{Symbol,Int})
         name = name isa Int ? fieldname(typeof(V), name) : name
         name === :mem && return getfield(V, :mem)
+        if name === :ptr_or_offset
+            E = eltype(getfield(V, :mem))
+            E === NoDual && return Ptr{NoTangent}(C_NULL)
+            return Base.bitcast(Ptr{E}, getfield(V, :ptr_or_offset))
+        end
         return NoDual()
     end
-    @inline _get_lifted_field(::Memory, ::Union{Symbol,Int}) = NoDual()
+    @inline function _get_lifted_field(V::Memory, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        name === :ptr || return NoDual()
+        return _get_lifted_field(Core.memoryrefnew(V), :ptr_or_offset)
+    end
+end
+# Above width 1 each element dual holds all N lanes, so only `PointerDual{N}`, which rules
+# read as one record, shares one pointer; other element types get null lanes.
+@inline function _read_lifted(::Val{N}, p::P, v::Ptr{E}) where {N,P<:Ptr,E}
+    dy = N == 1 || E === PointerDual{N} ? v : Ptr{E}(C_NULL)
+    return Lifted{P,N}(p, ntuple(_ -> dy, Val(N)))
 end
 # Fields of other `NDualArray` primals, such as a `CuArray`, read with no derivative.
 @inline _get_lifted_field(::Mooncake.Nfwd.NDualArray, _) = NoDual()
@@ -452,7 +485,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             +,
             CoDual(
                 bitcast(Ptr{Float64}, pointer_from_objref(_x)),

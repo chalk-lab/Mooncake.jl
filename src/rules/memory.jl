@@ -1385,6 +1385,8 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
             1,
             3,
         ),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 3), 2, randn(2), 1, 2),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 1, 3), randn(1, 3)),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x, 1), memoryref(x), 3), x),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x), memoryref(x), 3), x),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x), memoryref(x, 2), 3), x),
@@ -1420,7 +1422,20 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
+            x -> (
+                v=[(x=x, n=nothing)];
+                GC.@preserve v unsafe_load(Ptr{Float64}(pointer(v)))
+            ),
+            2.0,
+        ),
+        (
+            false,
+            :none,
+            (
+                mode=ForwardMode,
+                throws=(; err=ArgumentError, msg="values and partials are interleaved"),
+            ),
             x -> (
                 v=[(x=x, n=nothing)];
                 GC.@preserve v unsafe_load(Ptr{Float64}(pointer(v)))
@@ -1445,6 +1460,15 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
         push!(test_cases, (false, :none, nothing, push!, v, first(v)))
         push!(test_cases, (false, :none, nothing, pushfirst!, v, first(v)))
         push!(test_cases, (false, :none, nothing, insert!, v, 2, first(v)))
+    end
+    function memory_pointer_copy(m)
+        y = copy(m)
+        y[1] = m[2]
+        GC.@preserve m y unsafe_copyto!(pointer(y), pointer(m), 1)
+        return y[1]
+    end
+    for m in (Memory{Float64}([1, 2]), Memory{Tuple{Float64,Float64}}([(1, 2), (3, 4)]))
+        push!(test_cases, (false, :none, (chunk_size=1,), memory_pointer_copy, m))
     end
     for (perf, f) in (
         (:none, memoryref_across_realloc),

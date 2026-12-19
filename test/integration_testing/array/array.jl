@@ -359,9 +359,7 @@ _getter() = 5.0
                 CartesianIndices(1:2),
             ),
             (false, :none, copyto!, randn(sr(7), 3), 2, randn(sr(8), 2), 1, 2),
-            (false, :none, copyto!, randn(sr(1), ComplexF64, 3), 2, randn(sr(12), 2), 1, 2),
             (false, :none, copyto!, randn(sr(1), 3), randn(sr(2), 3)),
-            (false, :none, copyto!, randn(sr(4), ComplexF64, 1, 3), randn(sr(5), 1, 3)),
             (
                 false,
                 :none,
