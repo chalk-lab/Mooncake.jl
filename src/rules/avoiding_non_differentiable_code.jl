@@ -13,6 +13,17 @@ function rrule!!(f::CoDual{typeof(Base.:(+))}, x::CoDual{<:Ptr}, y::CoDual{<:Int
     NoPullback(f, x, y)
 end
 
+@is_primitive MinimalCtx Tuple{typeof(Base.:(-)),Ptr,Integer}
+function frule!!(::Dual{typeof(Base.:(-))}, x::Dual{<:Ptr}, y::Dual{<:Integer})
+    dx = tangent(x)
+    return Dual(primal(x) - primal(y), dx == C_NULL ? dx : dx - primal(y))
+end
+function rrule!!(f::CoDual{typeof(Base.:(-))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
+    dx = tangent(x)
+    return CoDual(primal(x) - primal(y), dx == C_NULL ? dx : dx - primal(y)),
+    NoPullback(f, x, y)
+end
+
 @zero_derivative MinimalCtx Tuple{typeof(randn),AbstractRNG,Vararg}
 @zero_derivative MinimalCtx Tuple{typeof(string),Vararg}
 @zero_derivative MinimalCtx Tuple{Type{Symbol},Vararg}
@@ -127,20 +138,15 @@ end
 function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_code})
     _x = Ref(5.0)
     _dx = Ref(4.0)
+    _ptrs = CoDual(
+        bitcast(Ptr{Float64}, pointer_from_objref(_x)),
+        bitcast(Ptr{Float64}, pointer_from_objref(_dx)),
+    )
     test_cases = vcat(
         Any[
             # Rules to avoid pointer type conversions.
-            (
-                true,
-                :stability_and_allocs,
-                nothing,
-                +,
-                CoDual(
-                    bitcast(Ptr{Float64}, pointer_from_objref(_x)),
-                    bitcast(Ptr{Float64}, pointer_from_objref(_dx)),
-                ),
-                2,
-            ),
+            (true, :stability_and_allocs, nothing, +, _ptrs, 2),
+            (true, :stability_and_allocs, nothing, -, _ptrs, 2),
             # Rules for handling Atomic read operations.
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int64}(rand(1:100))),
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int32}(rand(1:100))),
