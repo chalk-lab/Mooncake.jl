@@ -165,6 +165,24 @@ for (f, derivatives) in (
     end
 end
 
+# On aarch64, Julia 1.10 and 1.11 call LLVM directly in minmax, bypassing our min/max rules.
+@is_primitive MinimalCtx Tuple{typeof(minmax),P,P} where {P<:IEEEFloat}
+function frule!!(f::Dual{typeof(minmax)}, x::Dual{P}, y::Dual{P}) where {P<:IEEEFloat}
+    return NfwdMooncake._nfwd_primitive_frule_call(Val(1), f, x, y)
+end
+function rrule!!(::CoDual{typeof(minmax)}, x::CoDual{P}, y::CoDual{P}) where {P<:IEEEFloat}
+    a, b = primal(x), primal(y)
+    # Reuse Nfwd's scalar selectors so ties and signed zeros follow the min/max rules.
+    a_min, a_max = Nfwd._ndual_pick_min(a, b), Nfwd._ndual_pick_max(a, b)
+    function minmax_pb((dmin, dmax))
+        # If only one input is NaN, min and max both return it, so it receives dmin + dmax.
+        da = ifelse(a_min, dmin, zero(P)) + ifelse(a_max, dmax, zero(P))
+        db = ifelse(a_min, zero(P), dmin) + ifelse(a_max, zero(P), dmax)
+        return NoRData(), da, db
+    end
+    return zero_fcodual(minmax(a, b)), minmax_pb
+end
+
 # Integer-power fastmath rules share the same local derivative as scalar `pow_fast`,
 # but only the floating-point base is differentiable.
 @is_primitive MinimalCtx Tuple{
