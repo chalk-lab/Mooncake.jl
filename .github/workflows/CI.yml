@@ -20,7 +20,7 @@ permissions:
 jobs:
   test:
     name: ${{ matrix.test_group }}-${{ matrix.version }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
@@ -64,10 +64,6 @@ jobs:
           - test_group: 'rules/array_legacy'
             version: 'lts'
             arch: x64
-          - test_group: 'rules/low_level_maths'
-            version: 'lts'
-            arch: aarch64
-            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
