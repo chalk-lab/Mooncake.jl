@@ -170,7 +170,7 @@ end
             },
         ]
             @test TestUtils.is_foldable(
-                can_produce_zero_rdata_from_type, Tuple{CC.widenconst(Core.Const(P))}
+                can_produce_zero_rdata_from_type, Tuple{Core.Typeof(P)}
             )
         end
     end

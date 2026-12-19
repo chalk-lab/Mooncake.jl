@@ -53,7 +53,7 @@ end
 
 function foreignglobal_to_call(x)
     Meta.isexpr(x, :foreignglobal) || return x
-    name = __extract_foreigncall_name(only(x.args))
+    name = __extract_foreigncall_name(x.args[1])
     return Expr(:call, IntrinsicsWrappers.__cglobal, name)
 end
 
@@ -64,6 +64,8 @@ function static_parameter_to_value(x, sptypes::Vector{CC.VarState})
         typ.val
     elseif typ === Core.TypeofBottom
         Union{}
+    elseif isdefined(Base, :type_parameter)
+        Base.type_parameter(typ)
     else
         only(typ.parameters)
     end
@@ -179,7 +181,9 @@ function foreigncall_to_call(inst, sp_map::Dict{Symbol,CC.VarState})
         RT = Val(interpolate_sparams(args[2], sp_map))
         AT = (map(x -> Val(interpolate_sparams(x, sp_map)), args[3])...,)
         nreq = Val(args[4])
-        calling_convention = Val(args[5] isa QuoteNode ? args[5].value : args[5])
+        # Julia 1.14 can wrap the convention in svec(owner, call_id, convention).
+        cc = __get_arg(args[5])
+        calling_convention = Val(cc isa Core.SimpleVector ? cc[3] : cc)
         x = args[6:end]
         return Expr(:call, _foreigncall_, name, RT, AT, nreq, calling_convention, x...)
     else

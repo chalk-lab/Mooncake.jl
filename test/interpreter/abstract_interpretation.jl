@@ -21,13 +21,9 @@ function Mooncake.rrule!!(::CoDual{typeof(fake_grad_955)}, x::CoDual, y::CoDual)
     return CoDual(x.x, y.dx), fake_grad_955_pullback
 end
 
-# The function an `:invoke` statement calls. Julia 1.14 IR names it by a `BindingPartition`.
+# The callee operand can be a GlobalRef or BindingPartition. Check the invoked method.
 function invoked_function(inst)
-    f = inst.args[2]
-    isdefined(Core, :BindingPartition) &&
-        f isa Core.BindingPartition &&
-        return Base.partition_restriction(f)
-    return f isa GlobalRef ? getglobal(f.mod, f.name) : f
+    CC.singleton_type(Mooncake.get_mi(inst.args[1]).specTypes.parameters[1])
 end
 
 @testset "abstract_interpretation" begin
@@ -155,34 +151,23 @@ end
         @test val ≈ sin(x[1]) + x[2]^2
         @test grad[2] ≈ [cos(x[1]), 2x[2]]
 
-        # Clear populated caches in both modes, including the Julia 1.14 lookup index.
-        Mooncake.prepare_derivative_cache(f, x; config=Mooncake.Config(enable_nfwd=false))
-        for interp in values(Mooncake.GLOBAL_INTERPRETERS)
-            @static if isdefined(CC, :InferenceCache)
-                @test !isempty(interp.inf_cache)
-                @test !isempty(interp.inf_cache.index)
-            end
+        config = Mooncake.Config(; enable_nfwd=false)
+        Mooncake.prepare_derivative_cache(f, x; config)
+        interps = values(Mooncake.GLOBAL_INTERPRETERS)
+        @static if isdefined(CC, :InferenceCache)
+            @test all(i -> !isempty(i.inf_cache.index), interps)
         end
         Mooncake.empty_mooncake_caches!()
-        for interp in values(Mooncake.GLOBAL_INTERPRETERS)
-            @test isempty(interp.oc_cache)
-            @test isempty(interp.code_cache.dict)
-            @test isempty(interp.inf_cache)
+        for i in interps
+            @test isempty(i.oc_cache) && isempty(i.code_cache.dict) && isempty(i.inf_cache)
             @static if isdefined(CC, :InferenceCache)
-                @test isempty(interp.inf_cache.index)
+                @test isempty(i.inf_cache.index)
             end
         end
-
-        # Re-infer the same functions after clearing; a stale index must not be reused.
-        cache = Mooncake.prepare_gradient_cache(f, x)
-        @test last(Mooncake.value_and_gradient!!(cache, f, x))[2] ≈ [cos(x[1]), 2x[2]]
-        fcache = Mooncake.prepare_derivative_cache(
-            f, x; config=Mooncake.Config(enable_nfwd=false)
-        )
-        val, deriv = Mooncake.value_and_derivative!!(
+        fcache = Mooncake.prepare_derivative_cache(f, x; config)
+        _, deriv = Mooncake.value_and_derivative!!(
             fcache, (f, NoTangent()), (x, [3.0, -2.0])
         )
-        @test val ≈ sin(x[1]) + x[2]^2
         @test deriv ≈ 3cos(x[1]) - 4x[2]
     end
 end

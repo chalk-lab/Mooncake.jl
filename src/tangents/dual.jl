@@ -60,9 +60,7 @@ randn_dual(rng::AbstractRNG, x) = Dual(x, randn_tangent(rng, x))
 end
 
 function dual_type(p::Type{Type{P}}) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(p) && return Dual
-    end
+    VERSION >= v"1.14-" && Base.has_free_typevars(p) && return Dual
     return @isdefined(P) ? Dual{Type{P},NoTangent} : Dual{_typeof(p),NoTangent}
 end
 @static if isdefined(Core, :TypeEgal)
@@ -96,10 +94,9 @@ end
 
 @inline uninit_dual(x::P) where {P} = Dual(x, uninit_tangent(x))
 
-# Always sharpen the first thing if it's a type so static dispatch remains possible.
-function Dual(x::Type{P}, dx::NoTangent) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(x) && return Dual{typeof(x),NoTangent}(x, dx)
-    end
-    return Dual{@isdefined(P) ? Type{P} : typeof(x),NoTangent}(x, dx)
+# Keep type-valued primals precise for dispatch. On 1.14 even an open type can bind P.
+function sharpen_type(x::Type{P}) where {P}
+    VERSION >= v"1.14-" && Base.has_free_typevars(x) && return typeof(x)
+    return @isdefined(P) ? Type{P} : typeof(x)
 end
+Dual(x::Type, dx::NoTangent) = Dual{sharpen_type(x),NoTangent}(x, dx)

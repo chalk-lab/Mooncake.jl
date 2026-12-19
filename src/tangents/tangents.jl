@@ -375,10 +375,6 @@ tangent_type(::Type{<:IOStream}) = NoTangent
 
 tangent_type(::Type{<:Base.LibuvStream}) = NoTangent
 
-@static if isdefined(Base, :WaitEntry)
-    tangent_type(::Type{<:Base.WaitEntry}) = NoTangent
-end
-
 tangent_type(::Type{<:Base.CoreLogging.AbstractLogger}) = NoTangent
 
 tangent_type(::Type{Core.CodeInstance}) = NoTangent

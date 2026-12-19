@@ -237,19 +237,10 @@ function __infer_ir!(ir, interp::CC.AbstractInterpreter, mi::CC.MethodInstance)
         isva = false
         propagate_inbounds = true
         spec_info = CC.SpecInfo(nargs, isva, propagate_inbounds, nothing)
-        max_world = min_world = world = get_inference_world(interp)
-        # Julia 1.14 (JuliaLang/julia#61714) dropped the redundant `world` argument -- it is
-        # now always taken from `get_inference_world(interp)`, which is what we were
-        # passing anyway.
-        @static if VERSION >= v"1.14-"
-            irsv = CC.IRInterpretationState(
-                interp, spec_info, ir, mi, ir.argtypes, min_world, max_world
-            )
-        else
-            irsv = CC.IRInterpretationState(
-                interp, spec_info, ir, mi, ir.argtypes, world, min_world, max_world
-            )
-        end
+        world = get_inference_world(interp)
+        # Julia 1.14 takes the current world from interp and only needs the valid range.
+        worlds = VERSION >= v"1.14-" ? (world, world) : (world, world, world)
+        irsv = CC.IRInterpretationState(interp, spec_info, ir, mi, ir.argtypes, worlds...)
         rt = CC.ir_abstract_constant_propagation(interp, irsv)
     else
         method_info = CC.MethodInfo(true, nothing)#=propagate_inbounds=#
@@ -290,17 +281,15 @@ function optimise_ir!(ir::IRCode; show_ir=false, do_inline=true, interp=nothing)
     CC.verify_ir(ir)
     ir = __strip_coverage!(ir)
     ir = CC.compact!(ir)
-    @static if VERSION ≥ v"1.14-"
-        # 1.14 inlines the callee body that inference recorded at the call site, not the
-        # one in `interp`'s cache, so infer with `interp` to keep its primitives as calls.
-        infer_interp = isnothing(interp) ? CC.NativeInterpreter() : interp
-    elseif VERSION ≥ v"1.13-"
+    @static if VERSION ≥ v"1.13-"
         infer_interp = CC.NativeInterpreter()
     else
         # 319 -- see patch_for_319.jl for context
         infer_interp = BugPatchInterpreter()
     end
     local_interp = isnothing(interp) ? infer_interp : interp
+    # Julia 1.14 inlines the body recorded during inference, so preserve primitives there.
+    VERSION ≥ v"1.14-" && (infer_interp = local_interp)
     mi = __get_toplevel_mi_from_ir(ir, @__MODULE__)
     ir = __infer_ir!(ir, infer_interp, mi)
     if show_ir

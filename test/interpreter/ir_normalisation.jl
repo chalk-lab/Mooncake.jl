@@ -48,28 +48,23 @@
         @test call.args[1] == Mooncake._foreigncall_
     end
     @testset "foreignglobal_to_call" begin
-        foreignglobal = Expr(:foreignglobal, Expr(:tuple, QuoteNode(:jl_n_threads)))
-        call = Mooncake.foreignglobal_to_call(foreignglobal)
+        f() = cglobal(:jl_n_threads)
+        ir, _ = Mooncake.lookup_ir(CC.NativeInterpreter(), Tuple{typeof(f)})
+        call = first(stmt(Mooncake.normalise!(ir, Symbol[]).stmts))
         @test Meta.isexpr(call, :call)
         @test call.args[1] === Mooncake.IntrinsicsWrappers.__cglobal
-        @test call.args[1](call.args[2]) === cglobal(:jl_n_threads)
+        @test call.args[1](call.args[2]) === f()
     end
     @testset "static_parameter_to_value" begin
-        sptype = if applicable(CC.VarState, Core.Const(:value), false)
-            CC.VarState(Core.Const(:value), false)
-        else
-            CC.VarState(Core.Const(:value), typemin(Int), false)
+        for (typ, val) in ((Core.Const(:value), :value), (Type{Float64}, Float64))
+            state = if applicable(CC.VarState, typ, false)
+                CC.VarState(typ, false)
+            else
+                CC.VarState(typ, typemin(Int), false)
+            end
+            @test Mooncake.static_parameter_to_value(Expr(:static_parameter, 1), [state]) ==
+                Expr(:call, identity, QuoteNode(val))
         end
-        sptypes = CC.VarState[sptype]
-        @test Mooncake.static_parameter_to_value(Expr(:static_parameter, 1), sptypes) ==
-            Expr(:call, identity, QuoteNode(:value))
-        sptypes[1] = if applicable(CC.VarState, Type{Float64}, false)
-            CC.VarState(Type{Float64}, false)
-        else
-            CC.VarState(Type{Float64}, typemin(Int), false)
-        end
-        @test Mooncake.static_parameter_to_value(Expr(:static_parameter, 1), sptypes) ==
-            Expr(:call, identity, QuoteNode(Float64))
     end
     @testset "fix_up_invoke_inference!" begin
         if VERSION >= v"1.11" # Base.method_instance does not exist on 1.10.

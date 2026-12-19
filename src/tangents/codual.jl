@@ -3,19 +3,8 @@ struct CoDual{Tx,Tdx}
     dx::Tdx
 end
 
-# Always sharpen the first thing if it's a type so static dispatch remains possible.
-function CoDual(x::Type{P}, dx::NoFData) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(x) && return CoDual{typeof(x),NoFData}(x, dx)
-    end
-    return CoDual{@isdefined(P) ? Type{P} : typeof(x),NoFData}(P, dx)
-end
-
-function CoDual(x::Type{P}, dx::NoTangent) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(x) && return CoDual{typeof(x),NoTangent}(x, dx)
-    end
-    return CoDual{@isdefined(P) ? Type{P} : typeof(x),NoTangent}(P, dx)
+function CoDual(x::Type, dx::Union{NoFData,NoTangent})
+    return CoDual{sharpen_type(x),typeof(dx)}(x, dx)
 end
 
 primal(x::CoDual) = x.x
@@ -94,9 +83,7 @@ The type of the `CoDual` which contains instances of `P` and associated tangents
 end
 
 @unstable function codual_type(p::Type{Type{P}}) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(p) && return CoDual
-    end
+    VERSION >= v"1.14-" && Base.has_free_typevars(p) && return CoDual
     return @isdefined(P) ? CoDual{Type{P},NoTangent} : CoDual{_typeof(p),NoTangent}
 end
 
@@ -111,9 +98,7 @@ The type of the `CoDual` which contains instances of `P` and its fdata.
 end
 
 @unstable function fcodual_type(p::Type{Type{P}}) where {P}
-    @static if VERSION >= v"1.14-"
-        Base.has_free_typevars(p) && return CoDual
-    end
+    VERSION >= v"1.14-" && Base.has_free_typevars(p) && return CoDual
     return @isdefined(P) ? CoDual{Type{P},NoFData} : CoDual{_typeof(p),NoFData}
 end
 
