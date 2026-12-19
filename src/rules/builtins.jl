@@ -296,8 +296,15 @@ function rrule!!(f::CoDual{<:Core.IntrinsicFunction}, args...)
 end
 
 macro intrinsic(name)
+    # Only Julia 1.11 folds these, dereferencing a constant pointer at compile time;
+    # drop the barrier with 1.11 support.
+    wrapper = if name in (:atomic_pointerref, :atomic_pointerset)
+        :($name(p, x...) = Intrinsics.$name(Base.compilerbarrier(:const, p), x...))
+    else
+        :($name(x...) = Intrinsics.$name(x...))
+    end
     expr = quote
-        $name(x...) = Intrinsics.$name(x...)
+        $wrapper
         function _is_primitive(
             ::Type{MinimalCtx}, ::Type{<:Mode}, ::Type{<:Tuple{typeof($name),Vararg}}
         )
