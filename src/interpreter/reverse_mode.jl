@@ -2112,8 +2112,9 @@ function build_derived_rrule(
             sig = flatten_va_sig(sig, dri.isva, nargs)
             raw_rule = DerivedRule(sig, fwd_oc, Ref(rvs_oc), dri.isva, Val(nargs))
             rule = debug_mode ? DebugRRule(raw_rule) : raw_rule
+            # Return a copy so the cached rule never runs and never holds per-run state.
             interp.oc_cache[oc_cache_key] = rule
-            return rule
+            return _copy(rule)
         end
     catch e
         if e isa MooncakeRuleCompilationError

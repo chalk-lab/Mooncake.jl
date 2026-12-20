@@ -17,6 +17,7 @@ import ..Mooncake:
     __value_and_gradient!!,
     __verify_sig,
     _chunk_pack_tangent,
+    _copy,
     _fcache_derivative_chunked!!,
     _typeof,
     _fcache_derivative_chunked_loop!!,
