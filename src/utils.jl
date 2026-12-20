@@ -558,8 +558,8 @@ Currently, `_copy` has the following behaviours for specific types:
 - `DynamicFRule`, `DynamicDerivedRule` → construct new dynamic rules with an empty cache and the same debug mode  
 """
 
-# Generic fallback to Base.copy
-_copy(x) = copy(x)
+# An isbits value holds no mutable workspace, so sharing it is a safe copy without `copy`.
+_copy(x) = isbitstype(typeof(x)) ? x : copy(x)
 
 _copy(::Nothing) = nothing
 _copy(x::Symbol) = x
