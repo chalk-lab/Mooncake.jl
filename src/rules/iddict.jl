@@ -24,6 +24,37 @@ function randn_tangent_internal(rng::AbstractRNG, d::P, dict::MaybeCache) where 
     end
 end
 
+@inline function _lane_tangent(x::Lifted{P,N,<:IdDict}, lane::Integer) where {P<:IdDict,N}
+    return _materialise_lane(x, lane)
+end
+function _materialise_lane(
+    x::Lifted{P,N,<:IdDict}, lane::Integer, cache::IdDict
+) where {P<:IdDict,N}
+    p = primal(x)
+    haskey(cache, p) && return cache[p]
+    t = tangent_type(P)()
+    cache[p] = t
+    for (k, v) in tangent(x)
+        pk = p[k]
+        t[k] = _materialise_lane(Lifted{typeof(pk),N}(pk, v), lane, cache)
+    end
+    return t
+end
+
+function tangent_dim(t::IdDict, seen::IdDict{Any,Any})
+    haskey(seen, t) && return 0
+    seen[t] = nothing
+    return sum(v -> tangent_dim(v, seen), values(t); init=0)
+end
+function _basis_seed!!(v::IdDict, slots::NTuple{N,Int}, cursor, dict) where {N}
+    haskey(dict, v) && return dict[v]
+    dict[v] = v
+    for k in keys(v)
+        v[k] = _basis_seed!!(v[k], slots, cursor, dict)
+    end
+    return v
+end
+
 function increment_internal!!(c::IncCache, p::T, q::T) where {T<:IdDict}
     (p === q || haskey(c, p)) && return p
     c[p] = true
@@ -122,7 +153,58 @@ tangent(f::IdDict, ::NoRData) = f
 # standard built-in functionality on `IdDict`s.
 
 @is_primitive MinimalCtx Tuple{typeof(Base.rehash!),IdDict,Any}
-function frule!!(::Dual{typeof(Base.rehash!)}, d::Dual{<:IdDict}, newsz::Dual)
+
+@foldable @inline function dual_type(::Val{N}, ::Type{IdDict{K,V}}) where {N,K,V}
+    return IdDict{K,dual_type(Val(N), V)}
+end
+# The structural fallback would lift the internal hash table instead of the values.
+for f in (:_zero_dual_internal, :_uninit_dual_internal, :_randn_dual_internal)
+    rng_args = f === :_randn_dual_internal ? (:(rng::AbstractRNG),) : ()
+    rng_vals = f === :_randn_dual_internal ? (:rng,) : ()
+    @eval function $f(
+        w::Val{N}, $(rng_args...), x::IdDict{K,V}, c::MaybeCache
+    ) where {N,K,V}
+        DV = dual_type(Val(N), V)
+        haskey(c, x) && return c[x]::IdDict{K,DV}
+        out = IdDict{K,DV}()
+        c[x] = out
+        for (k, v) in x
+            out[k] = $f(w, $(rng_vals...), v, c)
+        end
+        return out
+    end
+end
+# A real cache, not NoCache, keeps aliased values shared and terminates cycles.
+for (f, internal) in
+    ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
+    @eval @inline $f(w::Val{N}, x::IdDict) where {N} = $internal(w, x, IdDict{Any,Any}())
+end
+@inline function randn_dual(w::Val{N}, rng::AbstractRNG, x::IdDict) where {N}
+    return _randn_dual_internal(w, rng, x, IdDict{Any,Any}())
+end
+@inline lift(x::IdDict, ẋ::IdDict) = lift(x, ẋ, nothing)
+@inline function _check_seed_size(x::IdDict, ẋ::IdDict)
+    length(ẋ) == length(x) && all(k -> haskey(ẋ, k), keys(x)) && return nothing
+    throw(DimensionMismatch("an `IdDict` seed must have exactly its primal's keys"))
+end
+# Register the shell before recursion to preserve aliases and terminate cycles.
+function lift(x::IdDict{K,V}, ẋ::IdDict, c::Union{Nothing,IdDict}) where {K,V}
+    _check_seed_size(x, ẋ)
+    d = c === nothing ? IdDict() : c
+    haskey(d, x) && return d[x]::Lifted{IdDict{K,V},1}
+    DV = dual_type(Val(1), V)
+    out = IdDict{K,DV}()
+    lifted = Lifted{IdDict{K,V},1}(x, out)
+    d[x] = lifted
+    for (k, v) in x
+        out[k] = tangent(lift(v, ẋ[k], d))
+    end
+    return lifted
+end
+
+function frule!!(
+    ::Lifted{typeof(Base.rehash!),Nw}, d::Lifted{<:IdDict,Nw}, newsz::Lifted
+) where {Nw}
     Base.rehash!(primal(d), primal(newsz))
     Base.rehash!(tangent(d), primal(newsz))
     return d
@@ -133,17 +215,51 @@ function rrule!!(::CoDual{typeof(Base.rehash!)}, d::CoDual{<:IdDict}, newsz::CoD
     return d, NoPullback((NoRData(), NoRData(), NoRData()))
 end
 
+# Rebuild `val`'s dual over `stored` so the primal and its dual share storage. Converting a
+# dual's element type would allocate a new primal, severing it from the stored object.
+@inline function _fwd_dual_over_stored(
+    w::Val{N}, stored::Array{E}, val::Lifted{<:Array{T},N}
+) where {N,E<:FloatOrComplex,T<:FloatOrComplex}
+    return _fwd_dual_over_stored(_storage_kind(E), _storage_kind(T), w, stored, val)
+end
+@inline function _fwd_dual_over_stored(
+    ::NumericStorage, ::NumericStorage, ::Val{N}, stored, val
+) where {N}
+    out = zero_dual(Val(N), stored)
+    copyto!(getfield(out, :partials_block), Nfwd._covered_block(tangent(val)))
+    return out
+end
+# Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
+function _fwd_dual_over_stored(::Any, ::Any, ::Val{N}, stored, val) where {N}
+    out = zero_dual(Val(N), stored)
+    lanes = ntuple(k -> tangent(val, k), Val(N))
+    for i in eachindex(stored)
+        s = stored[i]
+        out[i] = tangent(_lift_from_lanes(s, map(t -> convert(typeof(s), t[i]), lanes)))
+    end
+    return out
+end
+
 @is_primitive MinimalCtx Tuple{typeof(setindex!),IdDict,Any,Any}
-function frule!!(::Dual{typeof(setindex!)}, d::Dual{IdDict{K,V}}, val, key) where {K,V}
+function frule!!(
+    ::Lifted{typeof(setindex!),Nw},
+    d::Lifted{IdDict{K,V},Nw,IdDict{K,Vdv}},
+    val::Lifted,
+    key::Lifted,
+) where {Nw,K,V,Vdv}
     setindex!(primal(d), primal(val), primal(key))
-    # `setindex!` above stored `convert(V, val)`, so the tangent slot is `tangent_type(V)`, not
-    # `tangent_type(typeof(val))`: NoTangent slot, zero for a non-diff value, else `tangent(val)`.
-    dslot = if tangent_type(V) == NoTangent
-        NoTangent()
-    elseif tangent_type(typeof(primal(val))) == NoTangent
-        zero_tangent(primal(d)[primal(key)])
+    # The stored slot follows convert(V, val), not val's original type.
+    dslot = if Vdv == NoDual
+        NoDual()
+    elseif dual_type(Val(Nw), typeof(primal(val))) == NoDual
+        zero_dual(Val(Nw), primal(d)[primal(key)])
     else
-        tangent(val)
+        stored = primal(d)[primal(key)]
+        if stored === primal(val) || !ismutable(stored)
+            tangent(val)
+        else
+            _fwd_dual_over_stored(Val(Nw), stored, val)
+        end
     end
     setindex!(tangent(d), dslot, primal(key))
     return d
@@ -203,11 +319,14 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(get),IdDict,Any,Any}
 function frule!!(
-    ::Dual{typeof(get)}, d::Dual{IdDict{K,V}}, key::Dual, default::Dual
-) where {K,V}
-    x = get(primal(d), primal(key), primal(default))
-    dx = get(tangent(d), primal(key), tangent(default))
-    return Dual(x, dx)
+    ::Lifted{typeof(get),Nw}, d::Lifted{IdDict{K,V},Nw}, key::Lifted, default::Lifted
+) where {Nw,K,V}
+    _key = primal(key)
+    haskey(primal(d), _key) || return default
+    # Use the stored type: V may be Any, which would break downstream slot dispatch.
+    y = primal(d)[_key]
+    # A key added after the V was built has no entry yet; the read builds and stores one.
+    return _read_lifted(Val(Nw), y, get(tangent(d), _key, nothing), d, _key)
 end
 function rrule!!(
     ::CoDual{typeof(get)}, d::CoDual{IdDict{K,V}}, key::CoDual, default::CoDual
@@ -233,8 +352,11 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(getindex),IdDict,Any}
-function frule!!(::Dual{typeof(getindex)}, d::Dual{IdDict{K,V}}, key::Dual) where {K,V}
-    return Dual(getindex(primal(d), primal(key)), getindex(tangent(d), primal(key)))
+function frule!!(
+    ::Lifted{typeof(getindex),Nw}, d::Lifted{IdDict{K,V},Nw}, key::Lifted
+) where {Nw,K,V}
+    y = getindex(primal(d), primal(key))
+    return _read_lifted(Val(Nw), y, get(tangent(d), primal(key), nothing), d, primal(key))
 end
 function rrule!!(
     ::CoDual{typeof(getindex)}, d::CoDual{IdDict{K,V}}, key::CoDual
@@ -252,7 +374,9 @@ end
 
 for name in
     [:(:jl_idtable_rehash), :(:jl_eqtable_put), :(:jl_eqtable_get), :(:jl_eqtable_nextind)]
-    @eval function frule!!(::Dual{typeof(_foreigncall_)}, ::Dual{Val{$name}}, args...)
+    @eval function frule!!(
+        ::Lifted{typeof(_foreigncall_),Nw}, ::Lifted{Val{$name},Nw}, args...
+    ) where {Nw}
         return unexpected_foreigncall_error($name)
     end
     @eval function rrule!!(::CoDual{typeof(_foreigncall_)}, ::CoDual{Val{$name}}, args...)
@@ -261,8 +385,8 @@ for name in
 end
 
 @is_primitive MinimalCtx Tuple{Type{IdDict{K,V}} where {K,V}}
-function frule!!(::Dual{Type{IdDict{K,V}}}) where {K,V}
-    return Dual(IdDict{K,V}(), IdDict{K,tangent_type(V)}())
+function frule!!(::Lifted{Type{IdDict{K,V}},Nw}) where {Nw,K,V}
+    return Lifted{IdDict{K,V},Nw}(IdDict{K,V}(), IdDict{K,dual_type(Val(Nw), V)}())
 end
 function rrule!!(f::CoDual{Type{IdDict{K,V}}}) where {K,V}
     return CoDual(IdDict{K,V}(), IdDict{K,tangent_type(V)}()), NoPullback(f)
@@ -300,8 +424,18 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:iddict})
             Float32[3.0, 4.0],
             :b,
         ),
+        (
+            false,
+            :none,
+            nothing,
+            setindex!,
+            IdDict{Symbol,Vector{Union{Float32,Float64}}}(:a => [1.0, 2.0f0]),
+            [3.0, 4.0],
+            :b,
+        ),
         (false, :none, nothing, get, IdDict(true => 5.0, false => 4.0), false, 2.0),
         (false, :none, nothing, get, IdDict(true => 5.0), false, 2.0),
+        (false, :none, nothing, get, IdDict(true => 5.0), false, 2.0f0),
         # `get` returning a default (absent key) whose rdata type differs from its tangent type.
         (
             false,
@@ -315,6 +449,18 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:iddict})
         # interface_only: the non-differentiable default carries no derivative.
         (true, :none, nothing, get, IdDict{Symbol,Float64}(:a => 1.0), :b, 2),
         (false, :none, nothing, getindex, IdDict(true => 5.0, false => 4.0), true),
+        (false, :none, nothing, getindex, IdDict{Symbol,Any}(:a => 2.0), :a),
+        (false, :none, nothing, get, IdDict{Symbol,Any}(:a => 2.0), :a, 0.0),
+        (
+            false,
+            :none,
+            nothing,
+            getindex,
+            IdDict{Symbol,TestResources.TypeStableMutableStruct{Float64}}(
+                :a => TestResources.TypeStableMutableStruct{Float64}(5.0, 4.0)
+            ),
+            :a,
+        ),
         (false, :none, nothing, IdDict{Any,Any}),
     ]
     memory = Any[]

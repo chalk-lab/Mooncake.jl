@@ -559,6 +559,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (false, :none, nothing, hash, "5", UInt(3)),
         (false, :none, nothing, hash, Float64, UInt(5)),
         (false, :none, nothing, hash, Float64),
+        (
+            false,
+            :none,
+            (mode=ForwardMode,),
+            _foreigncall_,
+            Val(:jl_in_threaded_region),
+            Val{Cint}(),
+            (),
+            Val{0}(),
+            Val{:ccall}(),
+        ),
     ]
     memory = Any[_x, _dx, _a, _da, _b, _db, _c, _d]
     return test_cases, memory

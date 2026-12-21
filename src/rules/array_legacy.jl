@@ -541,13 +541,22 @@ function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Array})
     return y, copy_pullback!!
 end
 
-function _copy_dict_tangent(mt::MutableTangent)
-    t = mt.fields
+function _copy_dict_tangent(d::Dict, mt::MutableDual)
+    t = getfield(mt, :fields)
     new_fields = typeof(t)((
-        copy(t.slots), copy(t.keys), copy(t.vals), tuple_fill(NoTangent(), Val(5))...
+        _copy_dict_field_v(d.slots, t.slots),
+        _copy_dict_field_v(d.keys, t.keys),
+        _copy_dict_field_v(d.vals, t.vals),
+        tuple_fill(NoDual(), Val(5))...,
     ))
-    return MutableTangent(new_fields)
+    return MutableDual(new_fields)
 end
+# Rebind float-array V to the copied primal; shallow-copy element-wise V so
+# its elements alias the shallow-shared keys/values, matching Base.copy(::Dict).
+function _copy_dict_field_v(new_arr, v::NDualArray)
+    typeof(v)(new_arr, copy(getfield(v, :partials_block)))
+end
+_copy_dict_field_v(::Any, v::AbstractArray) = copy(v)
 
 @is_primitive MinimalCtx Tuple{typeof(fill!),Array{<:Union{UInt8,Int8}},Integer}
 function frule!!(

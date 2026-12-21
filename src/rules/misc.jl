@@ -99,8 +99,8 @@ stop_gradient(x) = x
 
 @is_primitive MinimalCtx Tuple{typeof(stop_gradient),Any}
 
-function frule!!(::Dual{typeof(stop_gradient)}, x::Dual)
-    return zero_dual(primal(x))
+function frule!!(::Lifted{typeof(stop_gradient),Nw}, x::Lifted) where {Nw}
+    return zero_lifted(Val(Nw), primal(x))
 end
 
 function rrule!!(::CoDual{typeof(stop_gradient)}, x::CoDual)
@@ -137,14 +137,29 @@ This approach is identical to the one taken by `Zygote.jl` to circumvent the sam
 lgetfield(x, ::Val{f}) where {f} = getfield(x, f)
 
 @is_primitive MinimalCtx Tuple{typeof(lgetfield),Any,Val}
-@inline function frule!!(
-    ::Dual{typeof(lgetfield)}, x::Dual{P,T}, ::Dual{Val{f}}
-) where {P,T<:StandardTangentType,f}
-    primal_field = getfield(primal(x), f)
-    if tangent_type(P) === NoTangent
-        return uninit_dual(primal_field)
-    else
-        Dual(primal_field, _get_tangent_field(tangent(x), f))
+for order in ((), (:order,))
+    order_arg = [:(::Lifted{Val{$o}}) for o in order]
+    @eval begin
+        @inline function frule!!(
+            ::Lifted{typeof(lgetfield),Nw}, x::Lifted, ::Lifted{Val{f}}, $(order_arg...)
+        ) where {Nw,f,$(order...)}
+            primal_field = getfield(primal(x), f, $(order...))
+            # A NoDual parent can have a differentiable field (e.g. DataType.parameters).
+            # Its zero partials are minted per read, so a write through the field is lost.
+            tangent(x) isa NoDual && return zero_lifted(Val(Nw), primal_field)
+            V_i = _get_lifted_field(tangent(x), f)
+            return _read_lifted(Val(Nw), primal_field, V_i, x, f, $(order...))
+        end
+        # NDualRef stores partials separately, so field reads must rebuild the scalar V.
+        @inline function frule!!(
+            ::Lifted{typeof(lgetfield),Nw},
+            x::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+            ::Lifted{<:Union{Val{:x},Val{1}}},
+            $(order_arg...),
+        ) where {Nw,P<:FloatOrComplex,$(order...)}
+            v = getfield(primal(x), :x, $(order...))
+            return Lifted{P,Nw}(v, _scalar_ndual(v, tangent(x).partials[]))
+        end
     end
 end
 
@@ -154,6 +169,18 @@ _get_tangent_field(f::Union{Tangent,MutableTangent}, name) = val(getfield(f.fiel
 function _get_tangent_field(f::Union{Tangent,MutableTangent}, name, inbounds)
     return val(getfield(f.fields, name, inbounds))
 end
+@inline _get_lifted_field(V::Union{NamedTuple,Tuple,Complex}, name) = getfield(V, name)
+# Every read refreshes a stale `ImmutableDual`, so a field the primal defines is set.
+@inline _get_lifted_field(V::ImmutableDual, name) = val(
+    getfield(getfield(V, :fields), name)
+)
+# A field defined after the `MutableDual` was built is unset; `nothing` rebuilds it at zero,
+# so a global's field written in differentiated code via another use is lost (unsupported).
+@inline function _get_lifted_field(V::MutableDual, name)
+    f = getfield(getfield(V, :fields), name)
+    return is_init(f) ? val(f) : nothing
+end
+
 # When the struct tangent is NoTangent (e.g. a non-differentiable type captured inside
 # another struct), field access also contributes no derivative.
 _get_tangent_field(::NoTangent, _) = NoTangent()
@@ -197,23 +224,7 @@ end
 # lgetfield with order argument
 #
 
-# This is largely copy + pasted from the above. Attempts were made to refactor to avoid
-# code duplication, but it wound up not being any cleaner than this copy + pasted version.
-
 @is_primitive MinimalCtx Tuple{typeof(lgetfield),Any,Val,Val}
-@inline function frule!!(
-    ::Dual{typeof(lgetfield)},
-    x::Dual{P,<:StandardTangentType},
-    ::Dual{Val{f}},
-    ::Dual{Val{order}},
-) where {P,f,order}
-    primal_field = getfield(primal(x), f, order)
-    if tangent_type(P) === NoTangent
-        return uninit_dual(primal_field)
-    else
-        return Dual(primal_field, _get_tangent_field(tangent(x), f))
-    end
-end
 @inline function rrule!!(
     ::CoDual{typeof(lgetfield)}, x::CoDual{P,F}, ::CoDual{Val{f}}, ::CoDual{Val{order}}
 ) where {P,F<:StandardFDataType,f,order}
@@ -236,9 +247,22 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(lsetfield!),Any,Any,Any}
 @inline function frule!!(
-    ::Dual{typeof(lsetfield!)}, value::Dual{P,T}, name::Dual, x::Dual
-) where {P,T<:StandardTangentType}
+    ::Lifted{typeof(lsetfield!)},
+    value::Lifted{P,N,<:Union{MutableDual,NoDual}},
+    name::Lifted,
+    x::Lifted,
+) where {P,N}
     return lsetfield_frule(value, name, x)
+end
+@inline function frule!!(
+    ::Lifted{typeof(lsetfield!),Nw},
+    value::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+    ::Lifted{<:Union{Val{:x},Val{1}}},
+    x::Lifted{P,Nw},
+) where {Nw,P<:FloatOrComplex}
+    setfield!(primal(value), :x, primal(x))
+    tangent(value).partials[] = ntuple(k -> _nfwd_dual_partial(tangent(x), k), Val(Nw))
+    return x
 end
 @inline function rrule!!(
     ::CoDual{typeof(lsetfield!)}, value::CoDual{P,F}, name::CoDual, x::CoDual
@@ -246,10 +270,25 @@ end
     return lsetfield_rrule(value, name, x)
 end
 
-function lsetfield_frule(value::Dual{P,T}, ::Dual{Val{name}}, x::Dual) where {P,T,name}
+function lsetfield_frule(
+    value::Lifted{P,N,V}, ::Lifted{Val{name}}, x::Lifted
+) where {P,N,V,name}
     setfield!(primal(value), name, primal(x))
-    T !== NoTangent && set_tangent_field!(tangent(value), name, tangent(x))
+    if V <: MutableDual
+        nm = name isa Int ? fieldname(P, name) : name
+        _setfield_tangent!(tangent(value), nm, tangent(x))
+    end
     return x
+end
+@inline _coerce_backing_field(::Type{F}, v) where {F<:PossiblyUninitTangent} = F(v)
+@inline _coerce_backing_field(::Type, v) = v
+@inline function _setfield_tangent!(tv::MutableDual, nm, vx)
+    nt = getfield(tv, :fields)
+    v_i = _coerce_backing_field(fieldtype(typeof(nt), nm), vx)
+    # setfield! does not convert, and NamedTuple is invariant: merge narrows
+    # abstract fields, so convert back to the stored NamedTuple type.
+    setfield!(tv, :fields, convert(typeof(nt), merge(nt, NamedTuple{(nm,)}((v_i,)))))
+    return nothing
 end
 
 function lsetfield_rrule(
@@ -287,8 +326,11 @@ end
 
 @static if VERSION < v"1.11"
     @is_primitive MinimalCtx Tuple{typeof(copy),Dict}
-    function frule!!(::Dual{typeof(copy)}, a::Dual{<:Dict})
-        return Dual(copy(primal(a)), _copy_dict_tangent(tangent(a)))
+    function frule!!(::Lifted{typeof(copy)}, a::Lifted{<:Dict,N,<:MutableDual}) where {N}
+        new_primal = copy(primal(a))
+        return Lifted{typeof(new_primal),N}(
+            new_primal, _copy_dict_tangent(new_primal, tangent(a))
+        )
     end
     function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Dict})
         dx = tangent(a)
@@ -307,11 +349,18 @@ end
 end
 
 @zero_derivative MinimalCtx Tuple{typeof(sortperm),Vector{<:IEEEFloat}}
-@is_primitive MinimalCtx Tuple{typeof(sort),Vector{<:IEEEFloat}}
+@is_primitive MinimalCtx ReverseMode Tuple{typeof(sort),Vector{<:IEEEFloat}}
+# A union eltype has structural storage, so `sort` is derived for it in forward mode.
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(sort),Union{Vector{Float16},Vector{Float32},Vector{Float64}}
+}
 
-function frule!!(::Dual{typeof(sort)}, x::Dual{<:Vector{<:IEEEFloat}})
+function frule!!(::Lifted{typeof(sort),N}, x::Lifted{Vector{T},N,<:NDualArray}) where {N,T}
     p = sortperm(primal(x))
-    return Dual(primal(x)[p], tangent(x)[p])
+    y = primal(x)[p]
+    dy = NDualArray{T,N,1,Vector{T}}(y)
+    copyto!(getfield(dy, :partials_block), view(Nfwd._covered_block(tangent(x)), :, p))
+    return Lifted{Vector{T},N}(y, dy)
 end
 
 function rrule!!(::CoDual{typeof(sort)}, x::CoDual{<:Vector{<:IEEEFloat}})
@@ -471,6 +520,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
         (true, :none, nothing, lgetfield, UInt8, Val(:layout)),
         (false, :none, nothing, lgetfield, UInt8, Val(:hash)),
         (false, :none, nothing, lgetfield, UInt8, Val(:flags)),
+        (false, :none, nothing, lgetfield, Ref(5.0), Val(:x)),
+        (false, :none, nothing, lgetfield, Ref(5.0), Val(1)),
     ]
 
     # Create `lgetfield` tests for each type in TestTypes for broader coverage.
