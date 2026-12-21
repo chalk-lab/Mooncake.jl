@@ -35,14 +35,13 @@ end
         Random.SamplerTrivial{Random.CloseOpen01{T}},
     } where {T<:IEEEFloat}
     function frule!!(
-        ::Dual{typeof(rand!)},
-        rng::Dual{<:Union{TaskLocalRNG,Xoshiro}},
-        x::Dual{<:XoshiroFloatView{T}},
-        sampler::Dual{<:Random.SamplerTrivial{Random.CloseOpen01{T}}},
+        ::Lifted{typeof(rand!)},
+        rng::Lifted{<:Union{TaskLocalRNG,Xoshiro}},
+        x::Lifted{<:XoshiroFloatView{T}},
+        sampler::Lifted{<:Random.SamplerTrivial{Random.CloseOpen01{T}}},
     ) where {T<:IEEEFloat}
-        px, dx = arrayify(x)
-        rand!(primal(rng), px, primal(sampler))
-        fill!(dx, zero(T))
+        rand!(primal(rng), primal(x), primal(sampler))
+        foreach(dx -> fill!(dx, zero(T)), last(arrayify(x)))
         return x
     end
     function rrule!!(
