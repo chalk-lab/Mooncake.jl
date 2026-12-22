@@ -81,19 +81,13 @@ end
 # Treat the partial tuple as one scalar dimension; its unit direction is TWP(1, 0).
 @inline tangent_dim(::TWP, ::IdDict{Any,Any}) = 1
 # Require a nonempty tuple to bind F (Aqua unbound_args); basis seeds have N >= 1.
-@inline function _basis_seed_isbits(
-    ::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, c::Int
+@inline function _basis_lifted_internal!!(
+    ::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, cursor, _
 ) where {N,F}
-    c += 1
+    c = cursor[] += 1
     hot = TWP{F}(one(F), zero(F))
     cold = TWP{F}(zero(F), zero(F))
-    return (ntuple(k -> c == slots[k] ? hot : cold, Val(N)), c)
-end
-@inline function _basis_seed!!(
-    v::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, cursor, _dict
-) where {N,F}
-    v, cursor[] = _basis_seed_isbits(v, slots, cursor[])
-    return v
+    return ntuple(k -> c == slots[k] ? hot : cold, Val(N))
 end
 
 #
