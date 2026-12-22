@@ -617,7 +617,6 @@ end
         else
             return tangent_type(P)(fields)
         end
-        return t
     end
 end
 
@@ -734,7 +733,6 @@ end
         else
             return tangent_type(P)(fields)
         end
-        return t
     end
 end
 

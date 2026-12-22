@@ -1320,10 +1320,6 @@ struct TuplePullback{N} end
     return NoRData(), ntuple(_ -> NoRData(), N)...
 end
 
-@inline tuple_pullback(dy) = NoRData(), dy...
-
-@inline tuple_pullback(dy::NoRData) = NoRData()
-
 function frule!!(f::Dual{typeof(tuple)}, args::Vararg{Any,N}) where {N}
     primal_output = tuple(map(primal, args)...)
     if tangent_type(_typeof(primal_output)) == NoTangent

@@ -60,27 +60,12 @@ tangent(t::TaskTangent, ::NoRData) = t
     # :queue, :sticky, etc.) are non-differentiable runtime infrastructure.
     return NoTangent()
 end
-@inline function _get_fdata_field(_, t::TaskTangent, f)
-    f === :rngState0 && return NoFData()
-    f === :rngState1 && return NoFData()
-    f === :rngState2 && return NoFData()
-    f === :rngState3 && return NoFData()
-    f === :rngState4 && return NoFData()
-    # All other Task fields are non-differentiable runtime infrastructure.
-    return NoFData()
-end
+# Task fields are non-differentiable: RNG state or runtime infrastructure.
+@inline _get_fdata_field(_, ::TaskTangent, f) = NoFData()
 
 @inline increment_field_rdata!(::TaskTangent, ::NoRData, ::Val) = nothing
 
-function get_tangent_field(t::TaskTangent, f)
-    f === :rngState0 && return NoTangent()
-    f === :rngState1 && return NoTangent()
-    f === :rngState2 && return NoTangent()
-    f === :rngState3 && return NoTangent()
-    f === :rngState4 && return NoTangent()
-    # All other Task fields are non-differentiable runtime infrastructure.
-    return NoTangent()
-end
+get_tangent_field(::TaskTangent, f) = NoTangent()
 
 const TaskDual = Dual{Task,TaskTangent}
 const TaskCoDual = CoDual{Task,TaskTangent}
