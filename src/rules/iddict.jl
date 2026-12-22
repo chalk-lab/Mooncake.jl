@@ -24,10 +24,7 @@ function randn_tangent_internal(rng::AbstractRNG, d::P, dict::MaybeCache) where 
     end
 end
 
-@inline function _lane_tangent(x::Lifted{P,N,<:IdDict}, lane::Integer) where {P<:IdDict,N}
-    return _materialise_lane(x, lane)
-end
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{P,N,<:IdDict}, lane::Integer, cache::IdDict
 ) where {P<:IdDict,N}
     p = primal(x)
@@ -36,7 +33,7 @@ function _materialise_lane(
     cache[p] = t
     for (k, v) in tangent(x)
         pk = p[k]
-        t[k] = _materialise_lane(Lifted{typeof(pk),N}(pk, v), lane, cache)
+        t[k] = _tangent_internal(Lifted{typeof(pk),N}(pk, v), lane, cache)
     end
     return t
 end

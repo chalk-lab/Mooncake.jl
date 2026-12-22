@@ -67,7 +67,11 @@ end
 ) where {N}
     return TaskTangent()
 end
-@inline _lane_tangent(::Lifted{Task,N,TaskTangent}, ::Integer) where {N} = TaskTangent()
+@inline function _tangent_internal(
+    x::Lifted{Task,N,TaskTangent}, ::Integer, cache
+) where {N}
+    return _register_leaf(primal(x), TaskTangent(), cache)
+end
 @inline lift(x::Task, ẋ::TaskTangent) = Lifted{Task,1}(x, ẋ)
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
 

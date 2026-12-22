@@ -281,7 +281,7 @@ By following this process—starting with a minimal set of methods and expanding
 The implementation on this page provides reverse-mode support.
 Forward support also requires `dual_type` and the representation operations described in [`TestUtils.test_lifted`](@ref).
 The generic `zero_lifted`, `uninit_lifted`, and `randn_lifted` wrappers delegate seed construction to `_zero_dual_internal`, `_uninit_dual_internal`, and `_randn_dual_internal`, respectively.
-Custom seed construction requires those methods, together with `lift` and a `_lane_tangent` method reading one lane; the cache-free `zero_dual`, `uninit_dual`, and `randn_dual` entry points fall back to them.
+Custom seed construction requires those methods, together with `lift` and a `_tangent_internal` method, which reads one lane and passes its cache to nested slots; the cache-free `zero_dual`, `uninit_dual`, and `randn_dual` entry points fall back to them.
 A `_zero_dual_internal` method for a type that owns storage must first call `_visit_storage(x, d)`, or the shared-header check in `tangent_dim` and `basis_lifted!!` cannot see that storage.
 Omitting `_visit_storage` disables the shared-header refusal for that storage; neither the implementation nor `test_lifted` detects the omission.
 If two different header objects can reach that storage, the type also needs a `_storage_id` method returning its owner, since the check otherwise matches headers by identity.

@@ -391,50 +391,76 @@ end
 
 Materialise lane `k` as a reverse-mode tangent of `primal(slot)`.
 
-Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes.
+Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes. A type with its
+own `dual_type` defines `_tangent_internal`, not a method of this function.
 """
 @inline function tangent(x::Lifted{P,N}, lane::Integer) where {P,N}
     1 <= lane <= N || throw(BoundsError(x, lane))
-    p = primal(x)
     v = tangent(x)
-    # `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from `p`.
-    if v isa NoDual
-        dual_type(Val(N), typeof(p)) === NoDual ||
-            _throw_noncanonical_nodual(Val(N), typeof(p))
-        return uninit_tangent(p)
-    end
+    # Only parts of one lane can alias, and an isbits lane or a lone leaf has none.
+    lone = isbitstype(tangent_type(P)) || v isa _LeafV
     # Dispatch on `typeof(v)`: a canonical `V` may be abstract (`Any` for `@NamedTuple{a}`).
-    t = _lane_tangent(Lifted{P,N,typeof(v)}(p, v), lane)
-    t isa _NoLaneReader && throw(MethodError(tangent, (x, lane)))
-    return t
+    y = Lifted{P,N,typeof(v)}(primal(x), v)
+    return _tangent_internal(y, lane, lone ? nothing : IdDict{Any,Any}())
 end
-# Returned, not thrown, so `tangent` reports the caller's slot rather than the retyped one.
-struct _NoLaneReader end
-_lane_tangent(::Lifted, ::Integer) = _NoLaneReader()
-@inline function _lane_tangent(
-    x::Lifted{P,N,NDual{T,N}}, lane::Integer
+@static if VERSION >= v"1.11-rc4"
+    const _LeafV = Union{NoDual,NDualArray,AbstractArray{NoDual},NDualMemoryRef}
+else
+    const _LeafV = Union{NoDual,NDualArray,AbstractArray{NoDual}}
+end
+
+"""
+    _tangent_internal(x::Lifted, k::Integer, cache)
+
+Return lane `k` of slot `x` as a `tangent_type` value, so rules can work on one direction.
+
+Call [`tangent(x, k)`](@ref tangent), which checks `k` and creates `cache`; define this
+method for a type with its own V. Pass `cache` on to nested slots, and never call
+`tangent(child, k)` there: a new cache would give aliased parts separate tangents.
+`cache` is an `IdDict`, or `nothing` when the whole lane being read is isbits; a type with
+an isbits tangent receives either.
+"""
+_tangent_internal(x::Lifted, ::Integer, cache) = _throw_no_tangent_internal(x, cache)
+@noinline function _throw_no_tangent_internal(::Lifted{P,N,V}, cache) where {P,N,V}
+    throw(
+        ArgumentError(
+            "`$P` has the forward value `$V`, so it needs a `_tangent_internal(x, k, " *
+            "cache::$(typeof(cache)))` method to read one lane.",
+        ),
+    )
+end
+# `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from the primal.
+@inline function _tangent_internal(x::Lifted{P,N,NoDual}, ::Integer, cache) where {P,N}
+    p = primal(x)
+    dual_type(Val(N), typeof(p)) === NoDual || _throw_noncanonical_nodual(Val(N), typeof(p))
+    return _register_leaf(p, uninit_tangent(p), cache)
+end
+@inline function _tangent_internal(
+    x::Lifted{P,N,NDual{T,N}}, lane::Integer, _
 ) where {P,T<:IEEEFloat,N}
     return tangent(x).partials[lane]
 end
-@inline function _lane_tangent(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
+@inline function _tangent_internal(
+    x::Lifted{P,N,<:NDualArray}, lane::Integer, ::Nothing
+) where {P,N}
     v = tangent(x)
     return copyto!(similar(getfield(v, :primal)), tangent_view(v, lane))
+end
+# A block-backed array cannot reference back into itself, so it needs no shell before its
+# lane is built, only registering: two aliased positions must share it.
+function _tangent_internal(
+    x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
+) where {P,N}
+    return _register_leaf(primal(x), _tangent_internal(x, lane, nothing), cache)
 end
 @inline function Nfwd.tangent_view(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
     return Nfwd.tangent_view(tangent(x), lane)
 end
-# A `Ref` is a mutable struct, so its reverse tangent is a
-# `MutableTangent{@NamedTuple{x::PossiblyUninitTangent{P}}}`, NOT a bare scalar.
-@inline function _lane_tangent(
-    x::Lifted{<:Base.RefValue{P},N,<:NDualRef}, lane::Integer
-) where {P<:FloatOrComplex,N}
-    return _materialise_lane(x, lane)
-end
 # `NDualMemoryRef` / `MemoryRef` / `Core.memoryref` are 1.11+; gate to avoid an
 # `UndefVarError` at precompile on 1.10.
 @static if VERSION >= v"1.11-rc4"
-    @inline function _lane_tangent(
-        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer
+    @inline function _tangent_internal(
+        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, ::Nothing
     ) where {P,N}
         # A copy into a same-length `Memory` at the same offset. Block column `j` pairs with
         # slot `o - c + j`; slots the block does not cover stay zero.
@@ -456,15 +482,9 @@ end
     # (empty arrays/vectors), so re-build a `MemoryRef` V through this guard.
     @inline _memoryref_at(mem, offset) =
         length(mem) == 0 ? Core.memoryref(mem) : Core.memoryref(mem, offset)
-    # Element-wise `MemoryRef` V: project the lane through the `.mem`, then re-`memoryref`.
-    @inline function _lane_tangent(
-        x::Lifted{P,N,V}, lane::Integer
-    ) where {P<:MemoryRef,N,V<:MemoryRef}
-        return _materialise_lane(x, lane)
-    end
 end
-@inline function _lane_tangent(
-    x::Lifted{P,N,Complex{NDual{R,N}}}, lane::Integer
+@inline function _tangent_internal(
+    x::Lifted{P,N,Complex{NDual{R,N}}}, lane::Integer, _
 ) where {P,R<:IEEEFloat,N}
     v = tangent(x)
     return Complex(real(v).partials[lane], imag(v).partials[lane])
@@ -480,40 +500,15 @@ end
     )
 end
 # Rebuild the container shape even when its elements have no forward partials.
-@inline function _lane_tangent(
-    x::Lifted{P,N,<:AbstractArray{NoDual}}, lane::Integer
+@inline function _tangent_internal(
+    x::Lifted{P,N,<:AbstractArray{NoDual}}, ::Integer, ::Nothing
 ) where {P,N}
     return uninit_tangent(primal(x))
 end
-# Element-wise container V: the same-shape array of each element's lane, mirroring reverse
-# `tangent_type(Array{T}) === Array{tangent_type(T)}`; undefined slots stay undefined.
-@inline function _lane_tangent(x::Lifted{P,N,V}, lane::Integer) where {P,N,V<:AbstractArray}
-    return _materialise_lane(x, lane)
-end
-@inline function _lane_tangent(
-    x::Lifted{P,N,PointerDual{N}}, lane::Integer
+@inline function _tangent_internal(
+    x::Lifted{P,N,PointerDual{N}}, lane::Integer, _
 ) where {P<:Ptr,N}
     return bitcast(tangent_type(P), tangent(x).lanes[lane])
-end
-@inline function _lane_tangent(x::Lifted{P,N,<:ImmutableDual}, lane::Integer) where {P,N}
-    return _materialise_lane(x, lane)
-end
-@inline function _lane_tangent(x::Lifted{P,N,<:MutableDual}, lane::Integer) where {P,N}
-    return _materialise_lane(x, lane)
-end
-@inline function _lane_tangent(x::Lifted{P,N,<:Tuple}, lane::Integer) where {P<:Tuple,N}
-    return _materialise_lane(x, lane)
-end
-# One tangent per lane: `dual_type` gives this to a fieldless `P` such as `BFloat16`. A
-# tuple of `N` such leaves has the same V type, so a tuple `P` is read element-wise.
-@inline function _lane_tangent(x::Lifted{P,N,NTuple{N,P}}, lane::Integer) where {P,N}
-    P <: Tuple && return _materialise_lane(x, lane)
-    return tangent(x)[lane]
-end
-@inline function _lane_tangent(
-    x::Lifted{<:NamedTuple,N,<:NamedTuple}, lane::Integer
-) where {N}
-    return _materialise_lane(x, lane)
 end
 
 """
@@ -540,39 +535,17 @@ end
     return x === nothing ? zero_lifted(Val(N), p) : x
 end
 
-@inline _materialise_lane(x::Lifted, lane::Integer) = _materialise_lane(
-    x, lane, IdDict{Any,Any}()
-)
-
-# Materialise reverse tangent_type(P), never a writable view. Register mutable shells
-# before recursion so cycles terminate and aliased children share one reverse tangent.
-# Only leaf Vs may fall back to the lane accessor. Diagnose unsupported aggregates here
-# instead of passing a wrong-shaped tangent to reverse arithmetic.
-@inline function _materialise_lane(x::Lifted{P,N}, lane::Integer, cache::IdDict) where {P,N}
-    t = tangent(x, lane)
-    t isa tangent_type(P) || _throw_not_a_leaf_v(P, t)
-    return _register_leaf(primal(x), t, cache)
-end
 # Registering a fresh leaf keeps two aliased leaves under one slot on one reverse tangent.
 # `t` is built first so the cache hit can be asserted to its concrete type.
-@inline function _register_leaf(p, t, cache::IdDict)
-    ismutable(p) || return t
+@inline function _register_leaf(p, t, cache)
+    (cache === nothing || !ismutable(p)) && return t
     haskey(cache, p) && return cache[p]::typeof(t)
     cache[p] = t
     return t
 end
-@noinline function _throw_not_a_leaf_v(::Type{P}, t) where {P}
-    throw(
-        ArgumentError(
-            "there is no method materialising a reverse tangent from the forward value " *
-            "of `$P`, so it fell back to the lane accessor, which gave a `$(typeof(t))` " *
-            "where the reverse tangent is `$(tangent_type(P))`. That fallback is right " *
-            "only for a leaf; an aggregate needs its own `_materialise_lane` " *
-            "rebuilding a reverse tangent from its components.",
-        ),
-    )
-end
-function _materialise_lane(
+# Register mutable shells before recursion, so cycles terminate and aliased children share
+# one reverse tangent.
+function _tangent_internal(
     x::Lifted{P,N,<:MutableDual}, lane::Integer, cache::IdDict
 ) where {P,N}
     p = primal(x)
@@ -582,114 +555,106 @@ function _materialise_lane(
     cache[p] = shell
     nt = tangent(x).fields
     field_tangents = map(keys(nt)) do name
-        return _materialise_field_lane(Val(N), P, p, name, getfield(nt, name), lane, cache)
+        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
     end
     # Coerce into the declared reverse backing `tangent_type(P)` (an abstract field is
     # stored widened, e.g. `a::Any`, matching reverse mode).
     shell.fields = fieldtype(Tt, :fields)(field_tangents)
     return shell
 end
-function _materialise_lane(
-    x::Lifted{P,N,<:ImmutableDual}, lane::Integer, cache::IdDict
-) where {P,N}
+function _tangent_internal(x::Lifted{P,N,<:ImmutableDual}, lane::Integer, cache) where {P,N}
     nt = tangent(x).fields
     p = primal(x)
     field_tangents = map(keys(nt)) do name
-        return _materialise_field_lane(Val(N), P, p, name, getfield(nt, name), lane, cache)
+        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
     end
     return Tangent(fieldtype(tangent_type(P), :fields)(field_tangents))
 end
-# Restrict element-wise materialisation to tuple primals. Child slots take the held
-# value's type, as at `_materialise_field_lane`.
-function _materialise_lane(
-    x::Lifted{P,N,<:Tuple}, lane::Integer, cache::IdDict
-) where {P<:Tuple,N}
+# Child slots take the held value's type, as at `_tangent_internal_field`.
+function _tangent_internal(x::Lifted{P,N,<:Tuple}, lane::Integer, cache) where {P,N}
     p = primal(x)
     v = tangent(x)
+    # One tangent per lane: `dual_type` gives this to a fieldless `P` such as `BFloat16`.
+    if !(P <: Tuple)
+        v isa NTuple{N,P} || _throw_no_tangent_internal(x, cache)
+        return _register_leaf(p, v[lane], cache)
+    end
     return ntuple(length(v)) do i
         pe = p[i]
-        return _materialise_lane(_lane_child(Val(N), pe, v[i]), lane, cache)
+        return _tangent_internal(_lane_child(Val(N), pe, v[i]), lane, cache)
     end
 end
-function _materialise_lane(
-    x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache::IdDict
-) where {P,N}
+function _tangent_internal(x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache) where {P,N}
     p = primal(x)
     v = tangent(x)
     names = keys(v)
     return NamedTuple{names}(
         map(names) do name
             pf = getfield(p, name)
-            return _materialise_lane(
+            return _tangent_internal(
                 _lane_child(Val(N), pf, getfield(v, name)), lane, cache
             )
         end,
     )
 end
-# A block-backed array IS a leaf: it cannot reference back into itself, so it needs no
-# shell. It does need registering, being storage two aliased positions must share.
-function _materialise_lane(
-    x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
-) where {P,N}
-    _register_leaf(primal(x), tangent(x, lane), cache)
-end
 @static if VERSION >= v"1.11-rc4"
-    # ... except that reverse derives an `Array`'s tangent from its `Memory`'s, and a 1.11
+    # Reverse derives an `Array`'s tangent from its `Memory`'s, and a 1.11
     # `reshape`'s slice `Memory` from its owner's, so headers over one owner share its lane.
-    function _materialise_lane(
+    function _tangent_internal(
         x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
     ) where {P<:Union{Array,Memory},N}
         p = primal(x)
         haskey(cache, p) && return cache[p]::tangent_type(P)
         E = eltype(P)
         mem = _storage_id(p isa Array ? getfield(p, :ref).mem : p)::Memory{E}
-        p === mem && return _register_leaf(p, tangent(x, lane), cache)
+        p === mem && return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
         buf = getfield(getfield(getfield(tangent(x), :partials_block), :parent), :ref).mem
         # Only a `_window_block` into the owner's `N`-scaled block has one to tie.
         len = N * length(mem)
-        length(buf) == len || return _register_leaf(p, tangent(x, lane), cache)
+        length(buf) == len ||
+            return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
         block = Nfwd.PartialsBlock{E,2}(
             Base.wrap(Array, memoryref(buf), (len,))::Vector{E}, (N, length(mem))
         )
         memv = NDualArray{E,N,1,Memory{E}}(mem, block)
-        tmem = _materialise_lane(Lifted{Memory{E},N}(mem, memv), lane, cache)
+        tmem = _tangent_internal(Lifted{Memory{E},N}(mem, memv), lane, cache)
         t = _structural_dual_shell(p, tmem)::tangent_type(P)
         cache[p] = t
         return t
     end
 
     # The `MemoryRef` half: read through its `Memory` when the block spans it all.
-    function _materialise_lane(
+    function _tangent_internal(
         x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, cache::IdDict
     ) where {P<:MemoryRef,N}
         p = primal(x)
         v = tangent(x)
         off = Core.memoryrefoffset(p)
         (getfield(v, :ncols) == length(p.mem) && getfield(v, :col) == off) ||
-            return tangent(x, lane)
+            return _tangent_internal(x, lane, nothing)
         memv = NDualArray{eltype(P),N,1,typeof(p.mem)}(p.mem, Nfwd._reconstruct_block(v))
-        mem = _materialise_lane(Lifted{typeof(p.mem),N}(p.mem, memv), lane, cache)
+        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, memv), lane, cache)
         return _memoryref_at(mem, off)
     end
 end
 @static if VERSION >= v"1.11-rc4"
     # Thread the cache, so the ref's `Memory` shares a lane with other headers over it.
-    function _materialise_lane(
+    function _tangent_internal(
         x::Lifted{P,N,V}, lane::Integer, cache::IdDict
     ) where {P<:MemoryRef,N,V<:MemoryRef}
         p = primal(x)
-        mem = _materialise_lane(Lifted{typeof(p.mem),N}(p.mem, tangent(x).mem), lane, cache)
+        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, tangent(x).mem), lane, cache)
         return _memoryref_at(mem, Core.memoryrefoffset(p))
     end
 end
 # All-`NoDual` arrays too: registering each header as a leaf splits a `reshape` that reverse
 # and cached `lift` give one storage.
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{P,N,V}, lane::Integer, cache::IdDict
 ) where {P,N,V<:AbstractArray}
-    return _materialise_lane_elementwise(x, lane, cache)
+    return _tangent_internal_elementwise(x, lane, cache)
 end
-function _materialise_lane_elementwise(
+function _tangent_internal_elementwise(
     x::Lifted{P,N}, lane::Integer, cache::IdDict
 ) where {P,N}
     p = primal(x)
@@ -717,7 +682,7 @@ function _materialise_lane_elementwise(
     tangent_type(eltype(P)) === NoTangent && return t
     # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
     _map_if_assigned!(
-        (pe, ve) -> _materialise_lane(_lane_child(Val(N), pe, ve), lane, cache),
+        (pe, ve) -> _tangent_internal(_lane_child(Val(N), pe, ve), lane, cache),
         t,
         p,
         tangent(x),
@@ -727,7 +692,7 @@ end
 # `Ref{P<:FloatOrComplex}` (V `NDualRef`): build the `MutableTangent` reverse mode gives it
 # (a `Ref` is a mutable struct, registered in the alias cache before returning). Its `:x`
 # field is non-always-init, so reverse wraps it in `PossiblyUninitTangent`.
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{<:Base.RefValue{P},N,<:NDualRef}, lane::Integer, cache::IdDict
 ) where {P<:FloatOrComplex,N}
     p = primal(x)
@@ -743,20 +708,20 @@ end
 # Undefined primal fields produce uninitialised reverse PUTs. Child slots use the held
 # value's concrete type: a declared Any would break struct lookup or treat a tuple as lanes.
 # Rt remains the declared reverse backing type, which admits the concrete result.
-@inline _materialise_field_lane(
-    ::Val{N}, ::Type{P}, p, name, vfield, lane, cache::IdDict
+@inline _tangent_internal_field(
+    ::Val{N}, ::Type{P}, p, name, vfield, lane, cache
 ) where {N,P} =
     let pf = getfield(p, name)
-        _materialise_lane(_lane_child(Val(N), pf, vfield), lane, cache)
+        _tangent_internal(_lane_child(Val(N), pf, vfield), lane, cache)
     end
-@inline function _materialise_field_lane(
-    ::Val{N}, ::Type{P}, p, name, vfield::PossiblyUninitTangent, lane, cache::IdDict
+@inline function _tangent_internal_field(
+    ::Val{N}, ::Type{P}, p, name, vfield::PossiblyUninitTangent, lane, cache
 ) where {N,P}
     Rt = tangent_type(fieldtype(P, name))
     (is_init(vfield) && isdefined(p, name)) || return PossiblyUninitTangent{Rt}()
     pf = getfield(p, name)
     return PossiblyUninitTangent{Rt}(
-        _materialise_lane(_lane_child(Val(N), pf, val(vfield)), lane, cache)
+        _tangent_internal(_lane_child(Val(N), pf, val(vfield)), lane, cache)
     )
 end
 

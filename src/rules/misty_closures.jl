@@ -1,4 +1,4 @@
-# Caches the width-1 rule that `_materialise_lane` needs for a width-N closure.
+# Caches the width-1 rule that `_tangent_internal` needs for a width-N closure.
 struct MistyClosureFRule{R}
     rule::R
     lane_rule::Base.RefValue{Any}
@@ -99,17 +99,12 @@ function lift(x::MistyClosure, ẋ::MistyClosureTangent, c::Union{Nothing,IdDict
     )
 end
 
-@inline function _lane_tangent(
-    x::Lifted{P,N,MistyClosureTangent}, lane::Integer
-) where {P<:MistyClosure,N}
-    return _materialise_lane(x, lane)
-end
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{P,N,MistyClosureTangent}, lane::Integer, cache::IdDict
 ) where {P<:MistyClosure,N}
     v = tangent(x)
     return MistyClosureTangent(
-        _materialise_lane(v.captures_tangent, lane, cache),
+        _tangent_internal(v.captures_tangent, lane, cache),
         N == 1 ? v.dual_callable : _mc_lane_rule(primal(x), v.dual_callable),
     )
 end
