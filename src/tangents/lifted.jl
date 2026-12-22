@@ -1029,7 +1029,9 @@ let doc = """
     Return the width-`N` representation `dual_type(Val(N), typeof(x))` of `x`, with zero,
     unspecified or `randn(rng)` partials in fresh storage. No cache is threaded, so parts of
     `x` that alias get separate partials, and a self-referential `x` is unsupported; use
-    [`zero_lifted`](@ref) and its siblings for those.
+    [`zero_lifted`](@ref) and its siblings for those. A type with its own `dual_type` need
+    not extend these: they call its `_zero_dual_internal`, `_uninit_dual_internal` or
+    `_randn_dual_internal` method with a fresh cache.
     """
     for f in (:zero_dual, :uninit_dual)
         @eval @doc $doc $f(::Val, x)
@@ -1732,10 +1734,10 @@ function _seed_field_expr(N, P, i, callexpr)
 end
 
 # Coerce into the declared backing NamedTuple, so `typeof(seed) === dual_type(Val(N), P)`.
-for (f, helper) in (
-    (:zero_dual, :_zero_dual_zero_field),
-    (:uninit_dual, :_uninit_dual_zero_field),
-    (:randn_dual, :_randn_dual_zero_field),
+for (f, internal, helper) in (
+    (:zero_dual, :_zero_dual_internal, :_zero_dual_zero_field),
+    (:uninit_dual, :_uninit_dual_internal, :_uninit_dual_zero_field),
+    (:randn_dual, :_randn_dual_internal, :_randn_dual_zero_field),
 )
     rng_args = f === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = f === :randn_dual ? (:rng,) : ()
@@ -1747,15 +1749,21 @@ for (f, helper) in (
         ::StructuralStorage, ::Val{N}, $(rng_args...), x::P
     ) where {N,P}
         isconcretetype(P) || return :(error($("$($f): P=$P is not concrete")))
+        # A V of the type's own is built by its cached method; an isbits one shares nothing.
+        custom = :($($internal)(
+            Val($N),
+            $($(QuoteNode(rng_vals))...),
+            x,
+            isbitstype(V) ? NoCache() : IdDict{Any,Any}(),
+        ))
         # NoDual has no backing to seed. Resolve dual_type at the call world.
         if fieldcount(P) == 0
-            return :(
-                if dual_type(Val($N), typeof(x)) === NoDual
-                    NoDual()
-                else
-                    $($(QuoteNode(helper)))(Val($N), $($(QuoteNode(rng_vals))...), x)
-                end
-            )
+            return quote
+                V = dual_type(Val($N), typeof(x))
+                V === NoDual && return NoDual()
+                V === NTuple{$N,tangent_type(typeof(x))} || return $custom
+                $($(QuoteNode(helper)))(Val($N), $($(QuoteNode(rng_vals))...), x)
+            end
         end
         seeds = map(1:fieldcount(P)) do i
             nm = QuoteNode(fieldnames(P)[i])
@@ -1767,22 +1775,17 @@ for (f, helper) in (
             )
         end
         wrapper = ismutabletype(P) ? :MutableDual : :ImmutableDual
-        msg =
-            "$($f): $P declares a `dual_type` that is not the structural lift, so this fallback " *
-            "cannot seed it. A type with its own V needs BOTH seed entry points: define " *
-            "`zero_dual`/`uninit_dual`/`randn_dual` for it alongside its `_*_dual_internal` " *
-            "overloads."
         return quote
             V = dual_type(Val($N), typeof(x))
             V === NoDual && return NoDual()
-            V <: $wrapper || error($msg)
+            V <: $wrapper || return $custom
             $wrapper(fieldtype(V, 1)(($(seeds...),)))
         end
     end
 end
 
 # Cache-aware seeds register mutable shells before recursion to preserve cycles and aliases.
-# Custom Vs need BOTH cache-free and cache-threading factories; direct callers use the former.
+# A type with its own V extends these; the cache-free factories fall back to them.
 @static if VERSION >= v"1.11-rc4"
     # Window the backing Memory's cached block so Array/Memory aliases share partials.
     @inline function _derived_array_dual(
@@ -1878,10 +1881,14 @@ for (factory, internal) in (
         @generated function $internal(
             ::StructuralStorage, w::Val{N}, $(rng_args...), x::P, d::MaybeCache
         ) where {N,P}
-            # `fieldcount(P) == 0` is world-independent (gen-time); the
-            # `dual_type(...) === NoDual` test goes in the returned expression, not the body.
-            fieldcount(P) == 0 &&
-                return :($$(QuoteNode(factory))(w, $($(QuoteNode(rng_vals))...), x))
+            msg = "`$P` has its own `dual_type`, so it needs a `$($internal)` method."
+            # `fieldcount(P) == 0` is world-independent (gen-time); tests on `dual_type`
+            # go in the returned expression, not the body.
+            fieldcount(P) == 0 && return quote
+                V = dual_type(Val(N), P)
+                V === NoDual || V === NTuple{N,tangent_type(P)} || error($msg)
+                $$(QuoteNode(factory))(w, $($(QuoteNode(rng_vals))...), x)
+            end
             seeds = map(1:fieldcount(P)) do i
                 nm = QuoteNode(fieldnames(P)[i])
                 _seed_field_expr(
@@ -1897,6 +1904,7 @@ for (factory, internal) in (
                 return quote
                     V = dual_type(Val(N), P)
                     V === NoDual && return NoDual()
+                    V <: MutableDual || error($msg)
                     backing = fieldtype(V, 1)
                     haskey(d, x) && return d[x]::MutableDual{backing}
                     shell = MutableDual{backing}()
@@ -1908,6 +1916,7 @@ for (factory, internal) in (
                 return quote
                     V = dual_type(Val(N), P)
                     V === NoDual && return NoDual()
+                    V <: ImmutableDual || error($msg)
                     ImmutableDual(fieldtype(V, 1)(($(seeds...),)))
                 end
             end
@@ -1970,10 +1979,12 @@ for (factory, internal) in (
                 map(xi -> $internal(w, $(rng_vals...), xi, d), values(x))
             )
         end
-        # `Complex` has fields but a non-structural V, and holds no storage to share.
-        $internal(w::Val{N}, $(rng_args...), z::Complex, ::MaybeCache) where {N} = $factory(
-            w, $(rng_vals...), z
-        )
+        # These have a non-structural V and hold no storage to share.
+        @inline function $internal(
+            w::Val{N}, $(rng_args...), x::Union{FloatOrComplex,Ptr}, ::MaybeCache
+        ) where {N}
+            return $factory(w, $(rng_vals...), x)
+        end
     end
     # Register before filling: nested containers may alias or cycle. Thread the same
     # cache through children, unlike the deliberately cache-free factories, `Memory`

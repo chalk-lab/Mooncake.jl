@@ -67,17 +67,15 @@ end
     return NTuple{N,TwicePrecision{P}}
 end
 
-# Override both cached and cache-free factories: generic struct lifting would attempt
-# the unsupported TWP constructor conversion `Float64(::NDual)`.
-for (f, g) in ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
-    @eval @inline $f(::Val{N}, x::TWP) where {N} = ntuple(_ -> zero(typeof(x)), Val(N))
-    @eval @inline $g(v::Val, x::TWP, ::MaybeCache) = $f(v, x)
+for f in (:_zero_dual_internal, :_uninit_dual_internal)
+    @eval @inline function $f(::Val{N}, x::TWP, ::MaybeCache) where {N}
+        return ntuple(_ -> zero(typeof(x)), Val(N))
+    end
 end
-@inline function randn_dual(::Val{N}, rng::AbstractRNG, ::TWP{F}) where {N,F}
+@inline function _randn_dual_internal(
+    ::Val{N}, rng::AbstractRNG, ::TWP{F}, ::MaybeCache
+) where {N,F}
     return ntuple(_ -> TWP{F}(randn(rng, F), randn(rng, F)), Val(N))
-end
-@inline function _randn_dual_internal(v::Val, rng::AbstractRNG, x::TWP, ::MaybeCache)
-    return randn_dual(v, rng, x)
 end
 @inline lift(x::TWP{F}, ẋ::TWP{F}) where {F} = Lifted{TWP{F},1}(x, (ẋ,))
 # Treat the partial tuple as one scalar dimension; its unit direction is TWP(1, 0).
