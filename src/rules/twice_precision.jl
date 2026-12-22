@@ -77,7 +77,7 @@ end
 ) where {N,F}
     return ntuple(_ -> TWP{F}(randn(rng, F), randn(rng, F)), Val(N))
 end
-@inline lift(x::TWP{F}, ẋ::TWP{F}) where {F} = Lifted{TWP{F},1}(x, (ẋ,))
+@inline _lift_internal(x::TWP{F}, ẋ::TWP{F}, _) where {F} = Lifted{TWP{F},1}(x, (ẋ,))
 # Treat the partial tuple as one scalar dimension; its unit direction is TWP(1, 0).
 @inline tangent_dim(::TWP, ::IdDict{Any,Any}) = 1
 # Require a nonempty tuple to bind F (Aqua unbound_args); basis seeds have N >= 1.

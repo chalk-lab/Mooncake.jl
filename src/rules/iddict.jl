@@ -171,22 +171,20 @@ for f in (:_zero_dual_internal, :_uninit_dual_internal, :_randn_dual_internal)
         return out
     end
 end
-@inline lift(x::IdDict, ẋ::IdDict) = lift(x, ẋ, nothing)
 @inline function _check_seed_size(x::IdDict, ẋ::IdDict)
     length(ẋ) == length(x) && all(k -> haskey(ẋ, k), keys(x)) && return nothing
     throw(DimensionMismatch("an `IdDict` seed must have exactly its primal's keys"))
 end
 # Register the shell before recursion to preserve aliases and terminate cycles.
-function lift(x::IdDict{K,V}, ẋ::IdDict, c::Union{Nothing,IdDict}) where {K,V}
+function _lift_internal(x::IdDict{K,V}, ẋ::IdDict, d::IdDict) where {K,V}
     _check_seed_size(x, ẋ)
-    d = c === nothing ? IdDict() : c
     haskey(d, x) && return d[x]::Lifted{IdDict{K,V},1}
     DV = dual_type(Val(1), V)
     out = IdDict{K,DV}()
     lifted = Lifted{IdDict{K,V},1}(x, out)
     d[x] = lifted
     for (k, v) in x
-        out[k] = tangent(lift(v, ẋ[k], d))
+        out[k] = tangent(_lift_internal(v, ẋ[k], d))
     end
     return lifted
 end

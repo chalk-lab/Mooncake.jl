@@ -72,7 +72,7 @@ end
 ) where {N}
     return _register_leaf(primal(x), TaskTangent(), cache)
 end
-@inline lift(x::Task, ẋ::TaskTangent) = Lifted{Task,1}(x, ẋ)
+@inline _lift_internal(x::Task, ẋ::TaskTangent, _) = Lifted{Task,1}(x, ẋ)
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
 
 function frule!!(::Lifted{typeof(lgetfield),N}, x::TaskDual, ::Lifted{Val{f}}) where {N,f}
