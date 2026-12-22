@@ -1291,13 +1291,10 @@ end
 function randn_dual(::Val{N}, rng::AbstractRNG, v::Core.SimpleVector) where {N}
     return Any[randn_dual(Val(N), rng, v[i]) for i in 1:length(v)]
 end
-lift(v::Core.SimpleVector, ẋ::Vector{Any}) = lift(v, ẋ, nothing)
-function lift(v::Core.SimpleVector, ẋ::Vector{Any}, c::Union{Nothing,IdDict})
+function _lift_internal(v::Core.SimpleVector, ẋ::Vector{Any}, c::IdDict)
     _check_seed_size(v, ẋ)
-    # Share a cache across elements so aliased arrays share one V.
-    d = c === nothing ? IdDict() : c
     return Lifted{Core.SimpleVector,1}(
-        v, Any[tangent(lift(v[i], ẋ[i], d)) for i in 1:length(v)]
+        v, Any[tangent(_lift_internal(v[i], ẋ[i], c)) for i in 1:length(v)]
     )
 end
 function _tangent_internal(

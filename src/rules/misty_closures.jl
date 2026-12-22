@@ -88,12 +88,11 @@ tangent_type(::Type{<:MistyClosure}) = MistyClosureTangent
 
 @foldable @inline dual_type(::Val{N}, ::Type{<:MistyClosure}) where {N} =
     MistyClosureTangent
-lift(x::MistyClosure, ẋ::MistyClosureTangent) = lift(x, ẋ, nothing)
 # Captures lift through the caller's cache, so fwds_oc and pb_oc share each mutable
 # capture's partials. The captures tuple is no key: closures with equal isbits captures
 # would collide.
-function lift(x::MistyClosure, ẋ::MistyClosureTangent, c::Union{Nothing,IdDict})
-    lifted_captures = lift(x.oc.captures, ẋ.captures_tangent, c)
+function _lift_internal(x::MistyClosure, ẋ::MistyClosureTangent, c::IdDict)
+    lifted_captures = _lift_internal(x.oc.captures, ẋ.captures_tangent, c)
     return Lifted{typeof(x),1,MistyClosureTangent}(
         x, MistyClosureTangent(lifted_captures, ẋ.dual_callable)
     )

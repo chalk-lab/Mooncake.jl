@@ -904,7 +904,8 @@ end
     msg =
         "`$P` has a custom reverse tangent type but no `dual_type` method, and the structural " *
         "forward lift applies only where the reverse tangent is a `$Tt`. Define " *
-        "`dual_type(::Val{N}, ::Type{$P})` together with its seed factories and `lift`."
+        "`dual_type(::Val{N}, ::Type{$P})` together with its seed factories and " *
+        "`_lift_internal`."
     return :(
         if tangent_type($P) === NoTangent
             NoDual
@@ -1011,20 +1012,6 @@ end
 # Array and dict lifts index the seed by the primal's indices or keys; check it on entry.
 @inline _check_seed_size(x, dx) = Nfwd._check_seed_axes(x, (dx,))
 @inline _check_seed_size(::Base.RefValue, ::MutableTangent) = nothing
-for C in (Array, Base.RefValue)
-    D = C === Array ? Array : MutableTangent
-    @eval @inline function lift(x::$C, dx::$D)
-        _check_seed_size(x, dx)
-        return _lift(_storage_kind(eltype(x)), x, dx)
-    end
-    @eval @inline function lift(x::$C{T}, dx::$D, c::Union{Nothing,IdDict}) where {T}
-        _check_seed_size(x, dx)
-        return _lift(_storage_kind(T), x, dx, c)
-    end
-end
-@inline lift(x::P, dx::MutableTangent, c::Union{Nothing,IdDict}) where {P} = _lift(
-    StructuralStorage(), x, dx, c
-)
 @static if VERSION >= v"1.11-rc4"
     # A seed ref's `[]` is at its own offset, so it must sit at the primal's.
     @inline function _check_seed_size(x::MemoryRef, dx::MemoryRef)
@@ -1037,20 +1024,7 @@ end
             ),
         )
     end
-    for C in (Memory, MemoryRef)
-        @eval @inline function lift(x::$C, dx::$C)
-            _check_seed_size(x, dx)
-            return _lift(_storage_kind(eltype(x)), x, dx)
-        end
-        @eval @inline function lift(x::$C, dx::$C, c::Union{Nothing,IdDict})
-            _check_seed_size(x, dx)
-            return _lift(_storage_kind(eltype(x)), x, dx, c)
-        end
-        @eval @inline _lift(k::StructuralStorage, x::$C, dx::$C) = _lift(k, x, dx, nothing)
-    end
 end
-@inline _lift(k::StructuralStorage, x::Array, dx::Array) = _lift(k, x, dx, nothing)
-@inline _lift(k, x::Base.RefValue, dx::MutableTangent) = _lift(k, x, dx, nothing)
 
 """
     lift(x, ẋ)
@@ -1062,12 +1036,67 @@ copy `ẋ`.
 One cache spans the call, so within `x` one object reached twice, or two headers over one
 buffer, share partials. Throws a `DimensionMismatch` if an array seed's size, or a
 `MemoryRef` seed's offset, differs from its primal's, and an `ArgumentError` if seeds
-reaching one storage differ.
+reaching one storage differ. A type with its own `dual_type` defines `_lift_internal`, not a
+method of this function.
 """
-function lift end
+@inline function lift(x::P, ẋ) where {P}  # `P` forces specialisation on a function `x`
+    # `zero_lifted` creates its own cache.
+    ẋ isa NoTangent && return _lift_internal(x, ẋ, nothing)
+    # The slot being built must share, so test V: an isbits seed such as two `NoTangent`s can
+    # belong to aliased arrays. An isbits V, or one leaf or array of isbits values, has no
+    # parts to share.
+    V = dual_type(Val(1), P)
+    lone =
+        isbitstype(V) ||
+        V <: Union{_LeafV,NDualRef} ||
+        (V <: Union{AbstractArray,Ref} && isbitstype(eltype(V)))
+    return _lift_internal(x, ẋ, lone ? nothing : IdDict{Any,Any}())
+end
+
+"""
+    _lift_internal(x, ẋ, cache)
+
+Return a width-1 [`Lifted`](@ref) slot for `x` whose direction is the reverse tangent `ẋ`.
+
+Call [`lift(x, ẋ)`](@ref lift), which creates `cache`; define this method for a type with its
+own V. Pass `cache` on to nested values, and never call `lift` there: a new cache would give
+aliased parts separate partials. Where V has storage, check the seed with `_check_seed!`, then
+return the slot in `cache` for an `x` seen before.
+`cache` is an `IdDict`, or `nothing` when the whole V being built is isbits, or one array of
+isbits values; a type with an isbits V receives either.
+"""
+_lift_internal(x, ẋ, cache) = _throw_no_lift_internal(x, ẋ, cache)
+@noinline function _throw_no_lift_internal(::P, ::T, cache) where {P,T}
+    msg = if T <: tangent_type(P)
+        "`$P` has the reverse tangent `$T`, so it needs a `_lift_internal(x, ẋ, " *
+        "cache::$(typeof(cache)))` method to seed a slot."
+    else
+        "a `$T` cannot seed a `$P`, whose reverse tangent is `$(tangent_type(P))`."
+    end
+    throw(ArgumentError(msg))
+end
+const _SEEDED_CONTAINERS = @static if VERSION >= v"1.11-rc4"
+    (Array, Base.RefValue, Memory, MemoryRef)
+else
+    (Array, Base.RefValue)
+end
+# The trait, not a signature, decides whether the element type is concrete.
+for C in _SEEDED_CONTAINERS
+    D = C === Base.RefValue ? MutableTangent : C
+    @eval @inline function _lift_internal(
+        x::$C{T}, ẋ::$D, c::Union{Nothing,IdDict}
+    ) where {T}
+        _check_seed_size(x, ẋ)
+        return _lift_internal(_storage_kind(T), x, ẋ, c)
+    end
+end
 # Width-N basis seeds are built with `basis_lifted!!` and `Lifted{P,N}`.
-@inline lift(x::T, ẋ::T) where {T<:IEEEFloat} = Lifted{T,1}(x, NDual{T,1}(x, (ẋ,)))
-lift(x::FloatOrComplex, ẋ::FloatOrComplex) = _throw_tangent_leaf_type_error(x, ẋ)
+@inline _lift_internal(x::T, ẋ::T, _) where {T<:IEEEFloat} = Lifted{T,1}(
+    x, NDual{T,1}(x, (ẋ,))
+)
+function _lift_internal(x::FloatOrComplex, ẋ::FloatOrComplex, _)
+    _throw_tangent_leaf_type_error(x, ẋ)
+end
 @noinline function _throw_tangent_leaf_type_error(x, ẋ)
     throw(
         ArgumentError(
@@ -1075,46 +1104,37 @@ lift(x::FloatOrComplex, ẋ::FloatOrComplex) = _throw_tangent_leaf_type_error(x,
         ),
     )
 end
-@inline function _lift(
-    ::NumericStorage, x::A, ẋ::A
-) where {E<:FloatOrComplex,D,A<:Array{E,D}}
-    return Lifted{A,1}(x, NDualArray{E,1,D,A}(x, (ẋ,)))
-end
-@inline function lift(x::Complex{R}, ẋ::Complex{R}) where {R<:IEEEFloat}
+@inline function _lift_internal(x::Complex{R}, ẋ::Complex{R}, _) where {R<:IEEEFloat}
     re = NDual{R,1}(real(x), (real(ẋ),))
     im_ = NDual{R,1}(imag(x), (imag(ẋ),))
     return Lifted{Complex{R},1}(x, Complex{NDual{R,1}}(re, im_))
 end
 # `NoTangent` for a differentiable primal (a ChainRules result, say) is a zero derivative.
-@inline lift(x, ::NoTangent) = zero_lifted(Val(1), x)
+@inline _lift_internal(x, ::NoTangent, ::Nothing) = zero_lifted(Val(1), x)
 # Through a cache, a zero direction must still share storage with other visits to `x`.
-@inline function lift(x, ẋ::NoTangent, c::IdDict)
+@inline function _lift_internal(x, ::NoTangent, c::IdDict)
+    x isa Ptr && return zero_lifted(Val(1), x)
     t = zero_tangent(x)
-    return t isa NoTangent ? lift(x, ẋ) : lift(x, t, c)
+    return t isa NoTangent ? zero_lifted(Val(1), x) : _lift_internal(x, t, c)
 end
-@inline lift(x::Ptr, ::NoTangent, ::IdDict) = lift(x, NoTangent())
-@inline lift(x::Ptr, ẋ::Ptr) = Lifted{typeof(x),1}(x, (ẋ,))
+@inline _lift_internal(x::Ptr, ẋ::Ptr, _) = Lifted{typeof(x),1}(x, (ẋ,))
 @static if VERSION >= v"1.11-rc4"
-    # The seed is copied into a fresh block, as for `Array`. The eltype bound must match the
-    # `Memory` lift's, or a ref falls through to the element-wise lift.
-    @inline function _lift(
-        ::NumericStorage, x::MemoryRef{T}, ẋ::MemoryRef{T}
-    ) where {T<:FloatOrComplex}
-        len = length(ẋ.mem)
-        block = PartialsBlock{T,2}(undef, 1, len)
-        copyto!(getfield(block, :parent), 1, ẋ.mem, 1, len)
-        return Lifted{MemoryRef{T},1}(
-            x, NDualMemoryRef{T,1,Memory{T}}(x, block, Core.memoryrefoffset(x))
-        )
-    end
-    # The cache-threading form, which `_lift_backing` calls: aliased primals share one V.
-    @inline function _lift(
+    # The eltype bound must match the `Memory` lift's, or a ref falls through to the
+    # element-wise lift.
+    @inline function _lift_internal(
         ::NumericStorage, x::MemoryRef{T}, ẋ::MemoryRef{T}, c::Union{Nothing,IdDict}
     ) where {T<:FloatOrComplex}
-        c isa IdDict || return lift(x, ẋ)
+        if c === nothing
+            len = length(ẋ.mem)
+            block = PartialsBlock{T,2}(undef, 1, len)
+            copyto!(getfield(block, :parent), 1, ẋ.mem, 1, len)
+            return Lifted{MemoryRef{T},1}(
+                x, NDualMemoryRef{T,1,Memory{T}}(x, block, Core.memoryrefoffset(x))
+            )
+        end
         # Window the backing `Memory`'s V, which a ref shares storage with; lifting it first
         # also checks the seed against any earlier one for that storage.
-        memv = tangent(lift(x.mem, ẋ.mem, c))
+        memv = tangent(_lift_internal(x.mem, ẋ.mem, c))
         haskey(c, x) && return c[x]::Lifted{MemoryRef{T},1}
         lifted = Lifted{MemoryRef{T},1}(
             x,
@@ -1128,15 +1148,10 @@ end
     # `Memory{T}` (T<:IEEEFloat / Complex{<:IEEEFloat}) lifts to the NDualArray,
     # mirroring the `Array` overloads above; reached when a reverse rule's `Memory`
     # field is lifted under forward-over-reverse, or a Memory primal is seeded.
-    @inline function _lift(
-        ::NumericStorage, x::A, ẋ::A
-    ) where {E<:FloatOrComplex,A<:Memory{E}}
-        return Lifted{A,1}(x, NDualArray{E,1,1,A}(x, (ẋ,)))
-    end
-    @inline function _lift(
+    @inline function _lift_internal(
         ::NumericStorage, x::A, ẋ::A, c::Union{Nothing,IdDict}
     ) where {E<:FloatOrComplex,A<:Memory{E}}
-        c isa IdDict || return lift(x, ẋ)
+        c === nothing && return Lifted{A,1}(x, NDualArray{E,1,1,A}(x, (ẋ,)))
         owner = _storage_id(x)
         _check_seed!(c, owner, _storage_offset(x), ẋ)
         haskey(c, x) && return c[x]::lifted_type(Val(1), A)
@@ -1159,17 +1174,14 @@ end
     # General element-wise `MemoryRef` lift (non-float / nested / `Any` / `NoTangent`
     # element): lift the `.mem` via the Memory lift, then `memoryref` at the
     # offset. Numeric storage uses the `NDualMemoryRef` methods above.
-    @inline function _lift(
+    @inline function _lift_internal(
         ::StructuralStorage, x::MemoryRef, ẋ::MemoryRef, c::Union{Nothing,IdDict}
     )
-        mem_v = tangent(lift(x.mem, ẋ.mem, c))
+        mem_v = tangent(_lift_internal(x.mem, ẋ.mem, c))
         ref_v = _memoryref_at(mem_v, Core.memoryrefoffset(x))
         return Lifted{typeof(x),1,typeof(ref_v)}(x, ref_v)
     end
 end
-# Thread one aliasing cache through aggregate lifts, so aliased leaves share one V.
-# Leaf/passthrough overloads may ignore the cache.
-@inline lift(x, ẋ, ::Union{Nothing,IdDict}) = lift(x, ẋ)
 
 # Coerce into the declared backing NamedTuple so abstract fields keep the canonical V.
 # Guard possibly-uninitialised fields before reading the primal or reverse PUT.
@@ -1182,24 +1194,23 @@ end
         if Vf <: PossiblyUninitTangent
             return :(
                 if isdefined(x, $qn)
-                    $Vf(tangent(lift(getfield(x, $qn), val(getfield(nt, $qn)), c)))
+                    $Vf(tangent(_lift_internal(getfield(x, $qn), val(getfield(nt, $qn)), c)))
                 else
                     $Vf()
                 end
             )
         else
-            return :(tangent(lift(getfield(x, $qn), getfield(nt, $qn), c)))
+            return :(tangent(_lift_internal(getfield(x, $qn), getfield(nt, $qn), c)))
         end
     end
     return :(Backing(($(exprs...),)))
 end
 # `Ref{P<:FloatOrComplex}` (V `NDualRef`): build the parallel partials buffer from the reverse
 # tangent's scalar (its `:x` field is non-always-init, hence `PossiblyUninitTangent`-wrapped).
-@inline function _lift(
+@inline function _lift_internal(
     ::NumericStorage, x::Base.RefValue{P}, ẋ::MutableTangent, c::Union{Nothing,IdDict}
 ) where {P<:FloatOrComplex}
-    # Register storage-owning leaves so repeated Refs share partials. Build here because
-    # the two-argument entry delegates to this method with nothing.
+    # Register storage-owning leaves so repeated Refs share partials.
     c isa IdDict &&
         (_check_seed!(c, x, 0, ẋ); haskey(c, x)) &&
         return c[x]::Lifted{Base.RefValue{P},1}
@@ -1209,21 +1220,19 @@ end
     c isa IdDict && (c[x] = lifted)
     return lifted
 end
-@inline lift(x::P, ẋ::Tangent) where {P} = lift(x, ẋ, nothing)
-@inline function lift(x::P, ẋ::Tangent, c::Union{Nothing,IdDict}) where {P}
+@inline function _lift_internal(x::P, ẋ::Tangent, c) where {P}
     backing = fieldtype(dual_type(Val(1), P), 1)
-    # One cache per top-level lift, so children aliased across fields share one V.
-    d = c === nothing ? IdDict() : c
-    return Lifted{P,1}(x, ImmutableDual(_lift_backing(x, ẋ.fields, backing, d)))
+    return Lifted{P,1}(x, ImmutableDual(_lift_backing(x, ẋ.fields, backing, c)))
 end
-@inline lift(x::P, ẋ::MutableTangent) where {P} = lift(x, ẋ, nothing)
-@inline function _lift(
-    ::StructuralStorage, x::P, ẋ::MutableTangent, c::Union{Nothing,IdDict}
+@inline function _lift_internal(x::P, ẋ::MutableTangent, c::Union{Nothing,IdDict}) where {P}
+    return _lift_internal(StructuralStorage(), x, ẋ, c)
+end
+@inline function _lift_internal(
+    ::StructuralStorage, x::P, ẋ::MutableTangent, d::IdDict
 ) where {P}
     backing = fieldtype(dual_type(Val(1), P), 1)
     LT = Lifted{P,1,MutableDual{backing}}
     # Register the shell before its fields, so a cycle back to `x` finds it.
-    d = c === nothing ? IdDict() : c
     _check_seed!(d, x, 0, ẋ)
     haskey(d, x) && return d[x]::LT
     lifted = LT(x, MutableDual{backing}())
@@ -1232,13 +1241,12 @@ end
     return lifted
 end
 # Reached only for defined fields.
-@inline lift(x, ẋ::PossiblyUninitTangent) = lift(x, val(ẋ))
-@inline lift(x, ẋ::PossiblyUninitTangent, c::Union{Nothing,IdDict}) = lift(x, val(ẋ), c)
+@inline _lift_internal(x, ẋ::PossiblyUninitTangent, c) = _lift_internal(x, val(ẋ), c)
 # Each lift copies into a fresh block, so aliased primals share one V only through the cache.
-@inline function _lift(
+@inline function _lift_internal(
     ::NumericStorage, x::A, ẋ::A, c::Union{Nothing,IdDict}
 ) where {E<:FloatOrComplex,D,A<:Array{E,D}}
-    c isa IdDict || return lift(x, ẋ)
+    c === nothing && return Lifted{A,1}(x, NDualArray{E,1,D,A}(x, (ẋ,)))
     # 1.10 has no backing `Memory`; its headers over one buffer have one length.
     sk = @static if VERSION >= v"1.11-rc4"
         _storage_id(getfield(x, :ref).mem)
@@ -1270,7 +1278,7 @@ end
                 ),
             )
         else
-            owned = lift(x, ẋ)
+            owned = _lift_internal(NumericStorage(), x, ẋ, nothing)
             c[sk] = owned
             owned
         end
@@ -1515,53 +1523,43 @@ end
 # Register before filling, as `zero_tangent_internal(::Array)` does, so cycles terminate and
 # repeated children share one V.
 for C in _STRUCTURAL_CONTAINERS
-    @eval @inline function _lift(
+    @eval @inline function _lift_internal(
         ::StructuralStorage, x::$C, ẋ::$C, c::Union{Nothing,IdDict}
     )
         V = dual_type(Val(1), typeof(x))
-        # Uncached `NoDual` arrays have nothing to lift; cached ones must share one header.
-        if c === nothing && ẋ isa $C{NoTangent} && eltype(V) === NoDual
-            return Lifted{typeof(x),1,V}(
-                x, fill!(_structural_dual_shell(x, NoDual), NoDual())
-            )
-        end
-        d = c === nothing ? IdDict() : c
-        key = _structural_key(x)
-        _check_seed!(d, key, _storage_offset(x), ẋ)
-        key, first = _extent_key(x, key, c === nothing ? NoCache() : d)
-        # A fresh cache holds nothing; skipping its lookup also keeps it off the heap.
-        if first === nothing
-            hkey = key
-            v = _new_shared_shell(x, eltype(V), key)::V
+        if c === nothing
+            v = _structural_dual_shell(x, eltype(V))::V
+            lifted = Lifted{typeof(x),1,V}(x, v)
+            eltype(V) === NoDual && ẋ isa $C{NoTangent} && return lifted
         else
-            first = first::Lifted
-            primal(first) === x && return first::Lifted{typeof(x),1,V}
-            hkey = _header_key(x, key)
-            haskey(d, hkey) && return d[hkey]::Lifted{typeof(x),1,V}
-            v = _shared_shell(x, tangent(first), eltype(V))::V
+            key = _structural_key(x)
+            _check_seed!(c, key, _storage_offset(x), ẋ)
+            key, first = _extent_key(x, key, c)
+            if first === nothing
+                hkey = key
+                v = _new_shared_shell(x, eltype(V), key)::V
+            else
+                first = first::Lifted
+                primal(first) === x && return first::Lifted{typeof(x),1,V}
+                hkey = _header_key(x, key)
+                haskey(c, hkey) && return c[hkey]::Lifted{typeof(x),1,V}
+                v = _shared_shell(x, tangent(first), eltype(V))::V
+            end
+            lifted = Lifted{typeof(x),1,V}(x, v)
+            c[hkey] = lifted
         end
-        lifted = Lifted{typeof(x),1,V}(x, v)
-        d[hkey] = lifted
         @inbounds for i in eachindex(x)
-            isassigned(x, i) && (v[i] = tangent(lift(x[i], ẋ[i], d)))
+            isassigned(x, i) && (v[i] = tangent(_lift_internal(x[i], ẋ[i], c)))
         end
         return lifted
     end
 end
-@inline lift(x::Tuple, ẋ::Tuple) = lift(x, ẋ, nothing)
-@inline function lift(x::Tuple, ẋ::Tuple, c::Union{Nothing,IdDict})
-    # Thread a shared cache through the elements so aliased mutable elements dedup to one V
-    # (reverse aliasing invariant); upgrade a top-level `nothing` like the aggregate lifts above.
-    d = c === nothing ? IdDict() : c
-    field_Vs = map((xi, vi) -> tangent(lift(xi, vi, d)), x, ẋ)
+@inline function _lift_internal(x::Tuple, ẋ::Tuple, c)
+    field_Vs = map((xi, vi) -> tangent(_lift_internal(xi, vi, c)), x, ẋ)
     return Lifted{typeof(x),1}(x, field_Vs)
 end
-@inline lift(x::NamedTuple, ẋ::NamedTuple) = lift(x, ẋ, nothing)
-@inline function lift(
-    x::NamedTuple{names}, ẋ::NamedTuple, c::Union{Nothing,IdDict}
-) where {names}
-    d = c === nothing ? IdDict() : c
-    field_Vs = map((xi, vi) -> tangent(lift(xi, vi, d)), values(x), values(ẋ))
+@inline function _lift_internal(x::NamedTuple{names}, ẋ::NamedTuple, c) where {names}
+    field_Vs = map((xi, vi) -> tangent(_lift_internal(xi, vi, c)), values(x), values(ẋ))
     return Lifted{typeof(x),1}(x, NamedTuple{names}(field_Vs))
 end
 

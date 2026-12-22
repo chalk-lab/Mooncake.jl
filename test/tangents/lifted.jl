@@ -546,12 +546,13 @@ const NDAC_VecC64 = NDualArray{
                 Mooncake._zero_dual_internal(Val(1), mem, d)
             dmem = Mooncake.zero_tangent(mem)
             c = IdDict{Any,Any}()
-            @test Mooncake.lift(mem, dmem, c) === Mooncake.lift(mem, dmem, c)
+            @test Mooncake._lift_internal(mem, dmem, c) ===
+                Mooncake._lift_internal(mem, dmem, c)
             # A `MemoryRef` into it, same requirement.
             r = Core.memoryref(mem, 1)
             dr = Mooncake.zero_tangent(r)
             cr = IdDict{Any,Any}()
-            @test Mooncake.lift(r, dr, cr) === Mooncake.lift(r, dr, cr)
+            @test Mooncake._lift_internal(r, dr, cr) === Mooncake._lift_internal(r, dr, cr)
             # `randn_dual`'s twin shares the shape, so it shares the requirement.
             dr2 = IdDict{Any,Any}()
             @test Mooncake._randn_dual_internal(Val(1), Xoshiro(1), mem, dr2) ===
@@ -583,7 +584,9 @@ const NDAC_VecC64 = NDualArray{
             # The lift path shares the requirement, and its input satisfies it: `zero_tangent`
             # over the aliased pair returns a tangent with the same `Memory` geometry.
             t = (a, a.ref.mem)
-            vl = tangent(Mooncake.lift(t, Mooncake.zero_tangent(t), IdDict{Any,Any}()))
+            vl = tangent(
+                Mooncake._lift_internal(t, Mooncake.zero_tangent(t), IdDict{Any,Any}())
+            )
             Mooncake.Nfwd.tangent_view(vl[1], 1)[2] = 6.0
             @test Mooncake.Nfwd.tangent_view(vl[2], 1)[2] == 6.0
 
@@ -645,9 +648,9 @@ const NDAC_VecC64 = NDualArray{
             mem, ẋmem = Memory{Float64}(undef, 3), Memory{Float64}(undef, 3)
             p, ẋ = Core.memoryref(mem, 1), Core.memoryref(ẋmem, 1)
             for c in (nothing, IdDict())
-                @test typeof(tangent(lift(p, ẋ, c))) ===
+                @test typeof(tangent(Mooncake._lift_internal(p, ẋ, c))) ===
                     dual_type(Val(1), MemoryRef{Float64})
-                @test typeof(tangent(lift(mem, ẋmem, c))) ===
+                @test typeof(tangent(Mooncake._lift_internal(mem, ẋmem, c))) ===
                     dual_type(Val(1), Memory{Float64})
             end
         end
