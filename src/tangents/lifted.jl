@@ -652,11 +652,6 @@ end
 function _tangent_internal(
     x::Lifted{P,N,V}, lane::Integer, cache::IdDict
 ) where {P,N,V<:AbstractArray}
-    return _tangent_internal_elementwise(x, lane, cache)
-end
-function _tangent_internal_elementwise(
-    x::Lifted{P,N}, lane::Integer, cache::IdDict
-) where {P,N}
     p = primal(x)
     if p isa Union{_STRUCTURAL_CONTAINERS...}
         # Share storage between headers, as the lift and seed caches do.
@@ -801,9 +796,9 @@ end
     return _dual_type(_storage_kind(T), w, Array{T,D})
 end
 @foldable @inline function _dual_type(
-    ::NumericStorage, w::Val, ::Type{Array{T,D}}
-) where {T,D}
-    return Nfwd._ndual_array_V(Array{T,D}, w)
+    ::NumericStorage, w::Val, ::Type{A}
+) where {A<:AbstractArray}
+    return Nfwd._ndual_array_V(A, w)
 end
 @foldable @inline function _dual_type(
     ::StructuralStorage, w::Val, ::Type{Array{T,D}}
@@ -862,11 +857,6 @@ end
         ) where {T}
             return $C{dual_type(w, T)}
         end
-    end
-    @foldable @inline function _dual_type(
-        ::NumericStorage, w::Val, ::Type{Memory{T}}
-    ) where {T}
-        return Nfwd._ndual_array_V(Memory{T}, w)
     end
     @foldable @inline function _dual_type(
         ::NumericStorage, ::Val{N}, ::Type{MemoryRef{T}}
@@ -1119,7 +1109,7 @@ end
 end
 @inline _lift_internal(x::Ptr, ẋ::Ptr, _) = Lifted{typeof(x),1}(x, (ẋ,))
 @static if VERSION >= v"1.11-rc4"
-    # The eltype bound must match the `Memory` lift's, or a ref falls through to the
+    # The eltype bound must match the array lift's, or a ref falls through to the
     # element-wise lift.
     @inline function _lift_internal(
         ::NumericStorage, x::MemoryRef{T}, ẋ::MemoryRef{T}, c::Union{Nothing,IdDict}
@@ -1142,32 +1132,6 @@ end
                 x, getfield(memv, :partials_block), Core.memoryrefoffset(x)
             ),
         )
-        c[x] = lifted
-        return lifted
-    end
-    # `Memory{T}` (T<:IEEEFloat / Complex{<:IEEEFloat}) lifts to the NDualArray,
-    # mirroring the `Array` overloads above; reached when a reverse rule's `Memory`
-    # field is lifted under forward-over-reverse, or a Memory primal is seeded.
-    @inline function _lift_internal(
-        ::NumericStorage, x::A, ẋ::A, c::Union{Nothing,IdDict}
-    ) where {E<:FloatOrComplex,A<:Memory{E}}
-        c === nothing && return Lifted{A,1}(x, NDualArray{E,1,1,A}(x, (ẋ,)))
-        owner = _storage_id(x)
-        _check_seed!(c, owner, _storage_offset(x), ẋ)
-        haskey(c, x) && return c[x]::lifted_type(Val(1), A)
-        key = (owner, Val(:lift_storage))
-        haskey(c, key) ||
-            (c[key] = Lifted{typeof(owner),1}(owner, zero_dual(Val(1), owner)))
-        block = Nfwd._window_block(
-            getfield(tangent(c[key]::Lifted{typeof(owner),1}), :partials_block),
-            Val(1),
-            _storage_offset(x),
-            (1, length(x)),
-        )
-        v = NDualArray{E,1,1,A}(x, block)
-        # Backing capacities may differ; unused owner slots keep their zero seed.
-        copyto!(tangent_view(v, 1), ẋ)
-        lifted = Lifted{A,1}(x, v)
         c[x] = lifted
         return lifted
     end
@@ -1245,11 +1209,11 @@ end
 # Each lift copies into a fresh block, so aliased primals share one V only through the cache.
 @inline function _lift_internal(
     ::NumericStorage, x::A, ẋ::A, c::Union{Nothing,IdDict}
-) where {E<:FloatOrComplex,D,A<:Array{E,D}}
+) where {E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
     c === nothing && return Lifted{A,1}(x, NDualArray{E,1,D,A}(x, (ẋ,)))
     # 1.10 has no backing `Memory`; its headers over one buffer have one length.
     sk = @static if VERSION >= v"1.11-rc4"
-        _storage_id(getfield(x, :ref).mem)
+        _storage_id(x isa Array ? getfield(x, :ref).mem : x)
     else
         (_storage_id(x), length(x))
     end
@@ -1579,12 +1543,12 @@ end
 
 @inline function _zero_dual(
     ::NumericStorage, ::Val{N}, x::A
-) where {N,E<:FloatOrComplex,D,A<:Array{E,D}}
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
     return NDualArray{E,N,D,A}(x)
 end
 @inline function _uninit_dual(
     ::NumericStorage, ::Val{N}, x::A
-) where {N,E<:FloatOrComplex,D,A<:Array{E,D}}
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
     return NDualArray{E,N,D,A}(x, Nfwd._allocate_block(Val(N), x))
 end
 
@@ -1610,7 +1574,7 @@ end
 
 @inline function _randn_dual(
     ::NumericStorage, ::Val{N}, rng::AbstractRNG, x::A
-) where {N,E<:FloatOrComplex,D,A<:Array{E,D}}
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
     return NDualArray{E,N,D,A}(x, ntuple(_ -> randn(rng, E, size(x)), Val(N)))
 end
 @inline function _randn_dual(
@@ -1625,12 +1589,7 @@ for factory in (:zero_dual, :uninit_dual, :randn_dual)
     storage_factory = Symbol(:_, factory)
     rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_dual ? (:rng,) : ()
-    containers = @static if VERSION >= v"1.11-rc4"
-        (Array, Base.RefValue, Memory, MemoryRef)
-    else
-        (Array, Base.RefValue)
-    end
-    for C in containers
+    for C in _SEEDED_CONTAINERS
         @eval @inline function $factory(w::Val, $(rng_args...), x::$C{T}) where {T}
             return $storage_factory(_storage_kind(T), w, $(rng_vals...), x)
         end
@@ -1750,9 +1709,9 @@ end
 # Cache-aware seeds register mutable shells before recursion to preserve cycles and aliases.
 # A type with its own V extends these; the cache-free factories fall back to them.
 @static if VERSION >= v"1.11-rc4"
-    # Window the backing Memory's cached block so Array/Memory aliases share partials.
+    # Window the owning Memory's cached block so every header over it shares partials.
     @inline function _derived_array_dual(
-        ::Val{N}, x::Array{E,D}, memv
+        ::Val{N}, x::AbstractArray{E,D}, memv
     ) where {N,E<:FloatOrComplex,D}
         dims = (N, size(x)...)
         block = Nfwd._window_block(
@@ -1821,12 +1780,7 @@ for (factory, internal) in (
 )
     rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_dual ? (:rng,) : ()
-    containers = @static if VERSION >= v"1.11-rc4"
-        (Array, Base.RefValue, Memory, MemoryRef)
-    else
-        (Array, Base.RefValue)
-    end
-    for C in containers
+    for C in _SEEDED_CONTAINERS
         visit = if factory === :zero_dual && C in _STRUCTURAL_CONTAINERS
             :(_visit_storage(x, d))
         end
@@ -2172,7 +2126,6 @@ end
         dict[mem] = nothing
         return false
     end
-    @inline _memory_seen!(dict, p::MemoryRef) = _memory_seen!(dict, p.mem)
 end
 
 # An element's unit in a lane hot `j` steps past its cursor: a real element spans one step,
@@ -2235,32 +2188,15 @@ end
     is_init(v) || return v
     return typeof(v)(_basis_lifted_internal!!(val(v), slots, cursor, dict))
 end
-# `Ref{P}` forward V: one scalar dimension in a mutable `Base.RefValue` partials shadow.
-# Mirror the `NDual` method (real: one cursor step; complex: two, real then imaginary) and
-# register in `dict`, so an aliased `Ref` seeds once, like `NDualArray`/`MutableDual`.
+# Register in `dict`, so an aliased `Ref` seeds once, like `NDualArray` and `MutableDual`.
 function _basis_lifted_internal!!(
-    v::NDualRef{P,N}, slots::NTuple{N,Int}, cursor, dict
-) where {P<:IEEEFloat,N}
+    v::NDualRef{T,N}, slots::NTuple{N,Int}, cursor, dict
+) where {T,N}
     haskey(dict, v) && return v
     dict[v] = v
-    cursor[] += 1
     c = cursor[]
-    v.partials[] = ntuple(k -> c == slots[k] ? one(P) : zero(P), Val(N))
-    return v
-end
-function _basis_lifted_internal!!(
-    v::NDualRef{Complex{R},N}, slots::NTuple{N,Int}, cursor, dict
-) where {R<:IEEEFloat,N}
-    haskey(dict, v) && return v
-    dict[v] = v
-    cursor[] += 1
-    cr = cursor[]
-    cursor[] += 1
-    ci = cursor[]
-    v.partials[] = ntuple(
-        k -> Complex(cr == slots[k] ? one(R) : zero(R), ci == slots[k] ? one(R) : zero(R)),
-        Val(N),
-    )
+    cursor[] = c + (T <: Complex ? 2 : 1)
+    v.partials[] = ntuple(k -> _unit_lane(T, slots[k] - c), Val(N))
     return v
 end
 @inline function _basis_lifted_internal!!(
@@ -2276,25 +2212,15 @@ function _basis_lifted_internal!!(
     v.fields = _basis_lifted_internal!!(v.fields, slots, cursor, dict)
     return v
 end
-# Factory-built NDualMemoryRefs cover the whole Memory (column j ↔ slot j), which
-# tangent_dim walks. Seed each column, real then imaginary for complex elements, and dedup.
+# A seed's `NDualMemoryRef` covers its whole `Memory`, which `tangent_dim` walks.
 @static if VERSION >= v"1.11-rc4"
     function _basis_lifted_internal!!(
         v::NDualMemoryRef{T,N}, slots::NTuple{N,Int}, cursor, dict
-    ) where {T<:FloatOrComplex,N}
-        haskey(dict, v) && return v
-        dict[v] = v
-        block = Nfwd._reconstruct_block(v)
-        _clear_partials_store!(dict, block, zero(T))
-        _memory_seen!(dict, v.primal) && return v
-        d = T <: Complex ? 2 : 1
-        @inbounds for idx in 1:size(block, 2)
-            c = cursor[]
-            cursor[] = c + d
-            for k in 1:N
-                0 < slots[k] - c <= d && (block[k, idx] = _unit_lane(T, slots[k] - c))
-            end
-        end
+    ) where {T,N}
+        mem = v.primal.mem
+        haskey(dict, mem) && return v
+        memv = NDualArray{T,N,1,typeof(mem)}(mem, Nfwd._reconstruct_block(v))
+        _basis_lifted_internal!!(memv, slots, cursor, dict)
         return v
     end
 end
@@ -2322,23 +2248,6 @@ end
         len = length(p.mem)
         block = PartialsBlock{E,2}(randn(rng, E, N * len), (N, len))
         return NDualMemoryRef{E,N,Memory{E}}(p, block, Core.memoryrefoffset(p))
-    end
-    @inline function _zero_dual(
-        ::NumericStorage, ::Val{N}, m::Memory{E}
-    ) where {N,E<:FloatOrComplex}
-        return NDualArray{E,N,1,Memory{E}}(m)
-    end
-    @inline function _uninit_dual(
-        ::NumericStorage, ::Val{N}, m::Memory{E}
-    ) where {N,E<:FloatOrComplex}
-        return NDualArray{E,N,1,Memory{E}}(m, PartialsBlock{E,2}(undef, N, length(m)))
-    end
-    @inline function _randn_dual(
-        ::NumericStorage, ::Val{N}, rng::AbstractRNG, m::Memory{E}
-    ) where {N,E<:FloatOrComplex}
-        return NDualArray{E,N,1,Memory{E}}(
-            m, ntuple(_ -> Memory{E}(randn(rng, E, length(m))), Val(N))
-        )
     end
     @inline function _zero_dual(::StructuralStorage, ::Val{N}, p::MemoryRef{T}) where {N,T}
         return _memoryref_at(zero_dual(Val(N), p.mem), Core.memoryrefoffset(p))
