@@ -174,14 +174,6 @@ for f in (:_zero_dual_internal, :_uninit_dual_internal, :_randn_dual_internal)
         return out
     end
 end
-# A real cache, not NoCache, keeps aliased values shared and terminates cycles.
-for (f, internal) in
-    ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
-    @eval @inline $f(w::Val{N}, x::IdDict) where {N} = $internal(w, x, IdDict{Any,Any}())
-end
-@inline function randn_dual(w::Val{N}, rng::AbstractRNG, x::IdDict) where {N}
-    return _randn_dual_internal(w, rng, x, IdDict{Any,Any}())
-end
 @inline lift(x::IdDict, ẋ::IdDict) = lift(x, ẋ, nothing)
 @inline function _check_seed_size(x::IdDict, ẋ::IdDict)
     length(ẋ) == length(x) && all(k -> haskey(ẋ, k), keys(x)) && return nothing

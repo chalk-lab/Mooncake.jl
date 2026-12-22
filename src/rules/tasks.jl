@@ -67,10 +67,6 @@ end
 ) where {N}
     return TaskTangent()
 end
-for f in (:zero_dual, :uninit_dual)
-    @eval @inline $f(::Val{N}, ::Task) where {N} = TaskTangent()
-end
-@inline randn_dual(::Val{N}, ::AbstractRNG, ::Task) where {N} = TaskTangent()
 @inline _lane_tangent(::Lifted{Task,N,TaskTangent}, ::Integer) where {N} = TaskTangent()
 @inline lift(x::Task, ẋ::TaskTangent) = Lifted{Task,1}(x, ẋ)
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
