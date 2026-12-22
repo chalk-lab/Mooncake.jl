@@ -385,12 +385,7 @@ _ssa_to_ids(d::SSAToIdDict, x::PiNode) = PiNode(get(d, x.val, x.val), get(d, x.t
 _ssa_to_ids(d::SSAToIdDict, x::QuoteNode) = x
 _ssa_to_ids(d::SSAToIdDict, x) = x
 function _ssa_to_ids(d::SSAToIdDict, x::PhiNode)
-    new_values = Vector{Any}(undef, length(x.values))
-    for n in eachindex(x.values)
-        if isassigned(x.values, n)
-            new_values[n] = get(d, x.values[n], x.values[n])
-        end
-    end
+    new_values = _map_if_assigned!(v -> get(d, v, v), similar(x.values), x.values)
     return PhiNode(x.edges, new_values)
 end
 _ssa_to_ids(d::SSAToIdDict, x::GotoNode) = x
@@ -544,12 +539,7 @@ _to_ssas(d::Dict, x::PiNode) = PiNode(get(d, x.val, x.val), get(d, x.typ, x.typ)
 _to_ssas(d::Dict, x::QuoteNode) = x
 _to_ssas(d::Dict, x) = x
 function _to_ssas(d::Dict, x::IDPhiNode)
-    new_values = Vector{Any}(undef, length(x.values))
-    for n in eachindex(x.values)
-        if isassigned(x.values, n)
-            new_values[n] = get(d, x.values[n], x.values[n])
-        end
-    end
+    new_values = _map_if_assigned!(v -> get(d, v, v), similar(x.values), x.values)
     return PhiNode(map(e -> Int32(getindex(d, e).id), x.edges), new_values)
 end
 _to_ssas(d::Dict, x::IDGotoNode) = GotoNode(d[x.label].id)
@@ -1224,25 +1214,13 @@ inc_args(x::ReturnNode) = isdefined(x, :val) ? ReturnNode(__inc(x.val)) : x
 inc_args(x::Union{GotoIfNot,IDGotoIfNot}) = typeof(x)(__inc(x.cond), x.dest)
 inc_args(x::Union{GotoNode,IDGotoNode}) = x
 function inc_args(x::T) where {T<:Union{IDPhiNode,PhiNode}}
-    new_values = Vector{Any}(undef, length(x.values))
-    for n in eachindex(x.values)
-        if isassigned(x.values, n)
-            new_values[n] = __inc(x.values[n])
-        end
-    end
-    return T(x.edges, new_values)
+    return T(x.edges, _map_if_assigned!(__inc, similar(x.values), x.values))
 end
 inc_args(::Nothing) = nothing
 inc_args(x::GlobalRef) = x
 inc_args(x::PiNode) = PiNode(__inc(x.val), x.typ)
 function inc_args(x::PhiCNode)
-    new_values = Vector{Any}(undef, length(x.values))
-    for n in eachindex(x.values)
-        if isassigned(x.values, n)
-            new_values[n] = __inc(x.values[n])
-        end
-    end
-    return PhiCNode(new_values)
+    return PhiCNode(_map_if_assigned!(__inc, similar(x.values), x.values))
 end
 inc_args(x::UpsilonNode) = isdefined(x, :val) ? UpsilonNode(__inc(x.val)) : x
 
@@ -1345,11 +1323,7 @@ end
 # Identity forwards-pass, no-op reverse. No shared data.
 function make_ad_stmts!(stmt::IDPhiNode, line::ID, info::ADInfo)
     vals = stmt.values
-    new_vals = Vector{Any}(undef, length(vals))
-    for n in eachindex(vals)
-        isassigned(vals, n) || continue
-        new_vals[n] = inc_or_const(vals[n], info)
-    end
+    new_vals = _map_if_assigned!(v -> inc_or_const(v, info), similar(vals), vals)
 
     # It turns out to be really very important to do type inference correctly for PhiNodes.
     # For some reason, type inference really doesn't like it when you encounter mutually-
