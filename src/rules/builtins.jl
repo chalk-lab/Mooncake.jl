@@ -1300,13 +1300,13 @@ function lift(v::Core.SimpleVector, ẋ::Vector{Any}, c::Union{Nothing,IdDict})
         v, Any[tangent(lift(v[i], ẋ[i], d)) for i in 1:length(v)]
     )
 end
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{Core.SimpleVector,N,Vector{Any}}, lane::Integer, cache::IdDict
 ) where {N}
     p = primal(x)
     v = tangent(x)
     return Any[
-        _materialise_lane(Lifted{typeof(p[i]),N}(p[i], v[i]), lane, cache) for
+        _tangent_internal(Lifted{typeof(p[i]),N}(p[i], v[i]), lane, cache) for
         i in 1:length(p)
     ]
 end
