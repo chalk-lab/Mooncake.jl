@@ -1306,6 +1306,7 @@ for bounds in ((), (:inbounds,))
             # A NoDual parent can have a differentiable field (a SimpleVector, say).
             # Its zero partials are minted per read, so a write through the field is lost.
             tangent(x) isa NoDual && return zero_lifted(Val(Nw), y)
+            _check_field_storage(primal(x), tangent(x))
             V_i = _get_lifted_field(tangent(x), _name)
             return _read_lifted(Val(Nw), y, V_i, x, _name, $(bounds_vals...))
         end

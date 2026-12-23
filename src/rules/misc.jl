@@ -147,6 +147,7 @@ for order in ((), (:order,))
             # A NoDual parent can have a differentiable field (e.g. DataType.parameters).
             # Its zero partials are minted per read, so a write through the field is lost.
             tangent(x) isa NoDual && return zero_lifted(Val(Nw), primal_field)
+            _check_field_storage(primal(x), tangent(x))
             V_i = _get_lifted_field(tangent(x), f)
             return _read_lifted(Val(Nw), primal_field, V_i, x, f, $(order...))
         end
@@ -170,6 +171,11 @@ function _get_tangent_field(f::Union{Tangent,MutableTangent}, name, inbounds)
     return val(getfield(f.fields, name, inbounds))
 end
 @inline _get_lifted_field(V::Union{NamedTuple,Tuple,Complex}, name) = getfield(V, name)
+@inline _check_field_storage(p, V) = nothing
+@inline _check_field_storage(::Array, V::Nfwd.NDualArray) = Nfwd._check_block(V)
+@inline _check_field_storage(p::Array, V::Array) = Nfwd._check_storage(
+    length(V), 1, length(p)
+)
 # Every read refreshes a stale `ImmutableDual`, so a field the primal defines is set.
 @inline _get_lifted_field(V::ImmutableDual, name) = val(
     getfield(getfield(V, :fields), name)
@@ -180,6 +186,67 @@ end
     f = getfield(getfield(V, :fields), name)
     return is_init(f) ? val(f) : nothing
 end
+@static if VERSION >= v"1.11-rc4"
+    @inline function _get_lifted_field(
+        V::Nfwd.NDualArray{T,N,D,A}, name::Union{Symbol,Int}
+    ) where {T<:FloatOrComplex,N,D,A<:Array{T,D}}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        if name === :ref
+            # Growth may move into the prefix; retain the logical end as the read boundary.
+            ref = getfield(getfield(getfield(V, :partials_block), :parent), :ref)
+            prefix = (Core.memoryrefoffset(ref) - 1) ÷ N
+            return Nfwd.NDualMemoryRef{T,N,Memory{T}}(
+                getfield(V.primal, :ref),
+                Core.memoryrefnew(ref.mem),
+                prefix + length(V.primal),
+                prefix + 1,
+            )
+        end
+        return NoDual()
+    end
+    # Project the whole Memory over the ref's backing, so writes through either alias.
+    @inline function _get_lifted_field(
+        V::Nfwd.NDualMemoryRef{T,N,M}, name::Union{Symbol,Int}
+    ) where {T,N,M}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        if name === :mem
+            p = getfield(V, :primal)
+            primal_mem = getfield(p, :mem)
+            len = length(primal_mem)
+            bref = getfield(V, :partials_ref)
+            backing = getfield(bref, :mem)
+            start =
+                Core.memoryrefoffset(bref) +
+                (getfield(V, :col) - Core.memoryrefoffset(p)) * N
+            if start < 1 || start + N * len - 1 > length(backing)
+                msg = "the partials of a lifted `MemoryRef{$T}` do not cover its `Memory`"
+                throw(ArgumentError(msg))
+            end
+            # Branch on the ref, not the header: LLVM keeps allocations that reach a phi.
+            # An empty window takes the block's own ref, which `_new_` never dereferences.
+            ref = if len == 0
+                bref
+            else
+                Core.memoryrefnew(Core.memoryrefnew(backing), start, true)
+            end
+            flat = _new_(Vector{T}, ref, (N * len,))
+            return Nfwd.NDualArray{T,N,1,M}(primal_mem, PartialsBlock{T,2}(flat, (N, len)))
+        end
+        return NoDual()
+    end
+    @inline function _get_lifted_field(V::Array, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        return name === :ref ? getfield(V, :ref) : NoDual()
+    end
+    @inline function _get_lifted_field(V::MemoryRef, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        name === :mem && return getfield(V, :mem)
+        return NoDual()
+    end
+    @inline _get_lifted_field(::Memory, ::Union{Symbol,Int}) = NoDual()
+end
+# Fields of other `NDualArray` primals, such as a `CuArray`, read with no derivative.
+@inline _get_lifted_field(::Mooncake.Nfwd.NDualArray, _) = NoDual()
 
 # When the struct tangent is NoTangent (e.g. a non-differentiable type captured inside
 # another struct), field access also contributes no derivative.

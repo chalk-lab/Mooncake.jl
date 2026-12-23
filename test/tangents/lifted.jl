@@ -440,6 +440,13 @@ const NDAC_VecC64 = NDualArray{
                     @test length(ref.mem) == width * length(x.ref.mem)
                     @test Core.memoryrefoffset(ref) ==
                         width * (Core.memoryrefoffset(x.ref) - 1) + 1
+                    if !isempty(x)
+                        tangent_view(v, 1)[1] = 7.0
+                        mem = Mooncake._get_lifted_field(
+                            Mooncake._get_lifted_field(v, :ref), :mem
+                        )
+                        @test tangent_view(mem, 1)[Core.memoryrefoffset(x.ref)] == 7.0
+                    end
                 end
             end
         end

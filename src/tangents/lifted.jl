@@ -285,6 +285,7 @@ end
     return Base.inferencebarrier(out)
 end
 @inline _read_key(parent, name, rest...) = getfield(parent, name, rest...)
+@inline _read_key(parent::Array, inds::Tuple) = parent[inds...]
 @inline _read_key(parent::IdDict, key) = parent[key]
 # Immutable parents retain stale V, so replaced storage is rebuilt on every read.
 @inline _store_v!(parent, key, v) = nothing
@@ -292,7 +293,17 @@ end
     name = key isa Int ? fieldname(typeof(getfield(parent, :fields)), key) : key
     return _setfield_tangent!(parent, name, v)
 end
+@inline _store_v!(parent::Array, inds::Tuple, v) = (parent[inds...]=v; nothing)
 @inline _store_v!(parent::IdDict, key, v) = (parent[key]=v; nothing)
+@static if VERSION >= v"1.11-rc4"
+    @inline function _read_key(parent::MemoryRef, (ordering, boundscheck)::Tuple)
+        return memoryrefget(parent, ordering, boundscheck)
+    end
+    @inline function _store_v!(parent::MemoryRef, (ordering, boundscheck)::Tuple, v)
+        memoryrefset!(parent, v, ordering, boundscheck)
+        return nothing
+    end
+end
 
 @noinline function _throw_noncanonical_v(P, N, V, Vexp)
     throw(
@@ -357,6 +368,12 @@ tangent(d::Lifted) = d.rep
 _primal(x::Lifted) = primal(x)
 
 extract(d::Lifted) = (primal(d), tangent(d))
+Base.copy(x::Lifted{P,N}) where {P,N} = Lifted{P,N}(copy(primal(x)), copy(tangent(x)))
+# `copy` of an `NDualArray` would build an `Array` of duals; rebuild it over the new primal.
+function Base.copy(x::Lifted{P,N,<:NDualArray{T,N,D}}) where {P,N,T,D}
+    y = copy(primal(x))
+    return Lifted{P,N}(y, NDualArray{T,N,D,P}(y, copy(Nfwd._covered_block(tangent(x)))))
+end
 
 _copy(d::Lifted) = d
 

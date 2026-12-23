@@ -131,6 +131,9 @@ entries per element, and `size` derives the last dimension from its length. A
 `Matrix` cannot be resized, and on Julia 1.10 reshaping a `Vector` into one marks
 the vector as shared, after which `push!` throws.
 
+A rule builds a constant's storage once, so a numeric vector constant grown between
+calls gains zero partials when next read, while a structural one is refused.
+
 ### Testing
 
 Suppose that we have (somehow) produced a supposed forwards-rule. To check that it is correctly implemented, we must ensure that

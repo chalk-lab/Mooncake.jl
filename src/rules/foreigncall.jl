@@ -208,20 +208,38 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_reshape_array}},
-    ::Dual{Val{Array{P,M}}},
-    ::Dual{Tuple{Val{Any},Val{Any},Val{Any}}},
-    ::Dual, # nreq
-    ::Dual, # calling convention
-    x::Dual{Type{Array{P,M}}},
-    a::Dual{Array{P,N},Array{T,N}},
-    dims::Dual,
-) where {P,T,M,N}
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_reshape_array}},
+    ::Lifted{Val{Array{P,M}}},
+    ::Lifted{Tuple{Val{Any},Val{Any},Val{Any}}},
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    x::Lifted{Type{Array{P,M}}},
+    a::Lifted{Array{P,N},Nw,Array{T,N}},
+    dims::Lifted,
+) where {Nw,P,T,M,N}
     d = primal(dims)
     y = ccall(:jl_reshape_array, Array{P,M}, (Any, Any, Any), Array{P,M}, primal(a), d)
     dy = ccall(:jl_reshape_array, Array{T,M}, (Any, Any, Any), Array{T,M}, tangent(a), d)
-    return Dual(y, dy)
+    return Lifted{Array{P,M},Nw}(y, dy)
+end
+# Reshape primal and block without copying, so their aliasing agrees.
+function frule!!(
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_reshape_array}},
+    ::Lifted{Val{Array{P,M}}},
+    ::Lifted{Tuple{Val{Any},Val{Any},Val{Any}}},
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    x::Lifted{Type{Array{P,M}}},
+    a::Lifted{Array{P,N},Nw,<:NDualArray},
+    dims::Lifted,
+) where {Nw,P,M,N}
+    d = primal(dims)
+    y = ccall(:jl_reshape_array, Array{P,M}, (Any, Any, Any), Array{P,M}, primal(a), d)
+    Nfwd._check_block(tangent(a))
+    block = _share_block(getfield(tangent(a), :partials_block), (Nw, d...))
+    return Lifted{Array{P,M},Nw}(y, NDualArray{P,Nw,M,Array{P,M}}(y, block))
 end
 function rrule!!(
     ::CoDual{typeof(_foreigncall_)},
@@ -622,6 +640,14 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
             (lb=0.1, ub=150),
             x -> unsafe_pointer_to_objref(pointer_from_objref(x)),
             _x,
+        ),
+        # Forward reshapes element-wise V in lockstep with the primal.
+        (
+            false,
+            :none,
+            nothing,
+            x -> (v=[(x, 2x), (3x, 4x)]; r=reshape(v, 2, 1); r[1, 1][1] + r[2, 1][2]),
+            1.0,
         ),
         (
             false,

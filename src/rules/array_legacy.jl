@@ -85,24 +85,25 @@ end
 
 # Shared vectors cannot be resized: detaching their tangent buffer loses reverse gradients.
 # Julia 1.10 jl_array_t stores isshared in bit 14 after data and length.
-@inline function _check_resizable(a::Vector, da::Vector{T}, sz=nothing) where {T}
+# `lanes` scales `sz` for a partials block, which holds `lanes` entries per element.
+@inline function _check_resizable(a::Vector, da::Vector{T}, sz=nothing, lanes=1) where {T}
     (iszero(Base.elsize(Vector{T})) || (isconcretetype(T) && ismutabletype(T))) &&
         return nothing
     flags = unsafe_load(Ptr{UInt16}(pointer_from_objref(da) + 2sizeof(Int)))
     iszero(flags & 0x4000) && return nothing
-    return _check_shared_resizable(a, da, sz, flags)
+    return _check_shared_resizable(a, da, sz, flags, lanes)
 end
 
-@noinline function _check_shared_resizable(a, da, sz, da_flags)
+@noinline function _check_shared_resizable(a, da, sz, da_flags, lanes)
     if sz !== nothing
         changes_storage = false
-        for x in (a, da)
+        for (x, requested) in ((a, sz), (da, lanes * sz))
             GC.@preserve x begin
                 p = pointer_from_objref(x)
                 flags = x === da ? da_flags : unsafe_load(Ptr{UInt16}(p + 2sizeof(Int)))
                 offset = unsafe_load(Ptr{UInt32}(p + 2sizeof(Int) + 4))
                 capacity = unsafe_load(Ptr{UInt}(p + 3sizeof(Int) + 8))
-                n = max(UInt(sz), UInt(length(x)) + offset)
+                n = max(UInt(requested), UInt(length(x)) + offset)
                 # jl_array_sizehint shrinks owned buffers when over one eighth is released.
                 how = flags & 0x0003
                 changes_storage |=
@@ -120,12 +121,23 @@ end
     )
 end
 
+# The storage that moves with a vector's elements, and its entries per element: a numeric
+# vector's partials block is element-major, so `d` elements span `N * d` of its entries.
+@inline _flat_storage(v::Array) = (v, 1)
+@inline function _flat_storage(v::NDualArray{T,N}) where {T,N}
+    Nfwd._check_block(v)
+    return getfield(getfield(v, :partials_block), :parent), N
+end
+
 @is_primitive MinimalCtx Tuple{typeof(Base._deletebeg!),Vector,Integer}
-function frule!!(::Dual{typeof(Base._deletebeg!)}, a::Dual{<:Vector}, d::Dual{<:Integer})
-    _check_resizable(primal(a), tangent(a))
+function frule!!(
+    ::Lifted{typeof(Base._deletebeg!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._deletebeg!(primal(a), primal(d))
-    Base._deletebeg!(tangent(a), primal(d))
-    return zero_dual(nothing)
+    Base._deletebeg!(da, w * primal(d))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._deletebeg!)}, _a::CoDual{<:Vector}, _delta::CoDual{<:Integer}
@@ -150,11 +162,14 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(Base._deleteend!),Vector,Integer}
-function frule!!(::Dual{typeof(Base._deleteend!)}, a::Dual{<:Vector}, d::Dual{<:Integer})
-    _check_resizable(primal(a), tangent(a))
+function frule!!(
+    ::Lifted{typeof(Base._deleteend!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._deleteend!(primal(a), primal(d))
-    Base._deleteend!(tangent(a), primal(d))
-    return zero_dual(nothing)
+    Base._deleteend!(da, w * primal(d))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._deleteend!)}, _a::CoDual{<:Vector}, _delta::CoDual{<:Integer}
@@ -187,15 +202,16 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(Base._deleteat!),Vector,Integer,Integer}
 function frule!!(
-    ::Dual{typeof(Base._deleteat!)},
-    a::Dual{<:Vector},
-    i::Dual{<:Integer},
-    delta::Dual{<:Integer},
-)
-    _check_resizable(primal(a), tangent(a))
+    ::Lifted{typeof(Base._deleteat!),N},
+    a::Lifted{<:Vector,N},
+    i::Lifted{<:Integer,N},
+    delta::Lifted{<:Integer,N},
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._deleteat!(primal(a), primal(i), primal(delta))
-    Base._deleteat!(tangent(a), primal(i), primal(delta))
-    return zero_dual(nothing)
+    Base._deleteat!(da, w * (primal(i) - 1) + 1, w * primal(delta))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._deleteat!)},
@@ -227,12 +243,13 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(Base._growbeg!),Vector,Integer}
 function frule!!(
-    ::Dual{typeof(Base._growbeg!)}, a::Dual{<:Vector{T}}, d::Dual{<:Integer}
-) where {T}
-    _check_resizable(primal(a), tangent(a))
+    ::Lifted{typeof(Base._growbeg!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._growbeg!(primal(a), primal(d))
-    Base._growbeg!(tangent(a), primal(d))
-    return zero_dual(nothing)
+    Base._growbeg!(da, w * primal(d))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._growbeg!)}, _a::CoDual{<:Vector{T}}, _delta::CoDual{<:Integer}
@@ -252,11 +269,14 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(Base._growend!),Vector,Integer}
-function frule!!(::Dual{typeof(Base._growend!)}, a::Dual{<:Vector}, d::Dual{<:Integer})
-    _check_resizable(primal(a), tangent(a))
+function frule!!(
+    ::Lifted{typeof(Base._growend!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._growend!(primal(a), primal(d))
-    Base._growend!(tangent(a), primal(d))
-    return zero_dual(nothing)
+    Base._growend!(da, w * primal(d))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._growend!)}, _a::CoDual{<:Vector}, _delta::CoDual{<:Integer}
@@ -277,12 +297,16 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(Base._growat!),Vector,Integer,Integer}
 function frule!!(
-    ::Dual{typeof(Base._growat!)}, a::Dual{<:Vector}, i::Dual{<:Integer}, d::Dual{<:Integer}
-)
-    _check_resizable(primal(a), tangent(a))
+    ::Lifted{typeof(Base._growat!),N},
+    a::Lifted{<:Vector,N},
+    i::Lifted{<:Integer,N},
+    d::Lifted{<:Integer,N},
+) where {N}
+    da, w = _flat_storage(tangent(a))
+    _check_resizable(primal(a), da)
     Base._growat!(primal(a), primal(i), primal(d))
-    Base._growat!(tangent(a), primal(i), primal(d))
-    return zero_dual(nothing)
+    Base._growat!(da, w * (primal(i) - 1) + 1, w * primal(d))
+    return zero_lifted(Val(N), nothing)
 end
 function rrule!!(
     ::CoDual{typeof(Base._growat!)},
@@ -308,10 +332,13 @@ function rrule!!(
 end
 
 @is_primitive MinimalCtx Tuple{typeof(sizehint!),Vector,Integer}
-function frule!!(::Dual{typeof(sizehint!)}, x::Dual{<:Vector}, sz::Dual{<:Integer})
-    _check_resizable(primal(x), tangent(x), primal(sz))
+function frule!!(
+    ::Lifted{typeof(sizehint!),N}, x::Lifted{<:Vector,N}, sz::Lifted{<:Integer,N}
+) where {N}
+    dx, w = _flat_storage(tangent(x))
+    _check_resizable(primal(x), dx, primal(sz), w)
     sizehint!(primal(x), primal(sz))
-    sizehint!(tangent(x), primal(sz))
+    sizehint!(dx, w * primal(sz))
     return x
 end
 function rrule!!(f::CoDual{typeof(sizehint!)}, x::CoDual{<:Vector}, sz::CoDual{<:Integer})
@@ -357,17 +384,37 @@ end
 @is_primitive MinimalCtx Tuple{
     typeof(unsafe_copyto!),Array{T},Any,Array{T},Any,Any
 } where {T}
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(unsafe_copyto!),Array{Any},Any,Array,Any,Any
+}
 function frule!!(
-    ::Dual{typeof(unsafe_copyto!)},
-    dest::Dual{<:Array{T}},
-    doffs::Dual,
-    src::Dual{<:Array{T}},
-    soffs::Dual,
-    n::Dual,
-) where {T}
+    ::Lifted{typeof(unsafe_copyto!),N},
+    dest::Lifted{<:Array{T},N,<:NDualArray},
+    doffs::Lifted,
+    src::Lifted{<:Array{T},N,<:NDualArray},
+    soffs::Lifted,
+    n::Lifted,
+) where {N,T}
+    _n = primal(n)
+    ddest, _ = _flat_storage(tangent(dest))
+    dsrc, _ = _flat_storage(tangent(src))
+    Base.unsafe_copyto!(primal(dest), primal(doffs), primal(src), primal(soffs), _n)
+    Base.unsafe_copyto!(
+        ddest, N * (primal(doffs) - 1) + 1, dsrc, N * (primal(soffs) - 1) + 1, N * _n
+    )
+    return dest
+end
+function frule!!(
+    ::Lifted{typeof(unsafe_copyto!),N},
+    dest::Lifted{<:Array,N,<:Array},
+    doffs::Lifted,
+    src::Lifted{<:Array,N},
+    soffs::Lifted,
+    n::Lifted,
+) where {N}
     _n = primal(n)
     Base.unsafe_copyto!(primal(dest), primal(doffs), primal(src), primal(soffs), _n)
-    Base.unsafe_copyto!(tangent(dest), primal(doffs), tangent(src), primal(soffs), _n)
+    copyto!(tangent(dest), primal(doffs), tangent(src), primal(soffs), _n)
     return dest
 end
 function rrule!!(
@@ -415,16 +462,41 @@ function rrule!!(
     return dest, unsafe_copyto_pb!!
 end
 
+# Forward only: the derived rule copies through raw `jl_array_ptr` pointers.
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(complex),Array{P,D}
+} where {P<:IEEEFloat,D}
+function frule!!(
+    ::Lifted{typeof(complex),N}, x::Lifted{Array{P,D},N,<:NDualArray}
+) where {N,P<:IEEEFloat,D}
+    y = complex(primal(x))
+    blk = Nfwd._covered_block(tangent(x))
+    new_block = PartialsBlock(complex.(getfield(blk, :parent)), getfield(blk, :dims))
+    return Lifted{typeof(y),N}(y, NDualArray{Complex{P},N,D,typeof(y)}(y, new_block))
+end
+
 Base.@propagate_inbounds function frule!!(
-    ::Dual{typeof(Core.arrayref)},
-    inbounds::Dual{Bool},
-    x::Dual{<:Array},
-    inds::Vararg{Dual{Int},N},
-) where {N}
+    ::Lifted{typeof(Core.arrayref),Nw},
+    inbounds::Lifted{Bool,Nw},
+    x::Lifted{Array{T,D},Nw,<:NDualArray},
+    inds::Vararg{Lifted{Int,Nw},M},
+) where {Nw,T,D,M}
     _inds = tuple_map(primal, inds)
     y = arrayref(primal(inbounds), primal(x), _inds...)
-    dy = arrayref(primal(inbounds), tangent(x), _inds...)
-    return Dual(y, dy)
+    return Lifted{T,Nw}(y, tangent(x)[_inds...])
+end
+Base.@propagate_inbounds function frule!!(
+    ::Lifted{typeof(Core.arrayref),Nw},
+    inbounds::Lifted{Bool,Nw},
+    x::Lifted{<:Array,Nw,<:Array},
+    inds::Vararg{Lifted{Int,Nw},M},
+) where {Nw,M}
+    _inds = tuple_map(primal, inds)
+    y = arrayref(primal(inbounds), primal(x), _inds...)
+    _check_field_storage(primal(x), tangent(x))
+    v = tangent(x)
+    dy = isassigned(v, _inds...) ? arrayref(primal(inbounds), v, _inds...) : nothing
+    return _read_lifted(Val(Nw), y, dy, x, _inds)
 end
 Base.@propagate_inbounds function rrule!!(
     ::CoDual{typeof(Core.arrayref)},
@@ -450,15 +522,16 @@ Base.@propagate_inbounds function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(Core.arrayset)},
-    inbounds::Dual{Bool},
-    A::Dual{<:Array},
-    v::Dual,
-    inds::Dual{Int}...,
-)
+    ::Lifted{typeof(Core.arrayset),Nw},
+    inbounds::Lifted{Bool,Nw},
+    A::Lifted{<:Array,Nw},
+    v::Lifted,
+    inds::Vararg{Lifted{Int,Nw},M},
+) where {Nw,M}
     _inds = tuple_map(primal, inds)
     Core.arrayset(primal(inbounds), primal(A), primal(v), _inds...)
-    Core.arrayset(primal(inbounds), tangent(A), tangent(v), _inds...)
+    # An `NDualArray` writes the lanes of `v` into its partials block.
+    tangent(A)[_inds...] = tangent(v)
     return A
 end
 function rrule!!(
@@ -521,15 +594,15 @@ function isbits_arrayset_rrule(
     return A, isbits_arrayset_pullback!!
 end
 
-function frule!!(::Dual{typeof(Core.arraysize)}, X, dim)
-    return zero_dual(Core.arraysize(primal(X), primal(dim)))
+function frule!!(::Lifted{typeof(Core.arraysize),N}, X::Lifted, dim::Lifted) where {N}
+    return zero_lifted(Val(N), Core.arraysize(primal(X), primal(dim)))
 end
 function rrule!!(f::CoDual{typeof(Core.arraysize)}, X, dim)
     return zero_fcodual(Core.arraysize(primal(X), primal(dim))), NoPullback(f, X, dim)
 end
 
 @is_primitive MinimalCtx Tuple{typeof(copy),Array}
-frule!!(::Dual{typeof(copy)}, a::Dual{<:Array}) = Dual(copy(primal(a)), copy(tangent(a)))
+frule!!(::Lifted{typeof(copy)}, a::Lifted{<:Array}) = copy(a)
 function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Array})
     dx = tangent(a)
     dy = copy(dx)
@@ -560,8 +633,8 @@ _copy_dict_field_v(::Any, v::AbstractArray) = copy(v)
 
 @is_primitive MinimalCtx Tuple{typeof(fill!),Array{<:Union{UInt8,Int8}},Integer}
 function frule!!(
-    ::Dual{typeof(fill!)}, a::Dual{<:Array{<:Union{UInt8,Int8}}}, x::Dual{<:Integer}
-)
+    ::Lifted{typeof(fill!),N}, a::Lifted{<:Array{<:Union{UInt8,Int8}},N}, x::Lifted
+) where {N}
     fill!(primal(a), primal(x))
     return a
 end
@@ -590,6 +663,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         # Old foreigncall wrappers.
         (true, :stability, nothing, Array{Float64,0}, undef),
         (true, :stability, nothing, Array{Float64,1}, undef, 5),
+        (true, :stability, nothing, Vector{Union{}}, undef, 0),
         (true, :stability, nothing, Array{Float64,2}, undef, 5, 4),
         (true, :stability, nothing, Array{Float64,3}, undef, 5, 4, 3),
         (true, :stability, nothing, Array{Float64,4}, undef, 5, 4, 3, 2),
@@ -613,7 +687,12 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (true, :stability, nothing, Base._growend!, randn(5), 3),
         (true, :stability, nothing, Base._growat!, randn(5), 2, 2),
         (false, :stability, nothing, sizehint!, randn(5), 10),
+        # Complex vectors check that the frules cover the whole `@is_primitive`.
+        (false, :stability, nothing, Base._deletebeg!, randn(ComplexF64, 5), 2),
+        (false, :stability, nothing, Base._deleteat!, randn(ComplexF64, 5), 2, 2),
+        (false, :stability, nothing, sizehint!, randn(ComplexF64, 5), 10),
         (false, :stability, nothing, unsafe_copyto!, randn(4), 2, randn(3), 1, 2),
+        (false, :none, nothing, unsafe_copyto!, [0.0], 1, fill(2.0), 1, 1),
         (
             false,
             :stability,
@@ -717,6 +796,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         ),
         (false, :stability, nothing, Core.arraysize, randn(5, 4, 3), 2),
         (false, :stability, nothing, Core.arraysize, randn(5, 4, 3, 2, 1), 100),
+        (false, :none, (mode=ForwardMode,), complex, randn(3)),
     ]
     memory = Any[_x, _dx, _a, _da, _b, _db]
     return test_cases, memory
@@ -742,5 +822,12 @@ function derived_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 3, 1, 2),
         (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 3, 2),
     ]
+    # Resizing one header of a block shared with another detaches it from the other's partials.
+    resize_shared(f, x, args) = f(vec(reshape(x, 1, 2)), args...)
+    for (f, args) in
+        ((Base._growbeg!, (1,)), (Base._deleteat!, (2, 1)), (sizehint!, (100,)))
+        opts = (throws=(; msg="shares memory with another array"), mode=ForwardMode)
+        push!(test_cases, (false, :none, opts, resize_shared, f, [2.0, 3.0], args))
+    end
     return test_cases, Any[]
 end
