@@ -52,18 +52,21 @@ access them through `primal(x)` and `tangent(x)`.
 
 The representation depends on the primal type:
 
-| Primal type                                            | Forward representation                          |
-|--------------------------------------------------------|-------------------------------------------------|
-| IEEE floating-point scalar `P`                         | `NDual{P,N}`, containing the value and partials |
-| `Complex{P}` with IEEE floating-point `P`              | `Complex{NDual{P,N}}`                           |
-| `Array{T,D}` with concrete `T <: FloatOrComplex`       | `NDualArray`                                    |
-| `Base.RefValue{T}` with concrete `T <: FloatOrComplex` | `NDualRef{T,N}`                                 |
-| Other `Array{T,D}`                                     | `Array{dual_type(Val(N), T),D}`                 |
-| `Ptr{T}`                                               | `PointerDual{N}`                                |
-| Differentiable tuple or named tuple                    | Per-element forward representations             |
-| Struct with the default structural representation      | `ImmutableDual` or `MutableDual` over fields    |
-| Fieldless differentiable `P`, e.g. `Core.BFloat16`     | `NTuple{N,tangent_type(P)}`, one per lane       |
-| Concrete type whose tangent is `NoTangent`             | `NoDual`                                        |
+| Primal type                                            | Forward representation                            |
+|--------------------------------------------------------|---------------------------------------------------|
+| IEEE floating-point scalar `P`                         | `NDual{P,N}`, containing the value and partials   |
+| `Complex{P}` with IEEE floating-point `P`              | `Complex{NDual{P,N}}`                             |
+| `Array{T,D}` with concrete `T <: FloatOrComplex`       | `NDualArray`                                      |
+| `Memory{T}` with concrete `T <: FloatOrComplex`        | `NDualArray`                                      |
+| `MemoryRef{T}` with concrete `T <: FloatOrComplex`     | `NDualMemoryRef`                                  |
+| `Base.RefValue{T}` with concrete `T <: FloatOrComplex` | `NDualRef{T,N}`                                   |
+| Other `Array{T,D}`                                     | `Array{dual_type(Val(N), T),D}`                   |
+| Other `Memory{T}` or `MemoryRef{T}`                    | `Memory` or `MemoryRef` of `dual_type(Val(N), T)` |
+| `Ptr{T}`                                               | `PointerDual{N}`                                  |
+| Differentiable tuple or named tuple                    | Per-element forward representations               |
+| Struct with the default structural representation      | `ImmutableDual` or `MutableDual` over fields      |
+| Fieldless differentiable `P`, e.g. `Core.BFloat16`     | `NTuple{N,tangent_type(P)}`, one per lane         |
+| Concrete type whose tangent is `NoTangent`             | `NoDual`                                          |
 
 The representation of a struct field that may be uninitialised is wrapped in
 `PossiblyUninitTangent`, as in the struct's tangent type. A non-concrete primal
@@ -73,8 +76,9 @@ type gives an upper bound, often `Any`.
 `Vector{Int}` has a `Vector{NoDual}` representation, while a
 `Vector{Vector{Float64}}` contains `NDualArray` representations of its elements.
 Default structural representations recurse through fields; specialised types can
-supply their own representation. `dual_type` defines the forward contract, while
-`tangent_type` defines the reverse tangent contract.
+supply their own representation, with the methods listed under
+[Forward-mode counterpart](@ref custom-forward-representation). `dual_type` defines the
+forward contract, while `tangent_type` defines the reverse tangent contract.
 
 At width one, `lift(p, dp)` and `unlift(x)` convert to and from a primal and an
 ordinary Mooncake tangent. `tangent(slot, k)` materialises lane `k` as a reverse
@@ -130,6 +134,11 @@ The flat `Vector` also lets the partials grow with the primal: `parent` grows by
 entries per element, and `size` derives the last dimension from its length. A
 `Matrix` cannot be resized, and on Julia 1.10 reshaping a `Vector` into one marks
 the vector as shared, after which `push!` throws.
+
+A rule builds a constant's representation once, but the constant's fields and elements can
+be replaced between calls. Each read therefore goes through [`Mooncake._read_lifted`](@ref),
+which compares the representation with the current primal and builds a new one, with zero
+partials, if they no longer match.
 
 A rule builds a constant's storage once, so a numeric vector constant grown between
 calls gains zero partials when next read, while a structural one is refused.

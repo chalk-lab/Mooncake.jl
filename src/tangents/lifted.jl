@@ -375,8 +375,10 @@ end
     msg =
         "`$P` has a custom reverse tangent type but no `dual_type` method, and the structural " *
         "forward lift applies only where the reverse tangent is a `$Tt`. Define " *
-        "`dual_type(::Val{N}, ::Type{$P})` together with its seed factories and " *
-        "`_lift_internal`."
+        "`dual_type(::Val{N}, ::Type{$P})` together with `_lift_internal`, " *
+        "`_tangent_internal` and `tangent_dim`. Unless it returns `NoDual` or a `$wrapper`, " *
+        "also define `_zero_dual_internal`, `_uninit_dual_internal`, " *
+        "`_randn_dual_internal` and `_basis_lifted_internal!!`."
     return :(
         if tangent_type($P) === NoTangent
             NoDual
@@ -754,7 +756,6 @@ end
 end
 
 @static if VERSION >= v"1.11-rc4"
-    # Storage dispatch keeps numeric seeds separate from element-wise factories.
     # MemoryRef blocks cover the whole backing Memory, with the ref's column at its offset.
     @inline function _zero_dual(
         ::NumericStorage, ::Val{N}, p::MemoryRef{E}
@@ -799,8 +800,7 @@ for factory in (:zero_dual, :uninit_dual, :randn_dual)
             return v
         end
     end
-    # Gate tuple seeds on dual_type: even the empty tuple seeds to NoDual, while the
-    # private _dual_tuple_v recursion base remains Tuple{}.
+    # `dual_type` collapses a non-differentiable tuple, the empty one included, to `NoDual`.
     @eval @inline function $factory(w::Val{N}, $(rng_args...), x::Tuple) where {N}
         dual_type(w, typeof(x)) === NoDual && return NoDual()
         return map(xi -> $factory(w, $(rng_vals...), xi), x)
@@ -914,7 +914,7 @@ end
 # ── Cached seed factories ─────────────────────────────────────────────────────
 
 # Julia 1.10 has no Memory: key on (_storage_id, length) and share the cached block's
-# parent across reshapes. Every factory uses this; owned runs only on a cache miss.
+# parent across reshapes. `owned` builds the block, on a cache miss only.
 @static if VERSION < v"1.11-rc4"
     @inline function _cached_array_dual(
         w::Val{N}, x::Array, d::MaybeCache, owned::F
@@ -942,9 +942,18 @@ struct StorageTracker
     later::Vector{Any}
 end
 
-# Visit array storage at seed entry, before aliases are coalesced. Only record: the first
-# header is untyped here, so testing it would dispatch at runtime in every array seed.
+"""
+    _visit_storage(x, cache)
+
+Record the array `x` for the check that refuses two headers over one storage.
+
+Call it first in the `_zero_dual_internal` method of a new array type, unless that method
+passes `cache` to the `_zero_dual_internal` method of the array holding its storage. The type
+also needs a `_storage_id(x)` method returning the owner of that storage. Without both,
+[`tangent_dim`](@ref) counts shared entries twice instead of throwing.
+"""
 @inline function _visit_storage(p, cache)
+    # Only record: the first header is untyped, so testing it would dispatch at runtime.
     haskey(cache, Val(:visit_storage)) || return nothing
     tangent_type(eltype(p)) === NoTangent && return nothing
     tracker = cache[Val(:visit_storage)]::StorageTracker
@@ -952,8 +961,26 @@ end
     return nothing
 end
 
-# Cache-aware seeds register mutable shells before recursion to preserve cycles and aliases.
-# A type with its own V extends these; the cache-free factories fall back to them.
+let doc = """
+        _zero_dual_internal(w::Val{N}, x, cache)
+        _uninit_dual_internal(w::Val{N}, x, cache)
+        _randn_dual_internal(w::Val{N}, rng::AbstractRNG, x, cache)
+
+    Return the width-`N` representation `dual_type(w, typeof(x))` of `x`, with zero, unspecified
+    or `randn(rng)` partials.
+
+    Call [`zero_lifted`](@ref) and its siblings, which create `cache`; define these methods for a
+    type with its own V. If V holds storage, return the one in `cache` for an `x` seen before,
+    and register a new one before building its parts, so that cycles terminate. Pass `cache` on to
+    the parts. `cache` is an `IdDict`, or a `NoCache`, which stores nothing, when the whole V being
+    built is isbits; a type with an isbits V receives either.
+    """
+    for f in (:_zero_dual_internal, :_uninit_dual_internal)
+        @eval @doc $doc $f(::Val, x, ::MaybeCache)
+    end
+    @eval @doc $doc _randn_dual_internal(::Val, ::AbstractRNG, x, ::MaybeCache)
+end
+
 for (factory, internal) in (
     (:zero_dual, :_zero_dual_internal),
     (:uninit_dual, :_uninit_dual_internal),
@@ -1228,8 +1255,6 @@ end
 @inline function Nfwd.tangent_view(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
     return Nfwd.tangent_view(tangent(x), lane)
 end
-# `NDualMemoryRef` / `MemoryRef` / `Core.memoryref` are 1.11+; gate to avoid an
-# `UndefVarError` at precompile on 1.10.
 @static if VERSION >= v"1.11-rc4"
     @inline function _tangent_internal(
         x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, ::Nothing
@@ -1489,9 +1514,17 @@ end
 
 # ── Constant reads ────────────────────────────────────────────────────────────
 
-# A constant's V is built once, so a field or element read from it can hold another value,
-# other storage or another type; `nothing` tells the read site to rebuild over the current
-# primal.
+"""
+    _read_lifted(::Val{N}, p, v)
+    _read_lifted(::Val{N}, p, v, x::Lifted, key, rest...)
+
+Return a slot for `p`, just read from another slot, over its representation `v`.
+
+A constant's V is built once, so `p` may have replaced the value that `v` was built for. The
+first form then returns `nothing`; the second, for rules that read `x` at `key`, returns a slot
+with zero partials instead. By default a type with its own V has only the type of `v` checked:
+define the first form if V holds an array or number of the primal, or a stale `v` passes.
+"""
 @inline function _read_lifted(::Val{N}, p::P, v) where {N,P}
     # A stale pointer V is safe: dereferencing rules refuse a constant's `NoDual`-source V.
     p isa Ptr &&
@@ -1778,8 +1811,6 @@ end
 end
 @inline _lift_internal(x::Ptr, ẋ::Ptr, _) = Lifted{typeof(x),1}(x, (ẋ,))
 @static if VERSION >= v"1.11-rc4"
-    # The eltype bound must match the array lift's, or a ref falls through to the
-    # element-wise lift.
     @inline function _lift_internal(
         ::NumericStorage, x::MemoryRef{T}, ẋ::MemoryRef{T}, c::Union{Nothing,IdDict}
     ) where {T<:FloatOrComplex}
@@ -1804,9 +1835,7 @@ end
         c[x] = lifted
         return lifted
     end
-    # General element-wise `MemoryRef` lift (non-float / nested / `Any` / `NoTangent`
-    # element): lift the `.mem` via the Memory lift, then `memoryref` at the
-    # offset. Numeric storage uses the `NDualMemoryRef` methods above.
+    # A `MemoryRef` cannot be built field by field, so take a ref into its `Memory`'s V.
     @inline function _lift_internal(
         ::StructuralStorage, x::MemoryRef, ẋ::MemoryRef, c::Union{Nothing,IdDict}
     )
