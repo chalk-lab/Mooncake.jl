@@ -919,7 +919,7 @@ const NDAC_VecC64 = NDualArray{
 
     @testset "lift refuses seeds that differ over one storage" begin
         a, b, r, s = [1.0, 2.0, 3.0], [(1.0,), (2.0,)], Ref(1.0), LiftedTest_RefF(1.0)
-        e = Any[[1.0]]
+        e, d = Any[[1.0]], IdDict(:a => 1.0)
         cases = Any[
             (a, reshape(a, 3, 1)) => (ones(3), fill(10.0, 3, 1)),
             (a, a) => (ones(3), fill(10.0, 3)),
@@ -927,6 +927,7 @@ const NDAC_VecC64 = NDualArray{
             (b, b) => ([(1.0,), (2.0,)], [(1.0,), (3.0,)]),
             (r, r) => (zero_tangent(r), randn_tangent(StableRNG(1), r)),
             (s, s) => (zero_tangent(s), randn_tangent(StableRNG(1), s)),
+            (d, d) => (IdDict(:a => 1.0), IdDict(:a => 2.0)),
             # Either order: an element seed of another kind or size never agrees.
             (e, e) => (Any[[1.0]], Any[NoTangent()]),
             (e, e) => (Any[NoTangent()], Any[[1.0]]),

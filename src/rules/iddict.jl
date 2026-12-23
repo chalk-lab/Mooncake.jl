@@ -175,14 +175,25 @@ end
     length(ẋ) == length(x) && all(k -> haskey(ẋ, k), keys(x)) && return nothing
     throw(DimensionMismatch("an `IdDict` seed must have exactly its primal's keys"))
 end
+# `isequal` on dicts compares mutable tangents by identity and does not terminate on a cycle.
+function _seed_eq(a::IdDict, b::IdDict, seen)
+    (a === b || haskey(seen, (a, b))) && return true
+    seen[(a, b)] = nothing
+    length(a) == length(b) || return false
+    return all(k -> haskey(b, k) && _seed_eq(a[k], b[k], seen), keys(a))
+end
 # Register the shell before recursion to preserve aliases and terminate cycles.
 function _lift_internal(x::IdDict{K,V}, ẋ::IdDict, d::IdDict) where {K,V}
     _check_seed_size(x, ẋ)
-    haskey(d, x) && return d[x]::Lifted{IdDict{K,V},1}
+    if haskey(d, x)
+        lifted, seed = d[x]::Tuple{Lifted{IdDict{K,V},1},IdDict}
+        seed === ẋ || _seed_eq(seed, ẋ, IdDict{Any,Nothing}()) || _throw_conflicting_seeds()
+        return lifted
+    end
     DV = dual_type(Val(1), V)
     out = IdDict{K,DV}()
     lifted = Lifted{IdDict{K,V},1}(x, out)
-    d[x] = lifted
+    d[x] = (lifted, ẋ)  # `_check_seed!` would allocate for every dict, even one reached once
     for (k, v) in x
         out[k] = tangent(_lift_internal(v, ẋ[k], d))
     end

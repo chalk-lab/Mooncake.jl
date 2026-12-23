@@ -99,6 +99,10 @@ function _lift_internal(x::MistyClosure, ẋ::MistyClosureTangent, c::IdDict)
         x, MistyClosureTangent(lifted_captures, ẋ.dual_callable)
     )
 end
+# Each tangent builds its own `dual_callable`, so only the captures distinguish seeds.
+function _seed_eq(a::MistyClosureTangent, b::MistyClosureTangent, seen)
+    return _seed_eq(a.captures_tangent, b.captures_tangent, seen)
+end
 
 function _tangent_internal(
     x::Lifted{P,N,MistyClosureTangent}, lane::Integer, cache::IdDict

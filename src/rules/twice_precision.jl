@@ -78,6 +78,10 @@ end
     return ntuple(_ -> TWP{F}(randn(rng, F), randn(rng, F)), Val(N))
 end
 @inline _lift_internal(x::TWP{F}, ẋ::TWP{F}, _) where {F} = Lifted{TWP{F},1}(x, (ẋ,))
+# `==` on this type compares bits, so it separates signed zeros.
+@inline _seed_eq(a::T, b::T, seen) where {T<:TWP} = _seed_eq(
+    (a.hi, a.lo), (b.hi, b.lo), seen
+)
 # Treat the partial tuple as one scalar dimension; its unit direction is TWP(1, 0).
 @inline tangent_dim(::TWP, ::IdDict{Any,Any}) = 1
 # Require a nonempty tuple to bind F (Aqua unbound_args); basis seeds have N >= 1.
