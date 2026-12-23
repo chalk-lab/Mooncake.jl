@@ -518,7 +518,6 @@ function Mooncake._dot_internal(c::Mooncake.MaybeCache, t::TangentForA{Tx}, s::T
     if !(t.a isa Mooncake.NoTangent)
         res += Mooncake._dot_internal(c, t.a, s.a)
     end
-    c[key] = res
     return res
 end
 
