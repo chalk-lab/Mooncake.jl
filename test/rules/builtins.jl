@@ -166,6 +166,7 @@ foo_throws(e) = throw(e)
             msg="Mooncake cannot differentiate pointer operations without matching tangent storage, " *
                 "e.g. a `Ptr{Float64}` into a `Vector{UInt8}` or a `Vector{Tuple{Int,Float64}}`, " *
                 "or casting a pointer into differentiable memory to `Ptr{Int}`.",
+            mode=ReverseMode,
         )
     end
 

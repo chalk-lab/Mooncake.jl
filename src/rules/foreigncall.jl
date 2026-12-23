@@ -10,7 +10,7 @@ end
 # Fallback foreigncall rules. This is a sufficiently common special case, that it's worth
 # creating an informative error message, so that users have some chance of knowing why
 # they're not able to differentiate a piece of code.
-function frule!!(::Dual{typeof(_foreigncall_)}, args...)
+function frule!!(::Lifted{typeof(_foreigncall_)}, args...)
     return throw_missing_foreigncall_rule_error(:frule!!, args...)
 end
 function rrule!!(::CoDual{typeof(_foreigncall_)}, args...)
@@ -87,15 +87,34 @@ end
 
 # A null tangent pointer also refuses recovering an object whose tangent layout differs.
 @is_primitive MinimalCtx Tuple{typeof(pointer_from_objref),Any}
-function frule!!(::Dual{typeof(pointer_from_objref)}, x)
+# Whether a forward value of this type can hold partials; unknown shapes are assumed to.
+@foldable _has_partials(::Type) = true
+@foldable _has_partials(::Type{NoDual}) = false
+@foldable _has_partials(::Type{MutableDual{F}}) where {F} = _has_partials(F)
+@foldable _has_partials(::Type{ImmutableDual{F}}) where {F} = _has_partials(F)
+@foldable _has_partials(::Type{PossiblyUninitTangent{T}}) where {T} = _has_partials(T)
+@foldable _has_partials(::Type{NamedTuple{K,T}}) where {K,T} = _has_partials(T)
+@foldable _has_partials(::Type{T}) where {T<:Tuple} = any(_has_partials, fieldtypes(T))
+@foldable _has_partials(::Type{A}) where {A<:_BuiltinArrays} = _has_partials(eltype(A))
+# `Union{}` matches the tuple and array methods; it is uninhabited, so holds no partials.
+@foldable _has_partials(::Type{Union{}}) = false
+
+# The tangent object's type is the source tag, so re-typed access through its address refuses.
+function frule!!(::Lifted{typeof(pointer_from_objref),Nw}, x::Lifted) where {Nw}
     y = pointer_from_objref(primal(x))
-    dx = tangent(x)
-    dy = Ptr{NoTangent}(C_NULL)
-    if !(dx isa NoTangent)
-        dy = bitcast(Ptr{NoTangent}, pointer_from_objref(dx))
-        dy = _build_tangent_ptr(dy, typeof(primal(x)), typeof(dx), Val(true))
+    tx = tangent(x)
+    taddr = if tx isa NoDual
+        Ptr{NoTangent}(C_NULL)
+    elseif ismutable(tx)
+        S = _has_partials(typeof(tx)) ? typeof(tx) : NoTangent
+        bitcast(Ptr{S}, pointer_from_objref(tx))
+    else
+        msg =
+            "Forward-mode AD cannot take `pointer_from_objref` of a value whose " *
+            "forward tangent is immutable."
+        throw(ArgumentError(msg))
     end
-    return Dual(y, dy)
+    return Lifted{typeof(y),Nw}(y, ntuple(_ -> taddr, Val(Nw)))
 end
 function rrule!!(f::CoDual{typeof(pointer_from_objref)}, x)
     dx = tangent(x)
@@ -120,9 +139,26 @@ function _objref_tangent(y, dx::Ptr)
     _check_tangent_ptr(bitcast(Ptr{tangent_type(typeof(y))}, dx), 1)
     return unsafe_pointer_to_objref(dx)
 end
-function frule!!(::Dual{typeof(Base.unsafe_pointer_to_objref)}, x::Dual{<:Ptr})
+function frule!!(
+    ::Lifted{typeof(Base.unsafe_pointer_to_objref),Nw}, x::Lifted{<:Ptr}
+) where {Nw}
     y = unsafe_pointer_to_objref(primal(x))
-    return Dual(y, _objref_tangent(y, tangent(x)))
+    tangent_type(typeof(y)) === NoTangent && return Lifted{typeof(y),Nw}(y, NoDual())
+    tx = tangent(x)
+    if tx.source === _pointer_source(NoDual) || tx.lanes[1] == C_NULL
+        _has_partials(dual_type(Val(Nw), typeof(y))) || return zero_lifted(Val(Nw), y)
+        msg =
+            "Forward-mode AD cannot recover a differentiable object from a pointer of " *
+            "unknown provenance."
+        throw(ArgumentError(msg))
+    end
+    # The `uninit_*` placeholder lane is the primal's own address, not tangent storage, so
+    # refuse it as a pointer without partials.
+    if UInt(tx.lanes[1]) == UInt(primal(x))
+        v = PointerDual{Nw}(tx.lanes, NoDual)
+        IntrinsicsWrappers._throw_unsupported_ptr(v, typeof(y))
+    end
+    return Lifted{typeof(y),Nw}(y, unsafe_pointer_to_objref(tx.lanes[1]))
 end
 function rrule!!(f::CoDual{typeof(Base.unsafe_pointer_to_objref)}, x::CoDual{<:Ptr})
     py = unsafe_pointer_to_objref(primal(x))
@@ -156,13 +192,38 @@ end
 # necessary to work with `unsafe_copyto!` instead.
 @is_primitive MinimalCtx Tuple{typeof(unsafe_copyto!),Ptr{T},Ptr{T},Any} where {T}
 function frule!!(
-    ::Dual{typeof(unsafe_copyto!)}, dest::Dual{Ptr{T}}, src::Dual{Ptr{T}}, n::Dual
-) where {T}
-    has_tangent =
-        _check_tangent_ptr(tangent(dest), primal(n)) &
-        _check_tangent_ptr(tangent(src), primal(n))
-    unsafe_copyto!(primal(dest), primal(src), primal(n))
-    has_tangent && unsafe_copyto!(tangent(dest), tangent(src), primal(n))
+    ::Lifted{typeof(unsafe_copyto!),Nw},
+    dest::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+    src::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+    n::Lifted,
+) where {Nw,T}
+    _n = primal(n)
+    dv, sv = tangent(dest), tangent(src)
+    iszero(_n) && return dest
+    if dv.source === sv.source && dv.source !== _pointer_source(NoDual)
+        TT, VT = tangent_type(T), dual_type(Val(Nw), T)
+        dv.source === _pointer_source(TT) && return _copy_ptr_lanes!(TT, dest, src, _n)
+        dv.source === _pointer_source(VT) && return _copy_ptr_lanes!(VT, dest, src, _n)
+    end
+    if _has_tangent(T)
+        # Name the pointer at fault: `dest` is not when its source matches `T`.
+        use_src = sv.source === _pointer_source(NoDual) || dv.source === _pointer_source(T)
+        IntrinsicsWrappers._throw_unsupported_ptr(use_src ? sv : dv, T)
+    end
+    IntrinsicsWrappers._check_inactive_ptr(dv, T; write=true)
+    unsafe_copyto!(primal(dest), primal(src), _n)
+    return dest
+end
+@inline function _copy_ptr_lanes!(
+    ::Type{E}, dest::Lifted{P,N}, src::Lifted{P,N}, n
+) where {E,P,N}
+    dl = IntrinsicsWrappers._lane_ptrs(E, primal(dest), tangent(dest), n)
+    sl = IntrinsicsWrappers._lane_ptrs(E, primal(src), tangent(src), n)
+    unsafe_copyto!(primal(dest), primal(src), n)
+    # `PointerDual` records hold every lane, so their buffer is copied once.
+    @inbounds for lane in 1:(E <: PointerDual ? 1 : N)
+        unsafe_copyto!(dl[lane], sl[lane], n)
+    end
     return dest
 end
 function rrule!!(
@@ -261,20 +322,20 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_array_isassigned}},
-    ::Dual{RT}, # return type is Int32
-    arg_types::Dual{AT}, # arg types are (Any, UInt64)
-    ::Dual{nreq}, # nreq
-    ::Dual{calling_convention}, # calling convention
-    a::Dual{<:Array},
-    ii::Dual{UInt},
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_array_isassigned},Nw},
+    ::Lifted, # return type is Int32
+    ::Lifted, # arg types are (Any, UInt64)
+    ::Lifted, # nreq
+    ::Lifted, # calling convention
+    a::Lifted{<:Array},
+    ii::Lifted{UInt},
     args...,
-) where {RT,AT,nreq,calling_convention}
+) where {Nw}
     GC.@preserve args begin
         y = ccall(:jl_array_isassigned, Cint, (Any, UInt), primal(a), primal(ii))
     end
-    return zero_dual(y)
+    return zero_lifted(Val(Nw), y)
 end
 
 function rrule!!(
@@ -295,16 +356,18 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_type_unionall}},
-    ::Dual{Val{Any}}, # return type
-    ::Dual{Tuple{Val{Any},Val{Any}}}, # arg types
-    ::Dual{Val{0}}, # number of required args
-    ::Dual{Val{:ccall}},
-    a::Dual,
-    b::Dual,
-)
-    return zero_dual(ccall(:jl_type_unionall, Any, (Any, Any), primal(a), primal(b)))
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_type_unionall},Nw},
+    ::Lifted{Val{Any},Nw}, # return type
+    ::Lifted{Tuple{Val{Any},Val{Any}},Nw}, # arg types
+    ::Lifted{Val{0},Nw}, # number of required args
+    ::Lifted{Val{:ccall},Nw},
+    a::Lifted,
+    b::Lifted,
+) where {Nw}
+    return zero_lifted(
+        Val(Nw), ccall(:jl_type_unionall, Any, (Any, Any), primal(a), primal(b))
+    )
 end
 function rrule!!(
     ::CoDual{typeof(_foreigncall_)},
@@ -323,7 +386,13 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(Base.has_free_typevars),Any}
 
 @is_primitive MinimalCtx Tuple{typeof(deepcopy),Any}
-frule!!(::Dual{typeof(deepcopy)}, x::Dual) = Dual(deepcopy(primal(x)), deepcopy(tangent(x)))
+# One shared `IdDict` keeps an `NDualArray` nested in a struct or tuple aliased to the
+# copied primal's array, which separate `deepcopy` calls of primal and V would sever.
+function frule!!(::Lifted{typeof(deepcopy),Nw}, x::Lifted{P,Nw,V}) where {Nw,P,V}
+    d = IdDict()
+    p = Base.deepcopy_internal(primal(x), d)::P
+    return Lifted{P,Nw}(p, Base.deepcopy_internal(tangent(x), d)::V)
+end
 function rrule!!(::CoDual{typeof(deepcopy)}, x::CoDual)
     fdx = tangent(x)
     dx = zero_rdata(primal(x))
@@ -343,9 +412,12 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(hash),Vararg}
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)}, ::Dual{Val{:jl_string_ptr}}, args::Vararg{Dual,N}
-) where {N}
-    return uninit_dual(_foreigncall_(Val(:jl_string_ptr), tuple_map(primal, args)...))
+    ::Lifted{typeof(_foreigncall_),Nw},
+    ::Lifted{Val{:jl_string_ptr},Nw},
+    args::Vararg{Lifted,M},
+) where {Nw,M}
+    y = _foreigncall_(Val(:jl_string_ptr), tuple_map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, ntuple(_ -> Ptr{NoTangent}(C_NULL), Val(Nw)))
 end
 
 function rrule!!(
@@ -368,9 +440,9 @@ for name in (
     :utf8proc_charwidth,
 )
     @eval function frule!!(
-        f::Dual{typeof(_foreigncall_)},
-        n::Dual{Val{$(QuoteNode(name))}},
-        args::Vararg{Dual,N},
+        f::Lifted{typeof(_foreigncall_)},
+        n::Lifted{Val{$(QuoteNode(name))}},
+        args::Vararg{Lifted,N},
     ) where {N}
         return zero_derivative(f, n, args...)
     end
@@ -386,21 +458,23 @@ end
 for (name, P) in
     ((Symbol("llvm.powi.f32.i32"), Float32), (Symbol("llvm.powi.f64.i32"), Float64))
     @eval function frule!!(
-        ::Dual{typeof(_foreigncall_)},
-        ::Dual{Val{$(QuoteNode(name))}},
-        ::Dual{Val{$P}},
-        ::Dual{Tuple{Val{$P},Val{Int32}}},
-        ::Dual{Val{0}},
-        ::Dual{Val{:llvmcall}},
-        x::Dual{$P},
-        n::Dual{Int32},
-        ::Dual{Int32},
-        ::Dual{$P},
-    )
-        _x, dx = extract(x)
-        _n = primal(n)
-        y = Base.FastMath.pow_fast(_x, _n)
-        return Dual(y, Nfwd._nfwd_pow_grad_x(_x, $P(_n), float(y)) * dx)
+        ::Lifted{typeof(_foreigncall_),Nw},
+        ::Lifted{Val{$(QuoteNode(name))},Nw},
+        ::Lifted{Val{$P},Nw},
+        ::Lifted{Tuple{Val{$P},Val{Int32}},Nw},
+        ::Lifted{Val{0},Nw},
+        ::Lifted{Val{:llvmcall},Nw},
+        x::Lifted{$P,Nw,NDual{$P,Nw}},
+        n::Lifted{Int32,Nw},
+        ::Lifted{Int32,Nw},
+        ::Lifted{$P,Nw,NDual{$P,Nw}},
+    ) where {Nw}
+        _x = primal(x)
+        y = Base.FastMath.pow_fast(_x, primal(n))
+        grad = Nfwd._nfwd_pow_grad_x(_x, $P(primal(n)), float(y))
+        # Inactive lanes stay zero at an infinite gradient (x = 0, n < 0).
+        dy = NDual{$P,Nw}(y, Nfwd._pt_guarded_scale(tangent(x).partials, grad))
+        return Lifted{$P,Nw}(y, dy)
     end
 
     @eval function rrule!!(
@@ -480,7 +554,7 @@ for name in [
     ) where {RT,nreq,calling_convention}
         return unexpected_foreigncall_error($name)
     end
-    @eval function frule!!(::Dual{typeof(_foreigncall_)}, ::Dual{Val{$name}}, args...)
+    @eval function frule!!(::Lifted{typeof(_foreigncall_)}, ::Lifted{Val{$name}}, args...)
         return unexpected_foreigncall_error($name)
     end
     @eval function rrule!!(::CoDual{typeof(_foreigncall_)}, ::CoDual{Val{$name}}, args...)
@@ -525,11 +599,12 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (false, :stability, nothing, Base.allocatedinline, Vector{Float64}),
         (false, :stability, nothing, objectid, 5.0),
         (true, :stability, nothing, objectid, randn(5)),
-        (true, :stability, nothing, pointer_from_objref, _x),
+        (true, :stability, (mode=ReverseMode,), pointer_from_objref, _x),
         (
             true,
             :none, # primal is unstable
-            (lb=1e-3, ub=250),
+            # `_dx` is a reverse tangent, not a forward V.
+            (lb=1e-3, ub=250, mode=ReverseMode),
             unsafe_pointer_to_objref,
             CoDual(
                 pointer_from_objref(_x),
@@ -550,7 +625,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             unsafe_copyto!,
             CoDual(ptr_a, ptr_da),
             CoDual(ptr_b, ptr_db),
@@ -559,7 +634,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             unsafe_copyto!,
             CoDual(pointer(_c), Ptr{NoTangent}(C_NULL)),
             CoDual(pointer(_d), Ptr{NoTangent}(C_NULL)),
@@ -618,17 +693,33 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (false, :none, nothing, reshape, randn(5, 4), (10, 2)),
         (false, :none, nothing, reshape, randn(5, 4), (5, 4, 1)),
         (false, :none, nothing, reshape, randn(5, 4), (2, 10, 1)),
-        (false, :none, nothing, unsafe_copyto_tester, randn(5), randn(3), 2),
-        (false, :none, nothing, unsafe_copyto_tester, randn(5), randn(6), 4),
-        (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 1, 4),
-        (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 2, 1, 3),
-        (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 2, 3),
-        (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 3, 1, 2),
-        (false, :none, nothing, unsafe_copyto_overlap_tester, randn(4), 1, 3, 2),
+        # A raw pointer cannot address one lane of an element-major partials block.
+        (false, :none, (skip_chunked=true,), unsafe_copyto_tester, randn(5), randn(3), 2),
+        (false, :none, (skip_chunked=true,), unsafe_copyto_tester, randn(5), randn(6), 4),
         (
             false,
             :none,
-            nothing,
+            (skip_chunked=true,),
+            unsafe_copyto_overlap_tester,
+            [(1.0, 2.0), (0.0, 0.0)],
+            2,
+            1,
+            1,
+        ),
+        [
+            (
+                false,
+                :none,
+                (skip_chunked=true,),
+                unsafe_copyto_overlap_tester,
+                randn(4),
+                a...,
+            ) for a in ((1, 1, 4), (2, 1, 3), (1, 2, 3), (3, 1, 2), (1, 3, 2))
+        ]...,
+        (
+            false,
+            :none,
+            (skip_chunked=true,),
             unsafe_copyto_tester,
             [randn(3) for _ in 1:5],
             [randn(4) for _ in 1:6],
@@ -637,7 +728,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             false,
             :none,
-            (lb=0.1, ub=150),
+            (lb=0.1, ub=150, mode=ReverseMode),
             x -> unsafe_pointer_to_objref(pointer_from_objref(x)),
             _x,
         ),
@@ -674,7 +765,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             x -> begin
                 r = TestResources.TypeStableMutableStruct{typeof(x)}(x, 2x)
                 return GC.@preserve r unsafe_load(
@@ -699,7 +790,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             true,
             :none,
-            nothing,
+            (skip_chunked=true,),
             unsafe_copyto!,
             CoDual(ptr_a, ptr_da),
             CoDual(ptr_b, ptr_db),
@@ -708,7 +799,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
         (
             true,
             :none,
-            nothing,
+            (skip_chunked=true,),
             unsafe_copyto!,
             CoDual(ptr_a, ptr_da),
             CoDual(ptr_b, ptr_db),
@@ -749,6 +840,29 @@ function derived_rule_test_cases(rng_ctor, ::Val{:foreigncall})
                 1.0,
             ),
         )
+    end
+    function retyped_offset(v)
+        p = pointer(v)
+        return GC.@preserve v unsafe_copyto!(typeof(p)(Ptr{UInt8}(p) + 16), p, 1)
+    end
+    retyped_copy(v) = GC.@preserve v unsafe_copyto!(
+        Ptr{Int}(pointer(v)), Ptr{Int}(pointer(v, 2)), 1
+    )
+    function objref_rebuilt(x)
+        p = Ptr{Cvoid}(UInt(pointer_from_objref(x)))
+        return GC.@preserve x 3getfield(unsafe_pointer_to_objref(p), :a)
+    end
+    # Without these refusals each case crashes or silently returns a wrong derivative.
+    tuples = [(1.0, 2.0), (3.0, 4.0), (0.0, 0.0)]
+    for (chunk_size, msg, f, args...) in (
+        (1, "re-typed or object storage", retyped_offset, tuples),
+        (1, "unknown provenance", retyped_copy, randn(2)),
+        (1, "cannot recover", objref_rebuilt, TestResources.MutableFoo(2.0, [1.0])),
+        (8, "chunk width 8", unsafe_copyto_overlap_tester, randn(3), 2, 1, 2),
+        (8, "chunk width 8", unsafe_copyto_overlap_tester, tuples, 2, 1, 2),
+    )
+        opts = (; mode=ForwardMode, chunk_size, throws=(; err=ArgumentError, msg))
+        push!(test_cases, (false, :none, opts, f, args...))
     end
     return test_cases, memory
 end

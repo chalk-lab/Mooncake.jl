@@ -185,10 +185,10 @@ end
 
 _null_tangent(::Ptr{T}) where {T} = T == NoTangent ? NoTangent() : T(C_NULL)
 
-# Whether data reached through a `T` can carry partials. `Ptr{Cvoid}` may address a
-# differentiable object, so it counts as carrying them.
-@inline _carries_partials(::Type{T}) where {T} = tangent_type(T) !== NoTangent
-@inline _carries_partials(::Type{Ptr{T}}) where {T} = T === Nothing || _carries_partials(T)
+# Whether `T` (its pointee, if a `Ptr`) has a tangent other than `NoTangent`. `Vector{Int}`
+# has one, without partials; `Ptr{Cvoid}` counts, as it may address a differentiable object.
+@inline _has_tangent(::Type{T}) where {T} = tangent_type(T) !== NoTangent
+@inline _has_tangent(::Type{Ptr{T}}) where {T} = T === Nothing || _has_tangent(T)
 
 """
     module IntrinsicsWrappers
@@ -241,11 +241,14 @@ import ..Mooncake:
     _build_tangent_ptr,
     _check_tangent_ptr,
     _null_tangent,
+    _has_tangent,
     frule!!,
     CoDual,
-    Dual,
     Lifted,
     NDual,
+    NoDual,
+    PointerDual,
+    _pointer_source,
     primal,
     tangent,
     zero_tangent,
@@ -268,7 +271,13 @@ import ..Mooncake:
     NoTangent,
     Mode,
     extract,
-    nan_tangent_guard
+    nan_tangent_guard,
+    NDualArray,
+    PartialsBlock,
+    FloatOrComplex
+using ..Mooncake.Nfwd: _scalar_ndual
+
+@inline _null_lifted(::Val{N}, y) where {N} = Lifted{typeof(y),N}(y, NoDual())
 
 struct MissingIntrinsicWrapperException <: Exception
     msg::String
@@ -287,8 +296,15 @@ function rrule!!(f::CoDual{<:Core.IntrinsicFunction}, args...)
 end
 
 macro intrinsic(name)
+    # Only Julia 1.11 folds these, dereferencing a constant pointer at compile time;
+    # drop the barrier with 1.11 support.
+    wrapper = if name in (:atomic_pointerref, :atomic_pointerset)
+        :($name(p, x...) = Intrinsics.$name(Base.compilerbarrier(:const, p), x...))
+    else
+        :($name(x...) = Intrinsics.$name(x...))
+    end
     expr = quote
-        $name(x...) = Intrinsics.$name(x...)
+        $wrapper
         function _is_primitive(
             ::Type{MinimalCtx}, ::Type{<:Mode}, ::Type{<:Tuple{typeof($name),Vararg}}
         )
@@ -374,12 +390,40 @@ end
 # the tangent memory pointed to by tangent_arr.
 @is_primitive MinimalCtx Tuple{typeof(unsafe_wrap),<:Type{<:Array},Ptr,Any}
 function frule!!(
-    ::Dual{typeof(unsafe_wrap)}, ::Dual{<:Type{<:Array}}, p::Dual{<:Ptr{T}}, dims::Dual
-) where {T}
-    _check_tangent_ptr(tangent(p), prod(primal(dims)))
-    primal_arr = unsafe_wrap(Array, primal(p), primal(dims))
-    tangent_arr = unsafe_wrap(Array, tangent(p), primal(dims))
-    return Dual(primal_arr, tangent_arr)
+    ::Lifted{typeof(unsafe_wrap),Nw},
+    ::Lifted{<:Type{<:Array},Nw},
+    p::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+    dims::Lifted,
+) where {Nw,T<:FloatOrComplex}
+    _dims = primal(dims)
+    primal_arr = unsafe_wrap(Array, primal(p), _dims)
+    if isempty(primal_arr)
+        return Lifted{typeof(primal_arr),Nw}(primal_arr, zero_dual(Val(Nw), primal_arr))
+    end
+    lanes = _lane_ptrs(T, primal(p), tangent(p), prod(_dims))
+    Nw == 1 || _throw_unsupported_ptr(tangent(p), T)
+    A = typeof(primal_arr)
+    bd = (Nw, size(primal_arr)...)
+    block = PartialsBlock(unsafe_wrap(Array, lanes[1], prod(bd)), bd)
+    return Lifted{A,Nw}(primal_arr, NDualArray{T,Nw,ndims(A),A}(primal_arr, block))
+end
+# Pointer elements wrap their `PointerDual` records; any other differentiable pointee lies
+# outside the block layout, so its array would have no partials.
+function frule!!(
+    ::Lifted{typeof(unsafe_wrap),Nw},
+    ::Lifted{<:Type{<:Array},Nw},
+    p::Lifted{Ptr{T},Nw},
+    dims::Lifted,
+) where {Nw,T}
+    arr = unsafe_wrap(Array, primal(p), primal(dims))
+    isempty(arr) && return Lifted{typeof(arr),Nw}(arr, zero_dual(Val(Nw), arr))
+    v = tangent(p)
+    if T <: Ptr && v.source === _pointer_source(PointerDual{Nw})
+        meta = _lane_ptrs(PointerDual{Nw}, primal(p), v, length(arr))[1]
+        return Lifted{typeof(arr),Nw}(arr, unsafe_wrap(Array, meta, primal(dims)))
+    end
+    _check_inactive_ptr(v, T; write=true)
+    return Lifted{typeof(arr),Nw}(arr, zero_dual(Val(Nw), arr))
 end
 
 function rrule!!(
@@ -404,12 +448,6 @@ end
 
 # Atomic analogue of `pointerref`/`pointerset` below; keep the pullbacks in sync.
 @intrinsic atomic_pointerref
-function frule!!(::Dual{typeof(atomic_pointerref)}, x, order)
-    a = atomic_pointerref(primal(x), primal(order))
-    dx = tangent(x)
-    da = _check_tangent_ptr(dx) ? atomic_pointerref(dx, primal(order)) : _null_tangent(dx)
-    return Dual(a, da)
-end
 function rrule!!(::CoDual{typeof(atomic_pointerref)}, x, order)
     _x = primal(x)
     _order = primal(order)
@@ -433,12 +471,6 @@ function rrule!!(::CoDual{typeof(atomic_pointerref)}, x, order)
 end
 
 @intrinsic atomic_pointerset
-function frule!!(::Dual{typeof(atomic_pointerset)}, p, x, order)
-    _check_tangent_ptr(tangent(p)) &&
-        atomic_pointerset(tangent(p), tangent(x), primal(order))
-    atomic_pointerset(primal(p), primal(x), primal(order))
-    return p
-end
 @inline function rrule!!(
     ::CoDual{typeof(atomic_pointerset)}, p::CoDual{<:Ptr}, x::CoDual, order
 )
@@ -468,7 +500,7 @@ end
 # atomic_pointerswap
 
 @intrinsic bitcast
-function frule!!(f::Dual{typeof(bitcast)}, t::Dual{Type{T}}, x) where {T}
+function frule!!(::Lifted{typeof(bitcast),Nw}, ::Lifted{Type{T},Nw}, x::Lifted) where {Nw,T}
     if !(T <: Ptr) && tangent_type(T) !== NoTangent
         msg =
             "It is not permissible to bitcast to a differentiable type during AD, as " *
@@ -478,22 +510,19 @@ function frule!!(f::Dual{typeof(bitcast)}, t::Dual{Type{T}}, x) where {T}
             "its implementation to avoid the bitcast."
         throw(ArgumentError(msg))
     end
-    _x = primal(x)
-    v = bitcast(T, _x)
-    if T <: Ptr && _x isa Ptr
-        P, dx = eltype(T), tangent(x)
-        # Refuse a target laid out unlike its own tangent, e.g. `Ptr{Int}` over `Float64`.
-        # The source is not compared: `Ptr{Float32}` reinterprets `Float64` tangent bytes,
-        # and a `Ptr{Cvoid}` detour passes the zero-size-source skip kept for non-null
-        # placeholders.
-        if dx != C_NULL && Base.aligned_sizeof(eltype(dx)) > 0
-            _check_tangent_ptr(_build_tangent_ptr(dx, P, tangent_type(P)), 1)
-        end
-        dv = bitcast(Ptr{tangent_type(P)}, dx)
-    else
-        dv = NoTangent()
+    return _null_lifted(Val(Nw), bitcast(T, primal(x)))
+end
+@inline function frule!!(
+    ::Lifted{typeof(bitcast),Nw}, ::Lifted{Type{T},Nw}, x::Lifted{Ptr{S},Nw,PointerDual{Nw}}
+) where {Nw,T<:Ptr,S}
+    v = tangent(x)
+    B = eltype(T)
+    TB = tangent_type(B)
+    # A lane erased to `Ptr{Cvoid}` takes the element type it is narrowed to.
+    if v.source === _pointer_source(Nothing) && isbitstype(TB) && TB === tangent_type(TB)
+        v = PointerDual{Nw}(v.lanes, TB)
     end
-    return Dual(v, dv)
+    return Lifted{T,Nw}(bitcast(T, primal(x)), v)
 end
 function rrule!!(f::CoDual{typeof(bitcast)}, t::CoDual{Type{T}}, x) where {T}
     if !(T <: Ptr) && tangent_type(T) !== NoTangent
@@ -555,8 +584,8 @@ function Mooncake._is_primitive(
 )
     return true
 end
-function frule!!(::Dual{typeof(__cglobal)}, args...)
-    return Mooncake.uninit_dual(__cglobal(map(primal, args)...))
+function frule!!(::Lifted{typeof(__cglobal),Nw}, args::Vararg{Lifted,M}) where {Nw,M}
+    return _null_lifted(Val(Nw), __cglobal(tuple_map(primal, args)...))
 end
 function rrule!!(f::CoDual{typeof(__cglobal)}, args...)
     return Mooncake.uninit_fcodual(__cglobal(map(primal, args)...)), NoPullback(f, args...)
@@ -895,12 +924,6 @@ end
 @inactive_intrinsic or_int
 
 @intrinsic pointerref
-function frule!!(::Dual{typeof(pointerref)}, x, y, z)
-    a = pointerref(primal(x), primal(y), primal(z))
-    dx = tangent(x)
-    da = _check_tangent_ptr(dx) ? pointerref(dx, primal(y), primal(z)) : _null_tangent(dx)
-    return Dual(a, da)
-end
 function rrule!!(::CoDual{typeof(pointerref)}, x, y, z)
     _x = primal(x)
     _y = primal(y)
@@ -921,12 +944,6 @@ function rrule!!(::CoDual{typeof(pointerref)}, x, y, z)
 end
 
 @intrinsic pointerset
-function frule!!(::Dual{typeof(pointerset)}, p, x, idx, z)
-    _check_tangent_ptr(tangent(p)) &&
-        pointerset(tangent(p), tangent(x), primal(idx), primal(z))
-    pointerset(primal(p), primal(x), primal(idx), primal(z))
-    return p
-end
 @inline function rrule!!(::CoDual{typeof(pointerset)}, p, x, idx, z)
     _p = primal(p)
     _idx = primal(idx)
@@ -947,6 +964,103 @@ end
     # Ptr types, whose tangent is purely fdata (a Ptr) with NoRData.
     dp != C_NULL && pointerset(dp, zero_tangent(primal(x), tangent(x)), _idx, _z)
     return p, pointerset_pullback!!
+end
+
+for (load, store) in ((:pointerref, :pointerset), (:atomic_pointerref, :atomic_pointerset))
+    @eval begin
+        function frule!!(
+            ::Lifted{typeof($load),Nw},
+            x::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+            args::Vararg{Lifted,K},
+        ) where {Nw,T<:FloatOrComplex,K}
+            lanes = _lane_ptrs(T, primal(x), tangent(x))
+            a = $load(primal(x), map(primal, args)...)
+            parts = map(dp -> $load(dp, map(primal, args)...), lanes)
+            return Lifted{T,Nw}(a, _scalar_ndual(a, parts))
+        end
+        function frule!!(
+            ::Lifted{typeof($load),Nw}, x::Lifted{Ptr{T},Nw}, args::Vararg{Lifted,K}
+        ) where {Nw,T,K}
+            _check_inactive_ptr(tangent(x), T)
+            return _null_lifted(Val(Nw), $load(primal(x), map(primal, args)...))
+        end
+        function frule!!(
+            ::Lifted{typeof($store),Nw},
+            p::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+            x::Lifted,
+            args::Vararg{Lifted,K},
+        ) where {Nw,T,K}
+            v = tangent(p)
+            _args = map(primal, args)
+            if T <: Ptr && v.source === _pointer_source(PointerDual{Nw})
+                # Pointer elements keep one shared `PointerDual` record per element.
+                meta = _lane_ptrs(PointerDual{Nw}, primal(p), v)[1]
+                $store(primal(p), primal(x), _args...)
+                pointerset(meta, tangent(x), $(store === :pointerset ? :(_args[1]) : 1), 1)
+            elseif isconcretetype(T) && _has_tangent(T) && v.source === _pointer_source(T)
+                lanes = _lane_ptrs(T, primal(p), v)
+                $store(primal(p), primal(x), _args...)
+                for lane in 1:Nw
+                    $store(lanes[lane], tangent(x, lane), _args...)
+                end
+            else
+                _check_inactive_ptr(v, T; write=true)
+                $store(primal(p), primal(x), _args...)
+            end
+            return p
+        end
+    end
+end
+
+# A pointer access is active and uses its lanes (`_lane_ptrs`), or inactive and touches the
+# primal alone (`_check_inactive_ptr`). Both refuse through `_throw_unsupported_ptr`.
+
+# One typed pointer per lane. Throws unless the lanes address partials laid out as `E`: null
+# lanes have none, and the `uninit_*` placeholder lane aliases the primal.
+@inline function _lane_ptrs(::Type{E}, p::Ptr, v::PointerDual{N}, n=1) where {E,N}
+    v.source === _pointer_source(E) || _throw_unsupported_ptr(v, E)
+    lanes = map(l -> bitcast(Ptr{E}, l), v.lanes)
+    n > 0 &&
+        !(isbitstype(E) && sizeof(E) == 0) &&
+        any(l -> l == C_NULL || UInt(l) == UInt(p), lanes) &&
+        _throw_unsupported_ptr(v, E)
+    return lanes
+end
+# Throws if `T` has a tangent, unless it is a pointer in storage without partials, or if a
+# write could leave partials behind the pointer stale.
+@inline function _check_inactive_ptr(v::PointerDual, ::Type{T}; write=false) where {T}
+    inactive =
+        !_has_tangent(T) || (
+            T <: Ptr &&
+            all(l -> l == C_NULL, v.lanes) &&
+            v.source in (_pointer_source(NoDual), _pointer_source(NoTangent))
+        )
+    inactive && (!write || v.source === _pointer_source(NoTangent)) ||
+        _throw_unsupported_ptr(v, T, false)
+    return nothing
+end
+@noinline function _throw_unsupported_ptr(
+    v::PointerDual{N}, ::Type{T}, active=true
+) where {N,T}
+    # A pointer to boxed values never addresses partials of one element type.
+    matches = isconcretetype(T) && v.source === _pointer_source(T)
+    reason = if !_has_tangent(T)
+        "writing through a pointer of unknown provenance, or re-typed from differentiable " *
+        "storage, could leave partials stale."
+    elseif matches && active && N > 1
+        "raw pointers into differentiated storage are unsupported at chunk width $N. Use " *
+        "`Config(chunk_size=1)`."
+    elseif v.source === _pointer_source(NoDual) ||
+        (matches && (active || C_NULL in v.lanes))
+        "the pointer has no partials storage behind it, such as a bare `Ptr` argument or " *
+        "re-typed raw bytes."
+    elseif matches
+        "elements of this type cannot be loaded or wrapped through a pointer. Use reverse mode."
+    else
+        "the pointer does not address partials of its element type: it was re-typed, or its " *
+        "values and partials are interleaved (a struct, tuple or object). Use reverse mode."
+    end
+    throw(ArgumentError("Forward-mode AD does not support this pointer access: " * reason))
 end
 
 @inactive_intrinsic rint_llvm
@@ -1554,7 +1668,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(p, dp),
             :monotonic,
@@ -1562,7 +1676,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            # Reverse-only: raw atomic pointer-element loads lack coherent forward storage.
+            (mode=ReverseMode,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(pointer(c), pointer(dc)),
             :monotonic,
@@ -1570,7 +1685,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(q, dq),
             :monotonic,
@@ -1579,7 +1694,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(p, dp),
             :acquire,
@@ -1587,7 +1702,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(p, dp),
             1.0,
@@ -1597,7 +1712,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(p, dp),
             1.0,
@@ -1606,7 +1721,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(pointer(c), pointer(dc)),
             CoDual(pointer(c_new_val), pointer(dc_new_val)),
@@ -1707,23 +1822,48 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, IntrinsicsWrappers.neg_int, 5),
         (false, :stability, nothing, IntrinsicsWrappers.not_int, 5),
         (false, :stability, nothing, IntrinsicsWrappers.or_int, 5, 5),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerref, CoDual(p, dp), 2, 1),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerref, CoDual(q, dq), 2, 1),
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerref,
+            CoDual(p, dp),
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerref,
+            CoDual(q, dq),
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
             IntrinsicsWrappers.pointerset,
             CoDual(p, dp),
             5.0,
             2,
             1,
         ),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerset, CoDual(q, dq), 1, 2, 1),
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerset,
+            CoDual(q, dq),
+            1,
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
             IntrinsicsWrappers.pointerset,
             CoDual(pointer(c), pointer(dc)),
             CoDual(pointer(c_new_val), pointer(dc_new_val)),
@@ -1897,8 +2037,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, typeassert, randn(5), Vector{Float64}),
         (false, :stability, nothing, typeof, 5.0),
         (false, :stability, nothing, typeof, randn(5)),
-        (true, :stability, nothing, unsafe_wrap, Array, CoDual(p, dp), 1),
-        (true, :stability, nothing, unsafe_wrap, Vector{Float64}, CoDual(p, dp), 1),
+        (true, :stability, (skip_chunked=true,), unsafe_wrap, Array, CoDual(p, dp), 1),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
+            unsafe_wrap,
+            Vector{Float64},
+            CoDual(p, dp),
+            1,
+        ),
+        (true, :stability, (skip_chunked=true,), unsafe_wrap, Array, CoDual(q, dq), 3),
     ]
 
     if VERSION > v"1.12-"
@@ -1913,6 +2062,41 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
             push!(test_cases, (false, :stability_and_allocs, nothing, f, P(2.0), P(3.1)))
         end
     end
+
+    # Ready-made slots for what `Ptr` seeding cannot express: no partials, the uninit_*
+    # placeholder lane at the primal's own address, and addressable lanes at width 2.
+    xv, wide = [1.0], zeros(4)
+    nodual = Lifted{Ptr{Float64},1}(pointer(xv), NoDual())
+    placeholder = Lifted{Ptr{Float64},1}(pointer(xv), (pointer(xv),))
+    wide_slot = Lifted{Ptr{Float64},2}(pointer(xv), (pointer(wide), pointer(wide) + 8))
+    msg = "no partials storage"
+    for (opts, f, args...) in (
+        ((throws=(; err=ArgumentError),), IntrinsicsWrappers.bitcast, Float64, 5),
+        (
+            (throws=(; err=ArgumentError, msg), chunk_size=1),
+            IntrinsicsWrappers.pointerref,
+            nodual,
+            1,
+            1,
+        ),
+        (
+            (throws=(; err=ArgumentError, msg), chunk_size=1),
+            IntrinsicsWrappers.atomic_pointerset,
+            placeholder,
+            2.0,
+            :monotonic,
+        ),
+        (
+            (throws=(; err=ArgumentError, msg="chunk width 2"), chunk_size=2),
+            unsafe_wrap,
+            Array,
+            wide_slot,
+            1,
+        ),
+    )
+        push!(test_cases, (false, :none, (; mode=ForwardMode, opts...), f, args...))
+    end
+    append!(memory, (xv, wide))
     return test_cases, memory
 end
 
@@ -1952,7 +2136,34 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
 
     write_real!(r, q) = (r[1]=real(q[1]); nothing)
 
+    # Interface-only: the result steps with the bit pattern, invalidating FD.
+    function narrow_through_cvoid(b::Vector{Float64}, x::Float64)
+        return GC.@preserve b x * Float64(unsafe_load(Ptr{UInt8}(Ptr{Cvoid}(pointer(b)))))
+    end
+    function shift_through_cvoid(b::Vector{Float64}, x::Float64)
+        return GC.@preserve b x * unsafe_load(Ptr{Float64}(Ptr{Cvoid}(pointer(b)) + 8))
+    end
+
+    @noinline pointer_tuple(v) = (Ptr{Cvoid}(pointer(v)), 3v[1])
+    @noinline pointer_readref(r) = r[]
+    function pointer_aggregate_roundtrip(v)
+        return GC.@preserve v begin
+            p, s = pointer_readref(Ref(pointer_tuple(v)))
+            unsafe_load(Ptr{eltype(v)}(p)) + s
+        end
+    end
+
     test_cases = Any[
+        (
+            false,
+            :none,
+            nothing,
+            x -> length(unsafe_wrap(Array, Ptr{Float64}(0), 0)) + 3x[1] + x[2],
+            [2.0, 5.0],
+        ),
+        (false, :none, (chunk_size=1,), pointer_aggregate_roundtrip, [1.0, 2.0]),
+        (true, :none, nothing, narrow_through_cvoid, [1.0, 2.0], 2.0),
+        (false, :none, (skip_chunked=true,), shift_through_cvoid, [1.0, 2.0], 2.0),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, 5.0, 4.0),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, (5.0, 4.0)),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, [5.0, 4.0]),
@@ -1985,7 +2196,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (function (x)
                 rx = Ref(x)
                 return pointerref(bitcast(Ptr{Float64}, pointer_from_objref(rx)), 1, 1)
@@ -1995,9 +2206,23 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
+            x -> unsafe_load(bitcast(Ptr{Float64}, pointer_from_objref(Ref(x)))),
+            5.0,
+        ),
+        (
+            false,
+            :none,
+            (skip_chunked=true,),
             (v, x) -> (pointerset(pointer(x), v, 2, 1); x),
             3.0,
+            randn(5),
+        ),
+        (
+            false,
+            :none,
+            (skip_chunked=true,),
+            x -> unsafe_load(Base.unsafe_convert(Ptr{Float64}, x)),
             randn(5),
         ),
         (
@@ -2007,10 +2232,11 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
             x -> (pointerset(pointer(x), UInt8(3), 2, 1); x),
             rand(UInt8, 5),
         ),
+        # Reverse-only: forward tests cannot compare `Ptr` outputs, and refuse a `Ref`'s address.
         (
             true,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (x, v) ->
                 unsafe_wrap(Array, pointerset(pointer(x), pointer(v), 1, 1), length(x)),
             CoDual(c, dc),
@@ -2019,7 +2245,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (x, v) -> unsafe_wrap(
                 Array,
                 Core.Intrinsics.atomic_pointerset(pointer(x), pointer(v), :monotonic),
@@ -2028,12 +2254,53 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
             CoDual(c, dc),
             CoDual(c_new_val, dc_new_val),
         ),
-        (true, :none, nothing, f_pointerset, CoDual(3.0, 1.0)),
-        (true, :none, nothing, f_atomic_pointerset, CoDual(3.0, 1.0)),
+        (true, :none, (mode=ReverseMode,), f_pointerset, CoDual(3.0, 1.0)),
+        (true, :none, (mode=ReverseMode,), f_atomic_pointerset, CoDual(3.0, 1.0)),
         (false, :none, nothing, getindex, randn(5), [1, 1]),
         (false, :none, nothing, getindex, randn(5), [1, 2, 2]),
         (false, :none, nothing, setindex!, randn(5), [4.0, 5.0], [1, 1]),
         (false, :none, nothing, setindex!, randn(5), [4.0, 5.0, 6.0], [1, 2, 2]),
+        (
+            false,
+            :none,
+            (throws=(; err=ArgumentError, msg="unknown provenance"), mode=ForwardMode),
+            x -> (
+                b=[1, 2];
+                w=GC.@preserve b unsafe_wrap(Array, Ptr{Int}(UInt(pointer(b))), 2)[1];
+                x[1] * w + x[2]
+            ),
+            [2.0, 5.0],
+        ),
+        # Width 1: wider element-wise pointers have null lanes, so the load refuses first.
+        (
+            false,
+            :none,
+            (
+                throws=(; err=ArgumentError, msg="must span whole elements"),
+                mode=ForwardMode,
+                chunk_size=1,
+            ),
+            x -> (GC.@preserve x unsafe_load(Ptr{Float64}(pointer(x) + 8))),
+            [(1.0, 2), (3.0, 4)],
+        ),
+        # Store `b[1]`, inferred `Any`: storing a `Float64` through `Ptr{Any}` segfaults.
+        (
+            false,
+            :none,
+            (
+                throws=(;
+                    err=ArgumentError, msg="does not address partials of its element type"
+                ),
+                mode=ForwardMode,
+            ),
+            x -> (
+                v=Any[1.0];
+                b=Any[x];
+                GC.@preserve v unsafe_store!(pointer(v), b[1]);
+                v[1]::Float64
+            ),
+            3.0,
+        ),
     ]
     return test_cases, Any[]
 end
