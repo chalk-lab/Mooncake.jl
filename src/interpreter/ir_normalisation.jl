@@ -513,7 +513,7 @@ function verify_no_constant_gotoifnots(ir::IRCode)
         if stmt isa GotoIfNot
             if stmt.cond isa Bool
                 println("Constant GotoIfNot found at SSA $n in the following IRCode:")
-                dislay(ir)
+                display(ir)
                 println()
                 throw(error("Bad IR, see above."))
             end

@@ -109,11 +109,7 @@ using Mooncake:
     is_always_fully_initialised,
     get_tangent_field,
     set_tangent_field!,
-    MutableTangent,
-    Tangent,
     _typeof,
-    rdata,
-    NoFData,
     to_fwds,
     uninit_fdata,
     zero_rdata,
@@ -158,7 +154,6 @@ using Mooncake:
     ReverseMode,
     DebugRRule,
     build_frule,
-    build_rrule,
     get_interpreter
 
 struct Shim end
@@ -1808,23 +1803,6 @@ function __is_completely_stable_type(::Type{P}) where {P}
     (!isconcretetype(P) || isabstracttype(P)) && return false
     isprimitivetype(P) && return true
     return all(__is_completely_stable_type, fieldtypes(P))
-end
-
-function test_equality_comparison(x)
-    @nospecialize x
-
-    # Check that the internal methods have been implemented.
-    function _has_equal_data(x, y)
-        return has_equal_data_internal(x, y, true, IdDict{Any,Bool}())
-    end
-    function _has_equal_data_up_to_undefs(x, y)
-        return has_equal_data_internal(x, y, false, IdDict{Any,Bool}())
-    end
-
-    @test _has_equal_data(x, x) isa Bool
-    @test _has_equal_data_up_to_undefs(x, x) isa Bool
-    @test _has_equal_data(x, x)
-    @test _has_equal_data_up_to_undefs(x, x)
 end
 
 """

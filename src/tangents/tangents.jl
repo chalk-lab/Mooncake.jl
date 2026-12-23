@@ -163,8 +163,8 @@ function build_tangent(
 ) where {P<:Union{Tuple,NamedTuple},N}
     TP = tangent_type(P)
     TP === NoTangent && return NoTangent()::TP
-    isconcretetype(P) && return TP(fields)
-    return __tangent_from_non_concrete(P, fields)::TP
+    isconcretetype(P) || throw(ArgumentError(lazy"build_tangent: $P is not concrete."))
+    return TP(fields)
 end
 
 """
@@ -617,7 +617,6 @@ end
         else
             return tangent_type(P)(fields)
         end
-        return t
     end
 end
 
@@ -734,7 +733,6 @@ end
         else
             return tangent_type(P)(fields)
         end
-        return t
     end
 end
 

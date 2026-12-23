@@ -12,8 +12,6 @@
 
 # Tangent Interface Implementation
 
-const Maybe{T} = Union{Nothing,T}
-
 @foldable tangent_type(::Type{<:Memory{P}}) where {P} = Memory{tangent_type(P)}
 
 function zero_tangent_internal(x::Memory{P}, dict::MaybeCache) where {P}
