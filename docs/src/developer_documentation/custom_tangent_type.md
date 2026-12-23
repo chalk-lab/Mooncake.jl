@@ -301,6 +301,9 @@ Any other type is refused until it has a `dual_type` method. Choose V first:
 
 `w` is `Val(N)`, `v` a V, and `cache`, `seen` and `dict` map objects already visited to their results.
 Pass them on to nested values, and never call `lift`, `tangent(slot, k)` or `zero_lifted` there: a new cache gives aliased parts separate partials.
+There may be no cache: `cache` and `dict` are `nothing`, or `NoCache()` in the seed methods, when the whole value being built is isbits.
+`_lift_internal` and `_tangent_internal` also receive `nothing` for a lone numeric array.
+Inside a larger value the same method receives an `IdDict`, so accept both.
 In `_lift_internal`, call `_check_seed!(cache, x, 0, ẋ)` before returning a cached slot, or a second, conflicting seed is dropped silently.
 `tangent_dim` and `_basis_lifted_internal!!` must visit entries in the same order.
 In your own rules, build the slot of a part read from V with the second form of [`_read_lifted`](@ref).
@@ -321,6 +324,7 @@ A new array type represented by an `NDualArray` also needs the block layout func
 To test the methods, load `JET` and run [`TestUtils.test_lifted`](@ref) on `x`, on `(x, x)` and on `(x, x.f)` for each field `f` with storage: a method that drops its cache passes for `x` alone.
 It checks every method of the first table except the last two rows, but neither conflicting seeds nor the optional methods, apart from the cache-free factories.
 Pass `cache_free=false` for a cyclic value, which those factories cannot seed.
+In a custom `randn_tangent_internal`, draw with `randn(rng, T)`, not `randn(rng)` or `rand(rng)`: one `rng` that `test_lifted` passes supports only the first.
 Test differentiation rules with [`TestUtils.test_rule`](@ref).
 
 ## Appendix: Full Implementations

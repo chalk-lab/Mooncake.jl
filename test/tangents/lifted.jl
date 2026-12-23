@@ -75,6 +75,20 @@ struct LiftedTest_CustomTangent
     id::Int
 end
 Mooncake.tangent_type(::Type{LiftedTest_CustomTangent}) = LiftedTest_CustomTangent
+# Custom reverse tangents with a V over the primal's fields, but no `_tangent_internal`.
+struct LiftedTest_FieldV
+    x::Float64
+end
+mutable struct LiftedTest_MutableFieldV
+    x::Float64
+end
+for (P, W) in
+    ((:LiftedTest_FieldV, :ImmutableDual), (:LiftedTest_MutableFieldV, :MutableDual))
+    @eval Mooncake.tangent_type(::Type{$P}) = $P
+    @eval function Mooncake.dual_type(w::Val, ::Type{$P})
+        return Mooncake.$W{@NamedTuple{x::Mooncake.dual_type(w, Float64)}}
+    end
+end
 struct LiftedTest_FloatInt <: Integer
     x::Float64
 end
@@ -387,13 +401,16 @@ const NDAC_VecC64 = NDualArray{
         @test_throws "must carry" Lifted{Float64,1,Any}(3.0, NoDual())
     end
 
-    @testset "a custom reverse tangent without a `dual_type` is refused" begin
+    @testset "a custom reverse tangent without its forward methods is refused" begin
         # Bespoke: `test_lifted` asserts a coherent V, and this is a refusal, deferred to
         # the call so that the type query and a rule's seed both name the missing method.
         @test_throws "no `dual_type` method" dual_type(Val(2), LiftedTest_CustomTangent)
         @test_throws "no `dual_type` method" zero_lifted(
             Val(2), LiftedTest_CustomTangent(1)
         )
+        for x in (LiftedTest_FieldV(1.0), LiftedTest_MutableFieldV(1.0))
+            @test_throws "needs a `_tangent_internal(" tangent(zero_lifted(Val(1), x), 1)
+        end
     end
 
     @testset "seed factories" begin

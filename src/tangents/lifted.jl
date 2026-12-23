@@ -1324,9 +1324,10 @@ end
 function _tangent_internal(
     x::Lifted{P,N,<:MutableDual}, lane::Integer, cache::IdDict
 ) where {P,N}
+    Tt = tangent_type(P)
+    Tt <: MutableTangent || _throw_no_tangent_internal(x, cache)
     p = primal(x)
     haskey(cache, p) && return cache[p]
-    Tt = tangent_type(P)
     shell = Tt()
     cache[p] = shell
     nt = tangent(x).fields
@@ -1339,12 +1340,14 @@ function _tangent_internal(
     return shell
 end
 function _tangent_internal(x::Lifted{P,N,<:ImmutableDual}, lane::Integer, cache) where {P,N}
+    Tt = tangent_type(P)
+    Tt <: Tangent || _throw_no_tangent_internal(x, cache)
     nt = tangent(x).fields
     p = primal(x)
     field_tangents = map(keys(nt)) do name
         return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
     end
-    return Tangent(fieldtype(tangent_type(P), :fields)(field_tangents))
+    return Tangent(fieldtype(Tt, :fields)(field_tangents))
 end
 # Child slots take the held value's type, as at `_tangent_internal_field`.
 function _tangent_internal(x::Lifted{P,N,<:Tuple}, lane::Integer, cache) where {P,N}
