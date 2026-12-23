@@ -145,15 +145,15 @@ end
         ),
     )
 end
-@inline function _read_lifted(::Val{N}, p::P, v::NDualArray) where {N,P}
+# A V over array storage holds its primal.
+const _ArrayV = @static if VERSION >= v"1.11-rc4"
+    Union{NDualArray,NDualMemoryRef}
+else
+    NDualArray
+end
+@inline function _read_lifted(::Val{N}, p::P, v::_ArrayV) where {N,P}
     getfield(v, :primal) === p || return nothing
     return Lifted{P,N}(p, v)
-end
-@static if VERSION >= v"1.11-rc4"
-    @inline function _read_lifted(::Val{N}, p::P, v::NDualMemoryRef) where {N,P}
-        getfield(v, :primal) === p || return nothing
-        return Lifted{P,N}(p, v)
-    end
 end
 # Whole-tuple consumers need current scalar primals inside immutable representations.
 @inline function _read_lifted(
@@ -322,10 +322,7 @@ end
 @inline _slot_primal(::Any, rep::Complex{<:NDual}) = Complex(
     real(rep).value, imag(rep).value
 )
-@inline _slot_primal(::Any, rep::NDualArray) = getfield(rep, :primal)
-@static if VERSION >= v"1.11-rc4"
-    @inline _slot_primal(::Any, rep::NDualMemoryRef) = getfield(rep, :primal)
-end
+@inline _slot_primal(::Any, rep::_ArrayV) = getfield(rep, :primal)
 
 """
     NoDual
@@ -403,11 +400,7 @@ own `dual_type` defines `_tangent_internal`, not a method of this function.
     y = Lifted{P,N,typeof(v)}(primal(x), v)
     return _tangent_internal(y, lane, lone ? nothing : IdDict{Any,Any}())
 end
-@static if VERSION >= v"1.11-rc4"
-    const _LeafV = Union{NoDual,NDualArray,AbstractArray{NoDual},NDualMemoryRef}
-else
-    const _LeafV = Union{NoDual,NDualArray,AbstractArray{NoDual}}
-end
+const _LeafV = Union{NoDual,_ArrayV,AbstractArray{NoDual}}
 
 """
     _tangent_internal(x::Lifted, k::Integer, cache)
@@ -1620,6 +1613,17 @@ for factory in (:zero_dual, :uninit_dual, :randn_dual)
         return map(xi -> $factory(w, $(rng_vals...), xi), x)
     end
 
+    @static if VERSION >= v"1.11-rc4"
+        # A `MemoryRef` cannot be built field by field, so take a ref into its `Memory`'s V.
+        @eval @inline function $storage_factory(
+            ::StructuralStorage, w::Val, $(rng_args...), x::MemoryRef
+        )
+            return _memoryref_at(
+                $factory(w, $(rng_vals...), x.mem), Core.memoryrefoffset(x)
+            )
+        end
+    end
+
     # Complex floats use Complex{NDual}, not the generic structural lift.
     @eval @inline function $factory(
         w::Val{N}, $(rng_args...), z::Complex{R}
@@ -1839,34 +1843,23 @@ for (factory, internal) in (
             end
         end
         # Assert cache hits to the concrete V or IdDict{Any,Any} poisons inference.
-        # Numeric elements cannot cycle; their blocks still share the backing Memory's V.
+        # Numeric elements cannot cycle, but headers over one storage share its owner's block.
         function $internal(
             ::NumericStorage,
             w::Val{N},
             $(rng_args...),
-            x::Array{<:FloatOrComplex},
+            x::Union{_STRUCTURAL_CONTAINERS...},
             d::MaybeCache,
         ) where {N}
             haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            # Derive the block from the backing `Memory`'s (see `_derived_array_dual`). Only with a
-            # cache: without one there is no other V to share with, so an owned block is both
-            # correct and cheaper.
             @static if VERSION >= v"1.11-rc4"
-                v = if d isa NoCache
+                owner = _storage_id(x isa Array ? getfield(x, :ref).mem : x)
+                v = if d isa NoCache || owner === x
                     $factory(w, $(rng_vals...), x)
                 else
-                    # Bypass the visitor: an Array's own Memory is not a second header.
-                    _derived_array_dual(
-                        w,
-                        x,
-                        $internal(
-                            NumericStorage(),
-                            w,
-                            $(rng_vals...),
-                            _storage_id(getfield(x, :ref).mem),
-                            d,
-                        ),
-                    )
+                    # Bypass the visitor: the owner is not a second header.
+                    ov = $internal(NumericStorage(), w, $(rng_vals...), owner, d)
+                    _derived_array_dual(w, x, ov)
                 end
             else
                 v = _cached_array_dual(w, x, d, () -> $factory(w, $(rng_vals...), x))
@@ -1959,24 +1952,6 @@ for (factory, internal) in (
                 $factory(w, $(rng_vals...), x)
             else
                 _memoryref_at($internal(w, $(rng_vals...), x.mem, d), Core.memoryrefoffset(x))
-            end
-            d[x] = v
-            return v
-        end
-        @eval function $internal(
-            ::NumericStorage, w::Val{N}, $(rng_args...), x::Memory, d::MaybeCache
-        ) where {N}
-            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            owner = _storage_id(x)
-            v = if owner === x || d isa NoCache
-                $factory(w, $(rng_vals...), x)
-            else
-                # Bypass the visitor: a Memory window's owner is not a second header.
-                ov = $internal(NumericStorage(), w, $(rng_vals...), owner, d)
-                block = Nfwd._window_block(
-                    getfield(ov, :partials_block), w, _storage_offset(x), (N, length(x))
-                )
-                NDualArray{eltype(x),N,1,typeof(x)}(x, block)
             end
             d[x] = v
             return v
@@ -2248,21 +2223,5 @@ end
         len = length(p.mem)
         block = PartialsBlock{E,2}(randn(rng, E, N * len), (N, len))
         return NDualMemoryRef{E,N,Memory{E}}(p, block, Core.memoryrefoffset(p))
-    end
-    @inline function _zero_dual(::StructuralStorage, ::Val{N}, p::MemoryRef{T}) where {N,T}
-        return _memoryref_at(zero_dual(Val(N), p.mem), Core.memoryrefoffset(p))
-    end
-    # `MemoryRef`'s V is built via `memoryref` over the `.mem`'s V (a plain
-    # `MemoryRef` can't be constructed field-wise from a raw `Ptr`), so mirror
-    # `zero_dual` rather than fall through to the generic struct seed.
-    @inline function _uninit_dual(
-        ::StructuralStorage, ::Val{N}, p::MemoryRef{T}
-    ) where {N,T}
-        return _memoryref_at(uninit_dual(Val(N), p.mem), Core.memoryrefoffset(p))
-    end
-    @inline function _randn_dual(
-        ::StructuralStorage, ::Val{N}, rng::AbstractRNG, p::MemoryRef{T}
-    ) where {N,T}
-        return _memoryref_at(randn_dual(Val(N), rng, p.mem), Core.memoryrefoffset(p))
     end
 end
