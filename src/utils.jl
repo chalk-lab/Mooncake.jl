@@ -357,6 +357,13 @@ lsetfield!(value, ::Val{name}, x) where {name} = setfield!(value, name, x)
 One-liner which calls the `:new` instruction with type `T` with arguments `x`.
 """
 @inline @generated function _new_(::Type{T}, x::Vararg{Any,N}) where {T,N}
+    # The layouts of `Symbol`, `String` and `Memory` have no fields for `:new` to fill. The
+    # compiler builds one anyway, and it is malformed: the write overruns the allocation on
+    # Julia 1.10, and inference segfaults on the missing type tag on 1.13. So throw instead.
+    if isconcretetype(T) && Base.datatype_nfields(T) == 0 && !Base.datatype_pointerfree(T)
+        msg = "`_new_` cannot construct `$T`: its layout is opaque to `new`."
+        return :(throw(ArgumentError($msg)))
+    end
     return Expr(:new, :T, map(n -> :(x[$n]), 1:N)...)
 end
 
