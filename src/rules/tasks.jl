@@ -73,7 +73,10 @@ end
     return _register_leaf(primal(x), TaskTangent(), cache)
 end
 @inline _lift_internal(x::Task, ẋ::TaskTangent, _) = Lifted{Task,1}(x, ẋ)
+# `==` on this fieldless mutable type compares identity.
+@inline _seed_eq(::TaskTangent, ::TaskTangent, _) = true
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
+@inline _basis_lifted_internal!!(v::TaskTangent, ::NTuple, _, _) = v
 
 function frule!!(::Lifted{typeof(lgetfield),N}, x::TaskDual, ::Lifted{Val{f}}) where {N,f}
     y = getfield(primal(x), f)
