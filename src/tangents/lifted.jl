@@ -2,6 +2,23 @@
 # wrappers and layout, so frules may need separate methods for shapes one rrule handles.
 # When porting a reverse rule, preserve its conventions as well as its formula.
 
+# ── Forward value types ───────────────────────────────────────────────────────
+
+"""
+    NoDual
+
+Forward-mode sentinel for "this slot has no derivative". Used as the
+`V` of `Lifted{P, N, V}` and as the return of `dual_type(Val(N), P)` for
+primal types without a meaningful tangent space (integers, booleans,
+symbols, modules, types, …).
+
+Parallels reverse-mode's `NoTangent` but lives in the forward-mode V
+layer so the dual_type return shape is self-documenting. The two are
+intentionally distinct types so a code path's mode (forward vs reverse)
+is visible from its argument types.
+"""
+struct NoDual end
+
 """
     ImmutableDual{T<:NamedTuple}
 
@@ -68,6 +85,8 @@ end
 )
 Base.:(==)(x::PointerDual, y::PointerDual) = x.source === y.source && x.lanes == y.lanes
 
+# ── `Lifted` slots ────────────────────────────────────────────────────────────
+
 """
     Lifted{P, N, V}
 
@@ -118,192 +137,11 @@ struct Lifted{P,N,V}
     end
 end
 
-# A constant's V is built once, so a field or element read from it can hold another value,
-# other storage or another type; `nothing` tells the read site to rebuild over the current
-# primal.
-@inline function _read_lifted(::Val{N}, p::P, v) where {N,P}
-    # A stale pointer V is safe: dereferencing rules refuse a constant's `NoDual`-source V.
-    p isa Ptr &&
-        return v isa Union{PointerDual{N},NTuple{N,Ptr}} ? Lifted{P,N}(p, v) : nothing
-    v isa dual_type(Val(N), P) || return nothing
-    if p isa Union{_STRUCTURAL_CONTAINERS...}
-        size(p) == size(v) || return nothing
-    end
-    return Lifted{P,N}(p, v)
-end
-# A scalar keeps its partials; its inner value must equal the current primal.
-@inline function _read_lifted(::Val{N}, p::P, v::NDual{T,N}) where {N,P,T}
-    P === T || return nothing
-    return Lifted{T,N}(p, NDual{T,N}(p, v.partials))
-end
-@inline function _read_lifted(::Val{N}, p::P, v::Complex{NDual{T,N}}) where {N,P,T}
-    P === Complex{T} || return nothing
-    return Lifted{P,N}(
-        p,
-        Complex(
-            NDual{T,N}(real(p), real(v).partials), NDual{T,N}(imag(p), imag(v).partials)
-        ),
-    )
-end
 # A V over array storage holds its primal.
 const _ArrayV = @static if VERSION >= v"1.11-rc4"
     Union{NDualArray,NDualMemoryRef}
 else
     NDualArray
-end
-@inline function _read_lifted(::Val{N}, p::P, v::_ArrayV) where {N,P}
-    getfield(v, :primal) === p || return nothing
-    return Lifted{P,N}(p, v)
-end
-# Whole-tuple consumers need current scalar primals inside immutable representations.
-@inline function _read_lifted(
-    ::Val{N}, p::P, v::Union{Tuple,NamedTuple}
-) where {N,P<:Union{Tuple,NamedTuple}}
-    return _read_refreshed(Val(N), p, v)
-end
-@inline _read_lifted(::Val{N}, p::P, v::ImmutableDual) where {N,P} = _read_refreshed(
-    Val(N), p, v
-)
-@inline function _read_refreshed(::Val{N}, p::P, v) where {N,P}
-    v isa dual_type(Val(N), P) || return nothing
-    _leaves_current(Val(N), p, v) && return Lifted{P,N}(p, v)
-    r = if v isa ImmutableDual
-        fields = @inline _refresh_bounded_fields(Val(N), p, getfield(v, :fields), Val(true))
-        fields === nothing ? nothing : ImmutableDual(fields)
-    else
-        @inline _refresh_bounded_fields(Val(N), p, v, Val(false))
-    end
-    r === nothing && return nothing
-    return Lifted{P,N}(p, r)
-end
-# Rebuilding boxes each abstract-typed leaf, so the check returns only a `Bool` per leaf.
-# Out-of-line leaf checks keep wide tuples and structs cheap to compile.
-@generated function _leaves_current(w::Val, p, v)
-    fields = v <: ImmutableDual ? :(getfield(v, :fields)) : :v
-    F = v <: ImmutableDual ? fieldtype(v, :fields) : v
-    checks = map(1:fieldcount(F)) do i
-        quote
-            f = getfield($fields, $i)
-            f isa PossiblyUninitTangent && !isdefined(p, $i) ||
-                _leaf_current(w, getfield(p, $i), f) ||
-                return false
-        end
-    end
-    return Expr(:block, checks..., :(return true))
-end
-# An uninitialised tangent for a field the primal now defines is stale.
-@noinline function _leaf_current(w, p, f::PossiblyUninitTangent)
-    return is_init(f) && _leaf_current(w, p, val(f))
-end
-@noinline function _leaf_current(w, p, f)
-    h = _read_lifted(w, p, f)
-    return h !== nothing && tangent(h) === f
-end
-@inline function _refresh_leaf(w, p, v, ::Val{false})
-    h = _read_lifted(w, p, v)
-    return h === nothing ? nothing : tangent(h)
-end
-@inline function _refresh_leaf(w, p, v, ::Val{true})
-    if v isa PossiblyUninitTangent
-        is_init(v) || return nothing
-        h = _read_lifted(w, p, val(v))
-        h === nothing && return nothing
-        t = tangent(h)
-        return t === val(v) ? v : typeof(v)(t)
-    end
-    return _refresh_leaf(w, p, v, Val(false))
-end
-
-# Bound tuple specialization while retaining canonical extraction and assembly.
-const _REFRESH_GROUP_SIZE = 16
-@noinline @generated function _refresh_group(w, p::Tuple, v::Tuple)
-    body = Expr(:block)
-    result = [gensym(:r) for _ in 1:fieldcount(v)]
-    for (i, r) in enumerate(result)
-        push!(
-            body.args,
-            :($r = _refresh_leaf(w, getfield(p, $i), getfield(v, $i), Val(false))),
-        )
-        push!(body.args, :($r === nothing && return nothing))
-    end
-    push!(body.args, :(return ($(result...),)))
-    return body
-end
-
-# Preserve declared field types: inferring them from values narrows `Any`.
-@inline @generated function _refresh_bounded_fields(
-    w::Val, p, fields::V, ::Val{wrapped}
-) where {V,wrapped}
-    body = Expr(:block)
-    result = Any[]
-    # Optional-field groups box on return; reuse unchanged wrappers individually.
-    optional = wrapped && any(T -> T <: PossiblyUninitTangent, fieldtypes(V))
-    group_size = optional ? 1 : (wrapped ? 4 : _REFRESH_GROUP_SIZE)
-    for start in 1:group_size:fieldcount(V)
-        inds = start:min(start + group_size - 1, fieldcount(V))
-        group = gensym(:group)
-        keys = V <: NamedTuple ? map(i -> QuoteNode(fieldname(V, i)), inds) : inds
-        vs = [:(getfield(fields, $i)) for i in inds]
-        ps = [:(getfield(p, $key)) for key in keys]
-        if optional
-            call = :(_refresh_leaf(w, $(only(ps)), $(only(vs)), Val(true)))
-            call = :(@noinline $call)
-            v = only(vs)
-            key = only(keys)
-            call = :(
-                if $v isa PossiblyUninitTangent && !isdefined(p, $key)
-                    $v
-                else
-                    $call
-                end
-            )
-        else
-            call = :(_refresh_group(w, ($(ps...),), ($(vs...),)))
-        end
-        push!(body.args, :($group = $call))
-        push!(body.args, :($group === nothing && return nothing))
-        if optional
-            push!(result, group)
-        else
-            append!(result, [:(getfield($group, $i)) for i in 1:length(inds)])
-        end
-    end
-    push!(body.args, :(return V(($(result...),))))
-    return body
-end
-# The rebuild takes the slot, not the loaded `p`, and returns boxed: a rooted argument or an
-# unboxed `Lifted` return would put a GC frame on every read's fast path.
-@inline function _read_lifted(::Val{N}, p::P, v, x::Lifted, key, rest...) where {N,P}
-    isbitstype(typeof(primal(x))) && return Lifted{P,N}(p, v)
-    out = _read_lifted(Val(N), p, v)
-    out === nothing || return out
-    return _rebuild_lifted!(Val(N), x, key, rest...)::lifted_type(Val(N), P)
-end
-# The rebuilt V is stored over the stale one, so the next read is an identity check again.
-@noinline function _rebuild_lifted!(::Val{N}, x::Lifted, key, rest...) where {N}
-    out = zero_lifted(Val(N), _read_key(primal(x), key, rest...))
-    _store_v!(tangent(x), key, tangent(out))
-    return Base.inferencebarrier(out)
-end
-@inline _read_key(parent, name, rest...) = getfield(parent, name, rest...)
-@inline _read_key(parent::Array, inds::Tuple) = parent[inds...]
-@inline _read_key(parent::IdDict, key) = parent[key]
-# Immutable parents retain stale V, so replaced storage is rebuilt on every read.
-@inline _store_v!(parent, key, v) = nothing
-@inline function _store_v!(parent::MutableDual, key::Union{Symbol,Int}, v)
-    name = key isa Int ? fieldname(typeof(getfield(parent, :fields)), key) : key
-    return _setfield_tangent!(parent, name, v)
-end
-@inline _store_v!(parent::Array, inds::Tuple, v) = (parent[inds...]=v; nothing)
-@inline _store_v!(parent::IdDict, key, v) = (parent[key]=v; nothing)
-@static if VERSION >= v"1.11-rc4"
-    @inline function _read_key(parent::MemoryRef, (ordering, boundscheck)::Tuple)
-        return memoryrefget(parent, ordering, boundscheck)
-    end
-    @inline function _store_v!(parent::MemoryRef, (ordering, boundscheck)::Tuple, v)
-        memoryrefset!(parent, v, ordering, boundscheck)
-        return nothing
-    end
 end
 
 @noinline function _throw_noncanonical_v(P, N, V, Vexp)
@@ -323,21 +161,6 @@ end
     real(rep).value, imag(rep).value
 )
 @inline _slot_primal(::Any, rep::_ArrayV) = getfield(rep, :primal)
-
-"""
-    NoDual
-
-Forward-mode sentinel for "this slot has no derivative". Used as the
-`V` of `Lifted{P, N, V}` and as the return of `dual_type(Val(N), P)` for
-primal types without a meaningful tangent space (integers, booleans,
-symbols, modules, types, …).
-
-Parallels reverse-mode's `NoTangent` but lives in the forward-mode V
-layer so the dual_type return shape is self-documenting. The two are
-intentionally distinct types so a code path's mode (forward vs reverse)
-is visible from its argument types.
-"""
-struct NoDual end
 
 @inline function Lifted{P,N}(primal::P, rep::V) where {P,N,V}
     return Lifted{P,N,V}(primal, rep)
@@ -383,348 +206,13 @@ end
 @inline primal(a::NDualArray) = a.primal
 @inline tangent(a::NDualArray) = Nfwd._lane_views(a)
 
-"""
-    tangent(slot::Lifted{P,N}, k::Integer)
-
-Materialise lane `k` as a reverse-mode tangent of `primal(slot)`.
-
-Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes. A type with its
-own `dual_type` defines `_tangent_internal`, not a method of this function.
-"""
-@inline function tangent(x::Lifted{P,N}, lane::Integer) where {P,N}
-    1 <= lane <= N || throw(BoundsError(x, lane))
-    v = tangent(x)
-    # Only parts of one lane can alias, and an isbits lane or a lone leaf has none.
-    lone = isbitstype(tangent_type(P)) || v isa _LeafV
-    # Dispatch on `typeof(v)`: a canonical `V` may be abstract (`Any` for `@NamedTuple{a}`).
-    y = Lifted{P,N,typeof(v)}(primal(x), v)
-    return _tangent_internal(y, lane, lone ? nothing : IdDict{Any,Any}())
-end
-const _LeafV = Union{NoDual,_ArrayV,AbstractArray{NoDual}}
-
-"""
-    _tangent_internal(x::Lifted, k::Integer, cache)
-
-Return lane `k` of slot `x` as a `tangent_type` value, so rules can work on one direction.
-
-Call [`tangent(x, k)`](@ref tangent), which checks `k` and creates `cache`; define this
-method for a type with its own V. Pass `cache` on to nested slots, and never call
-`tangent(child, k)` there: a new cache would give aliased parts separate tangents.
-`cache` is an `IdDict`, or `nothing` when the whole lane being read is isbits; a type with
-an isbits tangent receives either.
-"""
-_tangent_internal(x::Lifted, ::Integer, cache) = _throw_no_tangent_internal(x, cache)
-@noinline function _throw_no_tangent_internal(::Lifted{P,N,V}, cache) where {P,N,V}
-    throw(
-        ArgumentError(
-            "`$P` has the forward value `$V`, so it needs a `_tangent_internal(x, k, " *
-            "cache::$(typeof(cache)))` method to read one lane.",
-        ),
-    )
-end
-# `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from the primal.
-@inline function _tangent_internal(x::Lifted{P,N,NoDual}, ::Integer, cache) where {P,N}
-    p = primal(x)
-    dual_type(Val(N), typeof(p)) === NoDual || _throw_noncanonical_nodual(Val(N), typeof(p))
-    return _register_leaf(p, uninit_tangent(p), cache)
-end
-@inline function _tangent_internal(
-    x::Lifted{P,N,NDual{T,N}}, lane::Integer, _
-) where {P,T<:IEEEFloat,N}
-    return tangent(x).partials[lane]
-end
-@inline function _tangent_internal(
-    x::Lifted{P,N,<:NDualArray}, lane::Integer, ::Nothing
-) where {P,N}
-    v = tangent(x)
-    return copyto!(similar(getfield(v, :primal)), tangent_view(v, lane))
-end
-# A block-backed array cannot reference back into itself, so it needs no shell before its
-# lane is built, only registering: two aliased positions must share it.
-function _tangent_internal(
-    x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
-) where {P,N}
-    return _register_leaf(primal(x), _tangent_internal(x, lane, nothing), cache)
-end
-@inline function Nfwd.tangent_view(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
-    return Nfwd.tangent_view(tangent(x), lane)
-end
-# `NDualMemoryRef` / `MemoryRef` / `Core.memoryref` are 1.11+; gate to avoid an
-# `UndefVarError` at precompile on 1.10.
-@static if VERSION >= v"1.11-rc4"
-    @inline function _tangent_internal(
-        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, ::Nothing
-    ) where {P,N}
-        # A copy into a same-length `Memory` at the same offset. Block column `j` pairs with
-        # slot `o - c + j`; slots the block does not cover stay zero.
-        v = tangent(x)
-        p = getfield(v, :primal)
-        block = Nfwd._reconstruct_block(v)
-        c = getfield(v, :col)
-        o = Core.memoryrefoffset(p)
-        T = eltype(block)
-        mem = fill!(Memory{T}(undef, length(p.mem)), zero(T))
-        @inbounds for j in 1:size(block, 2)
-            s = o - c + j
-            1 <= s <= length(mem) && (mem[s] = block[lane, j])
-        end
-        return _memoryref_at(mem, o)
-    end
-    # `Core.memoryref(mem, offset)` is out-of-bounds for an empty `mem` (length 0); the 1-arg
-    # `Core.memoryref(mem)` gives the canonical empty ref. Empty `Memory` is a valid primal
-    # (empty arrays/vectors), so re-build a `MemoryRef` V through this guard.
-    @inline _memoryref_at(mem, offset) =
-        length(mem) == 0 ? Core.memoryref(mem) : Core.memoryref(mem, offset)
-end
-@inline function _tangent_internal(
-    x::Lifted{P,N,Complex{NDual{R,N}}}, lane::Integer, _
-) where {P,R<:IEEEFloat,N}
-    v = tangent(x)
-    return Complex(real(v).partials[lane], imag(v).partials[lane])
-end
-@noinline function _throw_noncanonical_nodual(::Val{N}, ::Type{P}) where {N,P}
-    throw(
-        ArgumentError(
-            "a slot over the primal `$P` carries the forward value `NoDual`, but its " *
-            "canonical forward value is `$(dual_type(Val(N), P))` and its reverse " *
-            "tangent `$(tangent_type(P))`. `NoDual` is valid only where `dual_type` " *
-            "declares it.",
-        ),
-    )
-end
-# Rebuild the container shape even when its elements have no forward partials.
-@inline function _tangent_internal(
-    x::Lifted{P,N,<:AbstractArray{NoDual}}, ::Integer, ::Nothing
-) where {P,N}
-    return uninit_tangent(primal(x))
-end
-@inline function _tangent_internal(
-    x::Lifted{P,N,PointerDual{N}}, lane::Integer, _
-) where {P<:Ptr,N}
-    return bitcast(tangent_type(P), tangent(x).lanes[lane])
-end
-
-"""
-    unlift(x::Lifted{P,1})
-
-Return `(primal(x), tangent(x, 1))` for a width-one slot.
-
-Throw an `ArgumentError` for other widths; use [`tangent`](@ref) to read their lanes.
-"""
-@inline unlift(x::Lifted{P,1}) where {P} = (primal(x), tangent(x, 1))
-@noinline function unlift(x::Lifted{P,N,V}) where {P,N,V}
-    throw(
-        ArgumentError(
-            "unlift only supports width-1 Lifted slots; got Lifted{$P, $N, $V}. " *
-            "Use `tangent(x, lane)` for per-lane access at width > 1.",
-        ),
-    )
-end
-
-# Read a child's V as a rule does, so a stale one reads as zero over the current primal.
-# A malformed rule's wrong-typed element reads as zero too; `test_rule` catches it.
-@inline function _lane_child(::Val{N}, p, v) where {N}
-    x = _read_lifted(Val(N), p, v)
-    return x === nothing ? zero_lifted(Val(N), p) : x
-end
-
-# Registering a fresh leaf keeps two aliased leaves under one slot on one reverse tangent.
-# `t` is built first so the cache hit can be asserted to its concrete type.
-@inline function _register_leaf(p, t, cache)
-    (cache === nothing || !ismutable(p)) && return t
-    haskey(cache, p) && return cache[p]::typeof(t)
-    cache[p] = t
-    return t
-end
-# Register mutable shells before recursion, so cycles terminate and aliased children share
-# one reverse tangent.
-function _tangent_internal(
-    x::Lifted{P,N,<:MutableDual}, lane::Integer, cache::IdDict
-) where {P,N}
-    p = primal(x)
-    haskey(cache, p) && return cache[p]
-    Tt = tangent_type(P)
-    shell = Tt()
-    cache[p] = shell
-    nt = tangent(x).fields
-    field_tangents = map(keys(nt)) do name
-        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
-    end
-    # Coerce into the declared reverse backing `tangent_type(P)` (an abstract field is
-    # stored widened, e.g. `a::Any`, matching reverse mode).
-    shell.fields = fieldtype(Tt, :fields)(field_tangents)
-    return shell
-end
-function _tangent_internal(x::Lifted{P,N,<:ImmutableDual}, lane::Integer, cache) where {P,N}
-    nt = tangent(x).fields
-    p = primal(x)
-    field_tangents = map(keys(nt)) do name
-        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
-    end
-    return Tangent(fieldtype(tangent_type(P), :fields)(field_tangents))
-end
-# Child slots take the held value's type, as at `_tangent_internal_field`.
-function _tangent_internal(x::Lifted{P,N,<:Tuple}, lane::Integer, cache) where {P,N}
-    p = primal(x)
-    v = tangent(x)
-    # One tangent per lane: `dual_type` gives this to a fieldless `P` such as `BFloat16`.
-    if !(P <: Tuple)
-        v isa NTuple{N,P} || _throw_no_tangent_internal(x, cache)
-        return _register_leaf(p, v[lane], cache)
-    end
-    return ntuple(length(v)) do i
-        pe = p[i]
-        return _tangent_internal(_lane_child(Val(N), pe, v[i]), lane, cache)
-    end
-end
-function _tangent_internal(x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache) where {P,N}
-    p = primal(x)
-    v = tangent(x)
-    names = keys(v)
-    return NamedTuple{names}(
-        map(names) do name
-            pf = getfield(p, name)
-            return _tangent_internal(
-                _lane_child(Val(N), pf, getfield(v, name)), lane, cache
-            )
-        end,
-    )
-end
-@static if VERSION >= v"1.11-rc4"
-    # Reverse derives an `Array`'s tangent from its `Memory`'s, and a 1.11
-    # `reshape`'s slice `Memory` from its owner's, so headers over one owner share its lane.
-    function _tangent_internal(
-        x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
-    ) where {P<:Union{Array,Memory},N}
-        p = primal(x)
-        haskey(cache, p) && return cache[p]::tangent_type(P)
-        E = eltype(P)
-        mem = _storage_id(p isa Array ? getfield(p, :ref).mem : p)::Memory{E}
-        p === mem && return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
-        buf = getfield(getfield(getfield(tangent(x), :partials_block), :parent), :ref).mem
-        # Only a `_window_block` into the owner's `N`-scaled block has one to tie.
-        len = N * length(mem)
-        length(buf) == len ||
-            return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
-        block = Nfwd.PartialsBlock{E,2}(
-            Base.wrap(Array, memoryref(buf), (len,))::Vector{E}, (N, length(mem))
-        )
-        memv = NDualArray{E,N,1,Memory{E}}(mem, block)
-        tmem = _tangent_internal(Lifted{Memory{E},N}(mem, memv), lane, cache)
-        t = _structural_dual_shell(p, tmem)::tangent_type(P)
-        cache[p] = t
-        return t
-    end
-
-    # The `MemoryRef` half: read through its `Memory` when the block spans it all.
-    function _tangent_internal(
-        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, cache::IdDict
-    ) where {P<:MemoryRef,N}
-        p = primal(x)
-        v = tangent(x)
-        off = Core.memoryrefoffset(p)
-        (getfield(v, :ncols) == length(p.mem) && getfield(v, :col) == off) ||
-            return _tangent_internal(x, lane, nothing)
-        memv = NDualArray{eltype(P),N,1,typeof(p.mem)}(p.mem, Nfwd._reconstruct_block(v))
-        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, memv), lane, cache)
-        return _memoryref_at(mem, off)
-    end
-end
-@static if VERSION >= v"1.11-rc4"
-    # Thread the cache, so the ref's `Memory` shares a lane with other headers over it.
-    function _tangent_internal(
-        x::Lifted{P,N,V}, lane::Integer, cache::IdDict
-    ) where {P<:MemoryRef,N,V<:MemoryRef}
-        p = primal(x)
-        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, tangent(x).mem), lane, cache)
-        return _memoryref_at(mem, Core.memoryrefoffset(p))
-    end
-end
-# All-`NoDual` arrays too: registering each header as a leaf splits a `reshape` that reverse
-# and cached `lift` give one storage.
-function _tangent_internal(
-    x::Lifted{P,N,V}, lane::Integer, cache::IdDict
-) where {P,N,V<:AbstractArray}
-    p = primal(x)
-    if p isa Union{_STRUCTURAL_CONTAINERS...}
-        # Share storage between headers, as the lift and seed caches do.
-        key = _structural_key(p)
-        key, first = _extent_key(p, key, cache)
-        if first !== nothing
-            first isa tangent_type(P) && _same_window(first, p) && return first
-            hkey = _header_key(p, key)
-            haskey(cache, hkey) && return cache[hkey]::tangent_type(P)
-            t = _shared_lane(p, first, tangent_type(eltype(P)))::tangent_type(P)
-            cache[hkey] = t
-        else
-            t = _new_lane(p, tangent_type(eltype(P)))::tangent_type(P)
-            cache[key] = t
-        end
-    else
-        haskey(cache, p) && return cache[p]
-        t = similar(p, tangent_type(eltype(P)))
-        cache[p] = t
-    end
-    # Elements without a tangent need no walk: `t` already holds them, and walking would
-    # register every `String` or `Symbol` element in `cache`.
-    tangent_type(eltype(P)) === NoTangent && return t
-    # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
-    _map_if_assigned!(
-        (pe, ve) -> _tangent_internal(_lane_child(Val(N), pe, ve), lane, cache),
-        t,
-        p,
-        tangent(x),
-    )
-    return t
-end
-# `Ref{P<:FloatOrComplex}` (V `NDualRef`): build the `MutableTangent` reverse mode gives it
-# (a `Ref` is a mutable struct, registered in the alias cache before returning). Its `:x`
-# field is non-always-init, so reverse wraps it in `PossiblyUninitTangent`.
-function _tangent_internal(
-    x::Lifted{<:Base.RefValue{P},N,<:NDualRef}, lane::Integer, cache::IdDict
-) where {P<:FloatOrComplex,N}
-    p = primal(x)
-    haskey(cache, p) && return cache[p]
-    Tt = tangent_type(typeof(p))
-    shell = Tt()
-    cache[p] = shell
-    Ft = fieldtype(fieldtype(Tt, :fields), :x)
-    part = tangent(x).partials[][lane]
-    shell.fields = fieldtype(Tt, :fields)((Ft <: PossiblyUninitTangent ? Ft(part) : part,))
-    return shell
-end
-# Undefined primal fields produce uninitialised reverse PUTs. Child slots use the held
-# value's concrete type: a declared Any would break struct lookup or treat a tuple as lanes.
-# Rt remains the declared reverse backing type, which admits the concrete result.
-@inline _tangent_internal_field(
-    ::Val{N}, ::Type{P}, p, name, vfield, lane, cache
-) where {N,P} =
-    let pf = getfield(p, name)
-        _tangent_internal(_lane_child(Val(N), pf, vfield), lane, cache)
-    end
-@inline function _tangent_internal_field(
-    ::Val{N}, ::Type{P}, p, name, vfield::PossiblyUninitTangent, lane, cache
-) where {N,P}
-    Rt = tangent_type(fieldtype(P, name))
-    (is_init(vfield) && isdefined(p, name)) || return PossiblyUninitTangent{Rt}()
-    pf = getfield(p, name)
-    return PossiblyUninitTangent{Rt}(
-        _tangent_internal(_lane_child(Val(N), pf, val(vfield)), lane, cache)
-    )
-end
-
-# Workaround, drop once neither 1.10 nor 1.11 is supported: a fourth method applicable to
-# `String` stops their inference expanding `Tangent` into heap-corrupting `_new_(String)`.
-_add_to_primal_internal(::MaybeCache, x::String, ::NoDual, ::Bool) = x
-
-# `NDualMemoryRef` (and its constructor) lives in `src/nfwd/Nfwd.jl`.
-# Mooncake-namespace method extensions follow.
-
 @static if VERSION >= v"1.11-rc4"
     @inline primal(a::NDualMemoryRef) = a.primal
     # Bulk/interface access reconstructs the shared (N, ncols) block from its backing ref.
     @inline tangent(a::NDualMemoryRef) = Nfwd._reconstruct_block(a)
 end
+
+# ── `dual_type` and `lifted_type` ─────────────────────────────────────────────
 
 struct NumericStorage end
 struct StructuralStorage end
@@ -970,6 +458,224 @@ end
     return Lifted{Type{X},N,dual_type(Val(N), Type{X})}
 end
 
+# ── `Array` and `Memory` storage ──────────────────────────────────────────────
+
+const _STRUCTURAL_CONTAINERS = @static if VERSION >= v"1.11-rc4"
+    (Array, Memory)
+else
+    (Array,)
+end
+const _SEEDED_CONTAINERS = @static if VERSION >= v"1.11-rc4"
+    (Array, Base.RefValue, Memory, MemoryRef)
+else
+    (Array, Base.RefValue)
+end
+
+# One storage identity for primals and tangents: an `Array` and its backing `Memory` are
+# distinct objects over one buffer, as are reshaped arrays.
+@inline _storage_id(@nospecialize(x)) = x
+@inline _storage_offset(@nospecialize(x)) = 0
+@static if VERSION >= v"1.11-rc4"
+    @inline function _storage_id(x::Array)
+        owner = _storage_id(getfield(x, :ref).mem)
+        # Only a zero-length owner cannot be shared: `empty!` can retain nonempty storage.
+        return isempty(owner) ? x : owner
+    end
+    @inline function _storage_id(x::Memory)
+        @static if VERSION < v"1.12-"
+            owner = ccall(:jl_genericmemory_owner, Any, (Any,), x)
+            return owner isa typeof(x) ? owner : x
+        else
+            return x
+        end
+    end
+    @inline _storage_offset(x::Array) =
+        _storage_offset(getfield(x, :ref).mem) + Core.memoryrefoffset(getfield(x, :ref)) - 1
+    @inline function _storage_offset(x::Memory)
+        iszero(Base.elsize(x)) && return 1
+        return Int(UInt(pointer(x)) - UInt(pointer(_storage_id(x)))) ÷ Base.elsize(x) + 1
+    end
+    # A `Memory` header over a window of its owner (1.11 `reshape`) gets the same window of
+    # the owner's tangent, which keeps ownership even for boxed elements.
+    @inline function _tangent_memory_window(x::Memory, t::Memory{T}) where {T}
+        msg =
+            "Julia 1.11 cannot share derivative storage with part of a larger array " *
+            "whose elements are a Union (for example, a reshape of a Vector that has " *
+            "grown). Reshape a copy instead, or use Julia 1.12 or later."
+        Base.isbitsunion(T) && length(x) != length(t) && throw(ArgumentError(msg))
+        ref = memoryref(t, _storage_offset(x))
+        return ccall(
+            :jl_genericmemory_slice,
+            Memory{T},
+            (Any, Ptr{Cvoid}, Int),
+            t,
+            ref.ptr_or_offset,
+            length(x),
+        )
+    end
+    # `Core.memoryref(mem, offset)` is out-of-bounds for an empty `mem` (length 0); the 1-arg
+    # `Core.memoryref(mem)` gives the canonical empty ref. Empty `Memory` is a valid primal
+    # (empty arrays/vectors), so re-build a `MemoryRef` V through this guard.
+    @inline _memoryref_at(mem, offset) =
+        length(mem) == 0 ? Core.memoryref(mem) : Core.memoryref(mem, offset)
+else
+    # `reshape` stores its root owner in the header (`how == 3`); `unsafe_wrap` stores none.
+    @inline function _storage_id(x::Array)
+        p = pointer_from_objref(x)
+        flags = GC.@preserve x unsafe_load(Ptr{UInt16}(p + _JL_ARRAY_T_FLAGS_OFFSET))
+        flags & 0x3 == 0x3 || return x
+        offset = 4 * sizeof(Int) + 8 + sizeof(Int) * max(0, ndims(x) - 2)
+        return GC.@preserve x unsafe_pointer_to_objref(
+            unsafe_load(Ptr{Ptr{Cvoid}}(p + offset))
+        )
+    end
+end
+
+# Derived array growth branches on primal capacity and moves refs by primal offsets.
+# Its element-wise V must therefore mirror the backing storage, not just size(x).
+@inline _structural_dual_shell(x, ::Type{T}) where {T} = similar(x, T)
+@static if VERSION >= v"1.11-rc4"
+    @inline function _structural_dual_shell(x::Array{P,D}, ::Type{T}) where {P,D,T}
+        ref = getfield(x, :ref)
+        mem = Memory{T}(undef, length(ref.mem))
+        return Base.wrap(Array, construct_ref(ref, mem), size(x))::Array{T,D}
+    end
+end
+
+# Headers over one storage (`reshape`, an `Array` beside its `Memory`) must share one
+# representation, or a write through one leaves the other's partials stale. Caches therefore
+# key a structural container on its storage, holding the first header's representation there;
+# any other header is built over that representation's storage and registered under itself.
+@inline _same_window(v, x) = size(v) == size(x) && _storage_offset(v) == _storage_offset(x)
+# Return the storage key and its cache entry (or `nothing`).
+@inline function _extent_key(x, key, cache)
+    cache isa NoCache && return key, nothing
+    return haskey(cache, key) ? (key, cache[key]) : (key, nothing)
+end
+@static if VERSION >= v"1.11-rc4"
+    @inline function _structural_key(x::Array{T}) where {T}
+        mem = getfield(x, :ref).mem
+        owner = _storage_id(mem)
+        return isempty(owner) ? x : _structural_key(mem)
+    end
+    @inline function _structural_key(x::Memory)
+        isempty(x) && return x
+        @static if VERSION < v"1.12-"
+            # Small owned Memory stores its data inline; it cannot have another owner.
+            inline_data = GC.@preserve x pointer(x) == pointer_from_objref(x) + 16
+            inline_data && return x
+        end
+        return _storage_id(x)::typeof(x)
+    end
+    # Caches hold `Any`; asserting the representation keeps the dispatch on it static.
+    @inline function _owner_memory(first, ::Type{T}) where {T}
+        m = (first isa Memory ? first : getfield(getfield(first, :ref), :mem))::Memory{T}
+        return _storage_id(m)::Memory{T}
+    end
+    # An owner `Memory` keys the first header's representation, so its own goes under
+    # `(key,)`, not a tangent `Memory`: `Memory{T}(undef, 0)` is one shared object.
+    @inline _header_key(x, key) = x === key ? (key isa Array ? key : (key,)) : x
+    # `x`'s representation over `m`, the representation of its owning storage. A backing as
+    # long as the owner covers all of it, so `m` itself serves.
+    @inline function _structural_dual_shell(x::Array{P,D}, m::Memory{T}) where {P,D,T}
+        ref = getfield(x, :ref)
+        w = length(ref.mem) == length(m) ? m : _tangent_memory_window(ref.mem, m)
+        return Base.wrap(Array, construct_ref(ref, w), size(x))::Array{T,D}
+    end
+    @inline _structural_dual_shell(x::Memory, m::Memory) =
+        length(x) == length(m) ? m : _tangent_memory_window(x, m)
+    @inline _new_shared_shell(x, ::Type{T}, key) where {T} = _structural_dual_shell(
+        x, Memory{T}(undef, length(key))
+    )
+    @inline _shared_shell(x, first, ::Type{T}) where {T} = _structural_dual_shell(
+        x, _owner_memory(first, T)
+    )
+    # A lane allocates only up to the end of its header's window, not the owner's capacity,
+    # but at the header's offset, which locates later headers. One reaching past that end
+    # gets storage of its own. An empty `Array`'s ref still needs a slot past offset 1.
+    @inline _lane_end(p::Array) =
+        _storage_offset(p) + max(length(p), _storage_offset(p) > 1) - 1
+    @inline _lane_end(p::Memory) = _storage_offset(p) + length(p) - 1
+    @inline function _lane_over(p::Array, m)
+        @static if VERSION < v"1.12-"
+            # Guard 1.11 Base.wrap union slices of non-vectors over longer Memory.
+            if ndims(p) != 1 && length(p) != length(m)
+                return Base.wrap(
+                    Array, _tangent_memory_window(getfield(p, :ref).mem, m), size(p)
+                )
+            end
+        end
+        return Base.wrap(Array, _memoryref_at(m, _storage_offset(p)), size(p))
+    end
+    @inline _lane_over(p::Memory, m) = _structural_dual_shell(p, m)
+    @inline _new_lane(p, ::Type{T}) where {T} = _lane_over(
+        p, Memory{T}(undef, _lane_end(p))
+    )
+    @inline function _shared_lane(p, first, ::Type{T}) where {T}
+        m = _owner_memory(first, T)
+        _lane_end(p) <= length(m) || return _new_lane(p, T)
+        return _lane_over(p, m)
+    end
+else
+    const _JL_ARRAY_T_FLAGS_OFFSET = 2 * sizeof(Int)
+    const _JL_ARRAY_T_FLAGS_ISSHARED = UInt16(0x4000)
+    # A shared header keys on its owner, wrapped so the key never equals a header.
+    @inline function _structural_key(x::Array)
+        flags = GC.@preserve x unsafe_load(
+            Ptr{UInt16}(pointer_from_objref(x) + _JL_ARRAY_T_FLAGS_OFFSET)
+        )
+        return iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) ? x : (_storage_id(x),)
+    end
+    @inline _header_key(x, key) = x === key ? key : x
+    @inline function _new_shared_shell(x::Array{P,D}, ::Type{T}, key) where {P,D,T}
+        key === x && return _structural_dual_shell(x, T)
+        # A shared V must not own its buffer: Julia 1.10 cannot resize a shared owner.
+        owner = Vector{T}(undef, length(x))
+        return ccall(
+            :jl_reshape_array, Array{T,D}, (Any, Any, Any), Array{T,D}, owner, size(x)
+        )
+    end
+    # `reshape`'s `Array` case: the first header's unknown rank would make `reshape` dispatch
+    # at runtime.
+    @inline function _shared_shell(x::Array{P,D}, first, ::Type{T}) where {P,D,T}
+        return ccall(
+            :jl_reshape_array, Array{T,D}, (Any, Any, Any), Array{T,D}, first, size(x)
+        )
+    end
+    @inline _new_lane(p::Array, ::Type{T}) where {T} = _new_shared_shell(
+        p, T, _structural_key(p)
+    )
+    @inline _shared_lane(p, first, ::Type{T}) where {T} = _shared_shell(p, first, T)
+end
+
+@static if VERSION >= v"1.11-rc4"
+    # Window the owning Memory's cached block so every header over it shares partials.
+    @inline function _derived_array_dual(
+        ::Val{N}, x::AbstractArray{E,D}, memv
+    ) where {N,E<:FloatOrComplex,D}
+        dims = (N, size(x)...)
+        block = Nfwd._window_block(
+            getfield(memv, :partials_block), Val(N), _storage_offset(x), dims
+        )
+        return NDualArray{E,N,D,typeof(x)}(x, block)
+    end
+end
+
+# Julia 1.10 refuses to resize an array that `reshape` gave a second header; mark a
+# shared block's parent the same way.
+@inline function _share_block(b::PartialsBlock, dims)
+    @static if VERSION < v"1.11-rc4"
+        p = getfield(b, :parent)
+        flags = GC.@preserve p unsafe_load(
+            Ptr{UInt16}(pointer_from_objref(p) + _JL_ARRAY_T_FLAGS_OFFSET)
+        )
+        iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) && reshape(p, (1, length(p)))
+    end
+    return reshape(b, dims)
+end
+
+# ── Seed factories without a cache ────────────────────────────────────────────
+
 let doc = """
         zero_dual(Val(N), x)
         uninit_dual(Val(N), x)
@@ -991,6 +697,981 @@ end
 @inline function zero_dual(::Val{N}, x::T) where {N,T<:IEEEFloat}
     return NDual{T,N}(x, ntuple(_ -> zero(T), Val(N)))
 end
+
+# A scalar float's uninit seed is the zero seed (a bits partial can't be read as garbage).
+@inline uninit_dual(w::Val{N}, x::T) where {N,T<:IEEEFloat} = zero_dual(w, x)
+
+@inline function randn_dual(::Val{N}, rng::AbstractRNG, x::T) where {N,T<:IEEEFloat}
+    return NDual{T,N}(x, ntuple(_ -> randn(rng, T), Val(N)))
+end
+
+# Primitive seeds bypass the structural fallback.
+@inline zero_dual(::Val{N}, ::NoDualPrimal) where {N} = NoDual()
+@inline uninit_dual(::Val{N}, ::NoDualPrimal) where {N} = NoDual()
+@inline randn_dual(::Val{N}, ::AbstractRNG, ::NoDualPrimal) where {N} = NoDual()
+
+# A seed has no tangent buffer to point at: its lanes repeat a non-differentiable pointee's
+# address, as `uninit_tangent` does, and are null for a differentiable one.
+@inline function uninit_dual(::Val{N}, x::Ptr) where {N}
+    p = _has_tangent(typeof(x)) ? oftype(x, C_NULL) : x
+    return PointerDual{N}(ntuple(_ -> bitcast(Ptr{Cvoid}, p), Val(N)), NoDual)
+end
+@inline zero_dual(w::Val{N}, x::Ptr) where {N} = uninit_dual(w, x)
+@inline randn_dual(w::Val{N}, ::AbstractRNG, x::Ptr) where {N} = uninit_dual(w, x)
+
+# Array seeds alias the user's primal and own a slot-local partials block.
+
+@inline function _zero_dual(
+    ::NumericStorage, ::Val{N}, x::A
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
+    return NDualArray{E,N,D,A}(x)
+end
+@inline function _uninit_dual(
+    ::NumericStorage, ::Val{N}, x::A
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
+    return NDualArray{E,N,D,A}(x, Nfwd._allocate_block(Val(N), x))
+end
+@inline function _randn_dual(
+    ::NumericStorage, ::Val{N}, rng::AbstractRNG, x::A
+) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
+    return NDualArray{E,N,D,A}(x, ntuple(_ -> randn(rng, E, size(x)), Val(N)))
+end
+
+# `Ref{P<:FloatOrComplex}` → `NDualRef` (scalar analogue of the `Array` factories above): fresh
+# slot-local parallel partials. Zero and uninit coincide (the partials are bits scalars).
+@inline function _zero_dual(
+    ::NumericStorage, ::Val{N}, ::Base.RefValue{P}
+) where {N,P<:FloatOrComplex}
+    return NDualRef{P,N}()
+end
+@inline _uninit_dual(::NumericStorage, w::Val{N}, r::Base.RefValue{P}) where {N,P<:FloatOrComplex} = zero_dual(
+    w, r
+)
+@inline function _randn_dual(
+    ::NumericStorage, ::Val{N}, rng::AbstractRNG, ::Base.RefValue{P}
+) where {N,P<:FloatOrComplex}
+    return NDualRef{P,N}(Base.RefValue{NTuple{N,P}}(ntuple(_ -> randn(rng, P), Val(N))))
+end
+
+@static if VERSION >= v"1.11-rc4"
+    # Storage dispatch keeps numeric seeds separate from element-wise factories.
+    # MemoryRef blocks cover the whole backing Memory, with the ref's column at its offset.
+    @inline function _zero_dual(
+        ::NumericStorage, ::Val{N}, p::MemoryRef{E}
+    ) where {N,E<:FloatOrComplex}
+        return NDualMemoryRef{E,N,Memory{E}}(p)
+    end
+    @inline function _uninit_dual(
+        ::NumericStorage, ::Val{N}, p::MemoryRef{E}
+    ) where {N,E<:FloatOrComplex}
+        return NDualMemoryRef{E,N,Memory{E}}(
+            p, PartialsBlock{E,2}(undef, N, length(p.mem)), Core.memoryrefoffset(p)
+        )
+    end
+    @inline function _randn_dual(
+        ::NumericStorage, ::Val{N}, rng::AbstractRNG, p::MemoryRef{E}
+    ) where {N,E<:FloatOrComplex}
+        len = length(p.mem)
+        block = PartialsBlock{E,2}(randn(rng, E, N * len), (N, len))
+        return NDualMemoryRef{E,N,Memory{E}}(p, block, Core.memoryrefoffset(p))
+    end
+end
+
+# Element-wise array seeds skip undefined slots; numeric elements use NDualArray above.
+# Keep dual_type in the caller's world so extension overloads remain visible.
+for factory in (:zero_dual, :uninit_dual, :randn_dual)
+    storage_factory = Symbol(:_, factory)
+    rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
+    rng_vals = factory === :randn_dual ? (:rng,) : ()
+    for C in _SEEDED_CONTAINERS
+        @eval @inline function $factory(w::Val, $(rng_args...), x::$C{T}) where {T}
+            return $storage_factory(_storage_kind(T), w, $(rng_vals...), x)
+        end
+    end
+    for C in _STRUCTURAL_CONTAINERS
+        @eval @inline function $storage_factory(
+            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C{T}
+        ) where {N,T}
+            v = _structural_dual_shell(x, dual_type(w, T))
+            @inbounds for i in eachindex(x)
+                isassigned(x, i) && (v[i] = $factory(w, $(rng_vals...), x[i]))
+            end
+            return v
+        end
+    end
+    # Gate tuple seeds on dual_type: even the empty tuple seeds to NoDual, while the
+    # private _dual_tuple_v recursion base remains Tuple{}.
+    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::Tuple) where {N}
+        dual_type(w, typeof(x)) === NoDual && return NoDual()
+        return map(xi -> $factory(w, $(rng_vals...), xi), x)
+    end
+
+    # map preserves NamedTuple names.
+    # All-non-differentiable NamedTuples seed to whole `NoDual`, matching their
+    # `dual_type`; otherwise build element-wise.
+    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::NamedTuple) where {N}
+        tangent_type(typeof(x)) === NoTangent && return NoDual()
+        return map(xi -> $factory(w, $(rng_vals...), xi), x)
+    end
+
+    @static if VERSION >= v"1.11-rc4"
+        # A `MemoryRef` cannot be built field by field, so take a ref into its `Memory`'s V.
+        @eval @inline function $storage_factory(
+            ::StructuralStorage, w::Val, $(rng_args...), x::MemoryRef
+        )
+            return _memoryref_at(
+                $factory(w, $(rng_vals...), x.mem), Core.memoryrefoffset(x)
+            )
+        end
+    end
+
+    # Complex floats use Complex{NDual}, not the generic structural lift.
+    @eval @inline function $factory(
+        w::Val{N}, $(rng_args...), z::Complex{R}
+    ) where {N,R<:IEEEFloat}
+        return Complex{NDual{R,N}}(
+            $factory(w, $(rng_vals...), real(z)), $factory(w, $(rng_vals...), imag(z))
+        )
+    end
+end
+
+# Structural seeds wrap per-field Vs according to mutability. Sub-function calls stay
+# in the returned expression, with deferred errors for unsupported P.
+
+@inline _zero_dual_zero_field(::Val{N}, x) where {N} = ntuple(_ -> zero_tangent(x), Val(N))
+@inline _uninit_dual_zero_field(::Val{N}, x) where {N} = ntuple(
+    _ -> uninit_tangent(x), Val(N)
+)
+@inline _randn_dual_zero_field(::Val{N}, rng, x) where {N} = ntuple(
+    _ -> randn_tangent(rng, x), Val(N)
+)
+
+# A possibly-uninit field's seed is a `PossiblyUninitTangent` guarded by `isdefined`.
+function _seed_field_expr(N, P, i, callexpr)
+    always_initialised(P)[i] && return callexpr
+    name = QuoteNode(fieldnames(P)[i])
+    Vt = :(dual_type(Val($N), $(fieldtype(P, i))))
+    return :(
+        if isdefined(x, $name)
+            PossiblyUninitTangent{$Vt}($callexpr)
+        else
+            PossiblyUninitTangent{$Vt}()
+        end
+    )
+end
+
+# Coerce into the declared backing NamedTuple, so `typeof(seed) === dual_type(Val(N), P)`.
+for (f, internal, helper) in (
+    (:zero_dual, :_zero_dual_internal, :_zero_dual_zero_field),
+    (:uninit_dual, :_uninit_dual_internal, :_uninit_dual_zero_field),
+    (:randn_dual, :_randn_dual_internal, :_randn_dual_zero_field),
+)
+    rng_args = f === :randn_dual ? (:(rng::AbstractRNG),) : ()
+    rng_vals = f === :randn_dual ? (:rng,) : ()
+    storage_factory = Symbol(:_, f)
+    @eval @inline $f(w::Val, $(rng_args...), x) = $storage_factory(
+        StructuralStorage(), w, $(rng_vals...), x
+    )
+    @eval @generated function $storage_factory(
+        ::StructuralStorage, ::Val{N}, $(rng_args...), x::P
+    ) where {N,P}
+        isconcretetype(P) || return :(error($("$($f): P=$P is not concrete")))
+        # A V of the type's own is built by its cached method; an isbits one shares nothing.
+        custom = :($($internal)(
+            Val($N),
+            $($(QuoteNode(rng_vals))...),
+            x,
+            isbitstype(V) ? NoCache() : IdDict{Any,Any}(),
+        ))
+        # NoDual has no backing to seed. Resolve dual_type at the call world.
+        if fieldcount(P) == 0
+            return quote
+                V = dual_type(Val($N), typeof(x))
+                V === NoDual && return NoDual()
+                V === NTuple{$N,tangent_type(typeof(x))} || return $custom
+                $($(QuoteNode(helper)))(Val($N), $($(QuoteNode(rng_vals))...), x)
+            end
+        end
+        seeds = map(1:fieldcount(P)) do i
+            nm = QuoteNode(fieldnames(P)[i])
+            return _seed_field_expr(
+                N,
+                P,
+                i,
+                :($($f)(Val($N), $($(QuoteNode(rng_vals))...), getfield(x, $nm))),
+            )
+        end
+        wrapper = ismutabletype(P) ? :MutableDual : :ImmutableDual
+        return quote
+            V = dual_type(Val($N), typeof(x))
+            V === NoDual && return NoDual()
+            V <: $wrapper || return $custom
+            $wrapper(fieldtype(V, 1)(($(seeds...),)))
+        end
+    end
+end
+
+# ── Cached seed factories ─────────────────────────────────────────────────────
+
+# Julia 1.10 has no Memory: key on (_storage_id, length) and share the cached block's
+# parent across reshapes. Every factory uses this; owned runs only on a cache miss.
+@static if VERSION < v"1.11-rc4"
+    @inline function _cached_array_dual(
+        w::Val{N}, x::Array, d::MaybeCache, owned::F
+    ) where {N,F}
+        d isa NoCache && return owned()
+        sk = (_storage_id(x), length(x))
+        if haskey(d, sk)
+            # The cached entry may have another shape; share its flat parent, asserted so the
+            # constructor dispatches statically.
+            shared = getfield(getfield(d[sk], :partials_block), :parent)::Vector{eltype(x)}
+            return NDualArray{eltype(x),N,ndims(x),typeof(x)}(
+                x, _share_block(Nfwd.PartialsBlock(shared, (N, length(x))), (N, size(x)...))
+            )
+        end
+        v = owned()
+        d[sk] = v
+        return v
+    end
+end
+
+# Records, while `_shares_headers` seeds a value, the first header to reach each storage and
+# every later header over a recorded storage.
+struct StorageTracker
+    owners::IdDict{Any,Any}
+    later::Vector{Any}
+end
+
+# Visit array storage at seed entry, before aliases are coalesced. Only record: the first
+# header is untyped here, so testing it would dispatch at runtime in every array seed.
+@inline function _visit_storage(p, cache)
+    haskey(cache, Val(:visit_storage)) || return nothing
+    tangent_type(eltype(p)) === NoTangent && return nothing
+    tracker = cache[Val(:visit_storage)]::StorageTracker
+    get!(tracker.owners, _storage_id(p), p) === p || push!(tracker.later, p)
+    return nothing
+end
+
+# Cache-aware seeds register mutable shells before recursion to preserve cycles and aliases.
+# A type with its own V extends these; the cache-free factories fall back to them.
+for (factory, internal) in (
+    (:zero_dual, :_zero_dual_internal),
+    (:uninit_dual, :_uninit_dual_internal),
+    (:randn_dual, :_randn_dual_internal),
+)
+    rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
+    rng_vals = factory === :randn_dual ? (:rng,) : ()
+    for C in _SEEDED_CONTAINERS
+        visit = if factory === :zero_dual && C in _STRUCTURAL_CONTAINERS
+            :(_visit_storage(x, d))
+        end
+        @eval @inline function $internal(
+            w::Val, $(rng_args...), x::$C{T}, d::MaybeCache
+        ) where {T}
+            $visit
+            return $internal(_storage_kind(T), w, $(rng_vals...), x, d)
+        end
+    end
+    @eval @inline $internal(w::Val, $(rng_args...), x, d::MaybeCache) = $internal(
+        StructuralStorage(), w, $(rng_vals...), x, d
+    )
+    @eval begin
+        @generated function $internal(
+            ::StructuralStorage, w::Val{N}, $(rng_args...), x::P, d::MaybeCache
+        ) where {N,P}
+            msg = "`$P` has its own `dual_type`, so it needs a `$($internal)` method."
+            # `fieldcount(P) == 0` is world-independent (gen-time); tests on `dual_type`
+            # go in the returned expression, not the body.
+            fieldcount(P) == 0 && return quote
+                V = dual_type(Val(N), P)
+                V === NoDual || V === NTuple{N,tangent_type(P)} || error($msg)
+                $$(QuoteNode(factory))(w, $($(QuoteNode(rng_vals))...), x)
+            end
+            seeds = map(1:fieldcount(P)) do i
+                nm = QuoteNode(fieldnames(P)[i])
+                _seed_field_expr(
+                    N,
+                    P,
+                    i,
+                    :($$(QuoteNode(internal))(
+                        w, $($(QuoteNode(rng_vals))...), getfield(x, $nm), d
+                    )),
+                )
+            end
+            if ismutabletype(P)
+                return quote
+                    V = dual_type(Val(N), P)
+                    V === NoDual && return NoDual()
+                    V <: MutableDual || error($msg)
+                    backing = fieldtype(V, 1)
+                    haskey(d, x) && return d[x]::MutableDual{backing}
+                    shell = MutableDual{backing}()
+                    d[x] = shell
+                    shell.fields = backing(($(seeds...),))
+                    return shell
+                end
+            else
+                return quote
+                    V = dual_type(Val(N), P)
+                    V === NoDual && return NoDual()
+                    V <: ImmutableDual || error($msg)
+                    ImmutableDual(fieldtype(V, 1)(($(seeds...),)))
+                end
+            end
+        end
+        # Assert cache hits to the concrete V or IdDict{Any,Any} poisons inference.
+        # Numeric elements cannot cycle, but headers over one storage share its owner's block.
+        function $internal(
+            ::NumericStorage,
+            w::Val{N},
+            $(rng_args...),
+            x::Union{_STRUCTURAL_CONTAINERS...},
+            d::MaybeCache,
+        ) where {N}
+            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
+            @static if VERSION >= v"1.11-rc4"
+                owner = _storage_id(x isa Array ? getfield(x, :ref).mem : x)
+                v = if d isa NoCache || owner === x
+                    $factory(w, $(rng_vals...), x)
+                else
+                    # Bypass the visitor: the owner is not a second header.
+                    ov = $internal(NumericStorage(), w, $(rng_vals...), owner, d)
+                    _derived_array_dual(w, x, ov)
+                end
+            else
+                v = _cached_array_dual(w, x, d, () -> $factory(w, $(rng_vals...), x))
+            end
+            d[x] = v
+            return v
+        end
+        # `Ref{P<:FloatOrComplex}` → `NDualRef` (scalar analogue of the `Array` branch): build the
+        # wrapper directly and register by identity, so the generic struct recursion never re-lifts it.
+        function $internal(
+            ::NumericStorage, w::Val{N}, $(rng_args...), x::Base.RefValue{P}, d::MaybeCache
+        ) where {N,P<:FloatOrComplex}
+            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
+            v = $factory(w, $(rng_vals...), x)
+            d[x] = v
+            return v
+        end
+        function $internal(w::Val{N}, $(rng_args...), x::Tuple, d::MaybeCache) where {N}
+            dual_type(w, typeof(x)) === NoDual && return NoDual()
+            return map(xi -> $internal(w, $(rng_vals...), xi, d), x)
+        end
+        function $internal(
+            w::Val{N}, $(rng_args...), x::NamedTuple{names}, d::MaybeCache
+        ) where {N,names}
+            tangent_type(typeof(x)) === NoTangent && return NoDual()
+            return NamedTuple{names}(
+                map(xi -> $internal(w, $(rng_vals...), xi, d), values(x))
+            )
+        end
+        # These have a non-structural V and hold no storage to share.
+        @inline function $internal(
+            w::Val{N}, $(rng_args...), x::Union{FloatOrComplex,Ptr}, ::MaybeCache
+        ) where {N}
+            return $factory(w, $(rng_vals...), x)
+        end
+    end
+    # Register before filling: nested containers may alias or cycle. Thread the same
+    # cache through children, unlike the deliberately cache-free factories, `Memory`
+    # included: a `Dict`'s `vals` can hold one array in two elements.
+    for C in _STRUCTURAL_CONTAINERS
+        @eval @inline function $internal(
+            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C, d::MaybeCache
+        ) where {N}
+            V = dual_type(Val(N), typeof(x))
+            key = _structural_key(x)
+            key, first = _extent_key(x, key, d)
+            if first !== nothing
+                # A seed has no primal field, so register each header explicitly. Distinct
+                # headers over one window get distinct V wrappers over the shared partials.
+                hkey = _header_key(x, key)
+                haskey(d, hkey) && return d[hkey]::V
+                shell = _shared_shell(x, first, eltype(V))::V
+                d[hkey] = shell
+            else
+                shell = _new_shared_shell(x, eltype(V), key)::V
+                d[key] = shell
+                hkey = _header_key(x, key)
+                hkey === key || (d[hkey] = shell)
+            end
+            @inbounds for i in eachindex(x)
+                isassigned(x, i) && (shell[i] = $internal(w, $(rng_vals...), x[i], d))
+            end
+            return shell
+        end
+    end
+    @static if VERSION >= v"1.11-rc4"
+        # With a cache, MemoryRef must share the backing Memory's partials. Leaf elements
+        # window its block; aggregates reference its element-wise shell. NoCache owns a block.
+        @eval function $internal(
+            ::NumericStorage, w::Val{N}, $(rng_args...), x::MemoryRef{E}, d::MaybeCache
+        ) where {N,E<:FloatOrComplex}
+            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
+            v = if d isa NoCache
+                $factory(w, $(rng_vals...), x)
+            else
+                NDualMemoryRef{E,N,Memory{E}}(
+                    x,
+                    getfield($internal(w, $(rng_vals...), x.mem, d), :partials_block),
+                    Core.memoryrefoffset(x),
+                )
+            end
+            d[x] = v
+            return v
+        end
+        @eval function $internal(
+            ::StructuralStorage, w::Val{N}, $(rng_args...), x::MemoryRef, d::MaybeCache
+        ) where {N}
+            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
+            v = if d isa NoCache
+                $factory(w, $(rng_vals...), x)
+            else
+                _memoryref_at($internal(w, $(rng_vals...), x.mem, d), Core.memoryrefoffset(x))
+            end
+            d[x] = v
+            return v
+        end
+    end
+end
+
+for (factory, internal) in (
+    (:zero_lifted, :_zero_dual_internal),
+    (:uninit_lifted, :_uninit_dual_internal),
+    (:randn_lifted, :_randn_dual_internal),
+)
+    rng_args = factory === :randn_lifted ? (:(rng::AbstractRNG),) : ()
+    rng_vals = factory === :randn_lifted ? (:rng,) : ()
+    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::P) where {N,P}
+        # A forward value that cannot hold storage needs no cache; building one allocates.
+        d = isbitstype(dual_type(w, P)) ? NoCache() : IdDict{Any,Any}()
+        return Lifted{P,N}(x, $internal(w, $(rng_vals...), x, d))
+    end
+    @eval @doc """
+            zero_lifted(Val(N), x)
+            uninit_lifted(Val(N), x)
+            randn_lifted(Val(N), rng, x)
+
+        Return a width-`N` [`Lifted`](@ref) slot for `x` with zero, unspecified or
+        `randn(rng)` partials. The primal aliases `x`; the partials are fresh. One cache
+        spans the call, so within `x` one object reached twice, or two headers over one
+        buffer, share partials.
+        """ $factory
+end
+
+# ── Lane reads ────────────────────────────────────────────────────────────────
+
+"""
+    tangent(slot::Lifted{P,N}, k::Integer)
+
+Materialise lane `k` as a reverse-mode tangent of `primal(slot)`.
+
+Require `1 <= k <= N`. Use `tangent_view` for writable numeric array lanes. A type with its
+own `dual_type` defines `_tangent_internal`, not a method of this function.
+"""
+@inline function tangent(x::Lifted{P,N}, lane::Integer) where {P,N}
+    1 <= lane <= N || throw(BoundsError(x, lane))
+    v = tangent(x)
+    # Only parts of one lane can alias, and an isbits lane or a lone leaf has none.
+    lone = isbitstype(tangent_type(P)) || v isa _LeafV
+    # Dispatch on `typeof(v)`: a canonical `V` may be abstract (`Any` for `@NamedTuple{a}`).
+    y = Lifted{P,N,typeof(v)}(primal(x), v)
+    return _tangent_internal(y, lane, lone ? nothing : IdDict{Any,Any}())
+end
+const _LeafV = Union{NoDual,_ArrayV,AbstractArray{NoDual}}
+
+"""
+    _tangent_internal(x::Lifted, k::Integer, cache)
+
+Return lane `k` of slot `x` as a `tangent_type` value, so rules can work on one direction.
+
+Call [`tangent(x, k)`](@ref tangent), which checks `k` and creates `cache`; define this
+method for a type with its own V. Pass `cache` on to nested slots, and never call
+`tangent(child, k)` there: a new cache would give aliased parts separate tangents.
+`cache` is an `IdDict`, or `nothing` when the whole lane being read is isbits; a type with
+an isbits tangent receives either.
+"""
+_tangent_internal(x::Lifted, ::Integer, cache) = _throw_no_tangent_internal(x, cache)
+@noinline function _throw_no_tangent_internal(::Lifted{P,N,V}, cache) where {P,N,V}
+    throw(
+        ArgumentError(
+            "`$P` has the forward value `$V`, so it needs a `_tangent_internal(x, k, " *
+            "cache::$(typeof(cache)))` method to read one lane.",
+        ),
+    )
+end
+# `NoDual` need not mean `NoTangent` (CUDA's `DataRef`), so rebuild from the primal.
+@inline function _tangent_internal(x::Lifted{P,N,NoDual}, ::Integer, cache) where {P,N}
+    p = primal(x)
+    dual_type(Val(N), typeof(p)) === NoDual || _throw_noncanonical_nodual(Val(N), typeof(p))
+    return _register_leaf(p, uninit_tangent(p), cache)
+end
+@inline function _tangent_internal(
+    x::Lifted{P,N,NDual{T,N}}, lane::Integer, _
+) where {P,T<:IEEEFloat,N}
+    return tangent(x).partials[lane]
+end
+@inline function _tangent_internal(
+    x::Lifted{P,N,<:NDualArray}, lane::Integer, ::Nothing
+) where {P,N}
+    v = tangent(x)
+    return copyto!(similar(getfield(v, :primal)), tangent_view(v, lane))
+end
+# A block-backed array cannot reference back into itself, so it needs no shell before its
+# lane is built, only registering: two aliased positions must share it.
+function _tangent_internal(
+    x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
+) where {P,N}
+    return _register_leaf(primal(x), _tangent_internal(x, lane, nothing), cache)
+end
+@inline function Nfwd.tangent_view(x::Lifted{P,N,<:NDualArray}, lane::Integer) where {P,N}
+    return Nfwd.tangent_view(tangent(x), lane)
+end
+# `NDualMemoryRef` / `MemoryRef` / `Core.memoryref` are 1.11+; gate to avoid an
+# `UndefVarError` at precompile on 1.10.
+@static if VERSION >= v"1.11-rc4"
+    @inline function _tangent_internal(
+        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, ::Nothing
+    ) where {P,N}
+        # A copy into a same-length `Memory` at the same offset. Block column `j` pairs with
+        # slot `o - c + j`; slots the block does not cover stay zero.
+        v = tangent(x)
+        p = getfield(v, :primal)
+        block = Nfwd._reconstruct_block(v)
+        c = getfield(v, :col)
+        o = Core.memoryrefoffset(p)
+        T = eltype(block)
+        mem = fill!(Memory{T}(undef, length(p.mem)), zero(T))
+        @inbounds for j in 1:size(block, 2)
+            s = o - c + j
+            1 <= s <= length(mem) && (mem[s] = block[lane, j])
+        end
+        return _memoryref_at(mem, o)
+    end
+end
+@inline function _tangent_internal(
+    x::Lifted{P,N,Complex{NDual{R,N}}}, lane::Integer, _
+) where {P,R<:IEEEFloat,N}
+    v = tangent(x)
+    return Complex(real(v).partials[lane], imag(v).partials[lane])
+end
+@noinline function _throw_noncanonical_nodual(::Val{N}, ::Type{P}) where {N,P}
+    throw(
+        ArgumentError(
+            "a slot over the primal `$P` carries the forward value `NoDual`, but its " *
+            "canonical forward value is `$(dual_type(Val(N), P))` and its reverse " *
+            "tangent `$(tangent_type(P))`. `NoDual` is valid only where `dual_type` " *
+            "declares it.",
+        ),
+    )
+end
+# Rebuild the container shape even when its elements have no forward partials.
+@inline function _tangent_internal(
+    x::Lifted{P,N,<:AbstractArray{NoDual}}, ::Integer, ::Nothing
+) where {P,N}
+    return uninit_tangent(primal(x))
+end
+@inline function _tangent_internal(
+    x::Lifted{P,N,PointerDual{N}}, lane::Integer, _
+) where {P<:Ptr,N}
+    return bitcast(tangent_type(P), tangent(x).lanes[lane])
+end
+
+# Read a child's V as a rule does, so a stale one reads as zero over the current primal.
+# A malformed rule's wrong-typed element reads as zero too; `test_rule` catches it.
+@inline function _lane_child(::Val{N}, p, v) where {N}
+    x = _read_lifted(Val(N), p, v)
+    return x === nothing ? zero_lifted(Val(N), p) : x
+end
+
+# Registering a fresh leaf keeps two aliased leaves under one slot on one reverse tangent.
+# `t` is built first so the cache hit can be asserted to its concrete type.
+@inline function _register_leaf(p, t, cache)
+    (cache === nothing || !ismutable(p)) && return t
+    haskey(cache, p) && return cache[p]::typeof(t)
+    cache[p] = t
+    return t
+end
+# Register mutable shells before recursion, so cycles terminate and aliased children share
+# one reverse tangent.
+function _tangent_internal(
+    x::Lifted{P,N,<:MutableDual}, lane::Integer, cache::IdDict
+) where {P,N}
+    p = primal(x)
+    haskey(cache, p) && return cache[p]
+    Tt = tangent_type(P)
+    shell = Tt()
+    cache[p] = shell
+    nt = tangent(x).fields
+    field_tangents = map(keys(nt)) do name
+        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
+    end
+    # Coerce into the declared reverse backing `tangent_type(P)` (an abstract field is
+    # stored widened, e.g. `a::Any`, matching reverse mode).
+    shell.fields = fieldtype(Tt, :fields)(field_tangents)
+    return shell
+end
+function _tangent_internal(x::Lifted{P,N,<:ImmutableDual}, lane::Integer, cache) where {P,N}
+    nt = tangent(x).fields
+    p = primal(x)
+    field_tangents = map(keys(nt)) do name
+        return _tangent_internal_field(Val(N), P, p, name, getfield(nt, name), lane, cache)
+    end
+    return Tangent(fieldtype(tangent_type(P), :fields)(field_tangents))
+end
+# Child slots take the held value's type, as at `_tangent_internal_field`.
+function _tangent_internal(x::Lifted{P,N,<:Tuple}, lane::Integer, cache) where {P,N}
+    p = primal(x)
+    v = tangent(x)
+    # One tangent per lane: `dual_type` gives this to a fieldless `P` such as `BFloat16`.
+    if !(P <: Tuple)
+        v isa NTuple{N,P} || _throw_no_tangent_internal(x, cache)
+        return _register_leaf(p, v[lane], cache)
+    end
+    return ntuple(length(v)) do i
+        pe = p[i]
+        return _tangent_internal(_lane_child(Val(N), pe, v[i]), lane, cache)
+    end
+end
+function _tangent_internal(x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache) where {P,N}
+    p = primal(x)
+    v = tangent(x)
+    names = keys(v)
+    return NamedTuple{names}(
+        map(names) do name
+            pf = getfield(p, name)
+            return _tangent_internal(
+                _lane_child(Val(N), pf, getfield(v, name)), lane, cache
+            )
+        end,
+    )
+end
+@static if VERSION >= v"1.11-rc4"
+    # Reverse derives an `Array`'s tangent from its `Memory`'s, and a 1.11
+    # `reshape`'s slice `Memory` from its owner's, so headers over one owner share its lane.
+    function _tangent_internal(
+        x::Lifted{P,N,<:NDualArray}, lane::Integer, cache::IdDict
+    ) where {P<:Union{Array,Memory},N}
+        p = primal(x)
+        haskey(cache, p) && return cache[p]::tangent_type(P)
+        E = eltype(P)
+        mem = _storage_id(p isa Array ? getfield(p, :ref).mem : p)::Memory{E}
+        p === mem && return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
+        buf = getfield(getfield(getfield(tangent(x), :partials_block), :parent), :ref).mem
+        # Only a `_window_block` into the owner's `N`-scaled block has one to tie.
+        len = N * length(mem)
+        length(buf) == len ||
+            return _register_leaf(p, _tangent_internal(x, lane, nothing), cache)
+        block = Nfwd.PartialsBlock{E,2}(
+            Base.wrap(Array, memoryref(buf), (len,))::Vector{E}, (N, length(mem))
+        )
+        memv = NDualArray{E,N,1,Memory{E}}(mem, block)
+        tmem = _tangent_internal(Lifted{Memory{E},N}(mem, memv), lane, cache)
+        t = _structural_dual_shell(p, tmem)::tangent_type(P)
+        cache[p] = t
+        return t
+    end
+
+    # The `MemoryRef` half: read through its `Memory` when the block spans it all.
+    function _tangent_internal(
+        x::Lifted{P,N,<:NDualMemoryRef}, lane::Integer, cache::IdDict
+    ) where {P<:MemoryRef,N}
+        p = primal(x)
+        v = tangent(x)
+        off = Core.memoryrefoffset(p)
+        (getfield(v, :ncols) == length(p.mem) && getfield(v, :col) == off) ||
+            return _tangent_internal(x, lane, nothing)
+        memv = NDualArray{eltype(P),N,1,typeof(p.mem)}(p.mem, Nfwd._reconstruct_block(v))
+        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, memv), lane, cache)
+        return _memoryref_at(mem, off)
+    end
+end
+@static if VERSION >= v"1.11-rc4"
+    # Thread the cache, so the ref's `Memory` shares a lane with other headers over it.
+    function _tangent_internal(
+        x::Lifted{P,N,V}, lane::Integer, cache::IdDict
+    ) where {P<:MemoryRef,N,V<:MemoryRef}
+        p = primal(x)
+        mem = _tangent_internal(Lifted{typeof(p.mem),N}(p.mem, tangent(x).mem), lane, cache)
+        return _memoryref_at(mem, Core.memoryrefoffset(p))
+    end
+end
+# All-`NoDual` arrays too: registering each header as a leaf splits a `reshape` that reverse
+# and cached `lift` give one storage.
+function _tangent_internal(
+    x::Lifted{P,N,V}, lane::Integer, cache::IdDict
+) where {P,N,V<:AbstractArray}
+    p = primal(x)
+    if p isa Union{_STRUCTURAL_CONTAINERS...}
+        # Share storage between headers, as the lift and seed caches do.
+        key = _structural_key(p)
+        key, first = _extent_key(p, key, cache)
+        if first !== nothing
+            first isa tangent_type(P) && _same_window(first, p) && return first
+            hkey = _header_key(p, key)
+            haskey(cache, hkey) && return cache[hkey]::tangent_type(P)
+            t = _shared_lane(p, first, tangent_type(eltype(P)))::tangent_type(P)
+            cache[hkey] = t
+        else
+            t = _new_lane(p, tangent_type(eltype(P)))::tangent_type(P)
+            cache[key] = t
+        end
+    else
+        haskey(cache, p) && return cache[p]
+        t = similar(p, tangent_type(eltype(P)))
+        cache[p] = t
+    end
+    # Elements without a tangent need no walk: `t` already holds them, and walking would
+    # register every `String` or `Symbol` element in `cache`.
+    tangent_type(eltype(P)) === NoTangent && return t
+    # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
+    _map_if_assigned!(
+        (pe, ve) -> _tangent_internal(_lane_child(Val(N), pe, ve), lane, cache),
+        t,
+        p,
+        tangent(x),
+    )
+    return t
+end
+# `Ref{P<:FloatOrComplex}` (V `NDualRef`): build the `MutableTangent` reverse mode gives it
+# (a `Ref` is a mutable struct, registered in the alias cache before returning). Its `:x`
+# field is non-always-init, so reverse wraps it in `PossiblyUninitTangent`.
+function _tangent_internal(
+    x::Lifted{<:Base.RefValue{P},N,<:NDualRef}, lane::Integer, cache::IdDict
+) where {P<:FloatOrComplex,N}
+    p = primal(x)
+    haskey(cache, p) && return cache[p]
+    Tt = tangent_type(typeof(p))
+    shell = Tt()
+    cache[p] = shell
+    Ft = fieldtype(fieldtype(Tt, :fields), :x)
+    part = tangent(x).partials[][lane]
+    shell.fields = fieldtype(Tt, :fields)((Ft <: PossiblyUninitTangent ? Ft(part) : part,))
+    return shell
+end
+# Undefined primal fields produce uninitialised reverse PUTs. Child slots use the held
+# value's concrete type: a declared Any would break struct lookup or treat a tuple as lanes.
+# Rt remains the declared reverse backing type, which admits the concrete result.
+@inline _tangent_internal_field(
+    ::Val{N}, ::Type{P}, p, name, vfield, lane, cache
+) where {N,P} =
+    let pf = getfield(p, name)
+        _tangent_internal(_lane_child(Val(N), pf, vfield), lane, cache)
+    end
+@inline function _tangent_internal_field(
+    ::Val{N}, ::Type{P}, p, name, vfield::PossiblyUninitTangent, lane, cache
+) where {N,P}
+    Rt = tangent_type(fieldtype(P, name))
+    (is_init(vfield) && isdefined(p, name)) || return PossiblyUninitTangent{Rt}()
+    pf = getfield(p, name)
+    return PossiblyUninitTangent{Rt}(
+        _tangent_internal(_lane_child(Val(N), pf, val(vfield)), lane, cache)
+    )
+end
+
+"""
+    unlift(x::Lifted{P,1})
+
+Return `(primal(x), tangent(x, 1))` for a width-one slot.
+
+Throw an `ArgumentError` for other widths; use [`tangent`](@ref) to read their lanes.
+"""
+@inline unlift(x::Lifted{P,1}) where {P} = (primal(x), tangent(x, 1))
+@noinline function unlift(x::Lifted{P,N,V}) where {P,N,V}
+    throw(
+        ArgumentError(
+            "unlift only supports width-1 Lifted slots; got Lifted{$P, $N, $V}. " *
+            "Use `tangent(x, lane)` for per-lane access at width > 1.",
+        ),
+    )
+end
+
+# ── Constant reads ────────────────────────────────────────────────────────────
+
+# A constant's V is built once, so a field or element read from it can hold another value,
+# other storage or another type; `nothing` tells the read site to rebuild over the current
+# primal.
+@inline function _read_lifted(::Val{N}, p::P, v) where {N,P}
+    # A stale pointer V is safe: dereferencing rules refuse a constant's `NoDual`-source V.
+    p isa Ptr &&
+        return v isa Union{PointerDual{N},NTuple{N,Ptr}} ? Lifted{P,N}(p, v) : nothing
+    v isa dual_type(Val(N), P) || return nothing
+    if p isa Union{_STRUCTURAL_CONTAINERS...}
+        size(p) == size(v) || return nothing
+    end
+    return Lifted{P,N}(p, v)
+end
+# A scalar keeps its partials; its inner value must equal the current primal.
+@inline function _read_lifted(::Val{N}, p::P, v::NDual{T,N}) where {N,P,T}
+    P === T || return nothing
+    return Lifted{T,N}(p, NDual{T,N}(p, v.partials))
+end
+@inline function _read_lifted(::Val{N}, p::P, v::Complex{NDual{T,N}}) where {N,P,T}
+    P === Complex{T} || return nothing
+    return Lifted{P,N}(
+        p,
+        Complex(
+            NDual{T,N}(real(p), real(v).partials), NDual{T,N}(imag(p), imag(v).partials)
+        ),
+    )
+end
+@inline function _read_lifted(::Val{N}, p::P, v::_ArrayV) where {N,P}
+    getfield(v, :primal) === p || return nothing
+    return Lifted{P,N}(p, v)
+end
+# Whole-tuple consumers need current scalar primals inside immutable representations.
+@inline function _read_lifted(
+    ::Val{N}, p::P, v::Union{Tuple,NamedTuple}
+) where {N,P<:Union{Tuple,NamedTuple}}
+    return _read_refreshed(Val(N), p, v)
+end
+@inline _read_lifted(::Val{N}, p::P, v::ImmutableDual) where {N,P} = _read_refreshed(
+    Val(N), p, v
+)
+@inline function _read_refreshed(::Val{N}, p::P, v) where {N,P}
+    v isa dual_type(Val(N), P) || return nothing
+    _leaves_current(Val(N), p, v) && return Lifted{P,N}(p, v)
+    r = if v isa ImmutableDual
+        fields = @inline _refresh_bounded_fields(Val(N), p, getfield(v, :fields), Val(true))
+        fields === nothing ? nothing : ImmutableDual(fields)
+    else
+        @inline _refresh_bounded_fields(Val(N), p, v, Val(false))
+    end
+    r === nothing && return nothing
+    return Lifted{P,N}(p, r)
+end
+# Rebuilding boxes each abstract-typed leaf, so the check returns only a `Bool` per leaf.
+# Out-of-line leaf checks keep wide tuples and structs cheap to compile.
+@generated function _leaves_current(w::Val, p, v)
+    fields = v <: ImmutableDual ? :(getfield(v, :fields)) : :v
+    F = v <: ImmutableDual ? fieldtype(v, :fields) : v
+    checks = map(1:fieldcount(F)) do i
+        quote
+            f = getfield($fields, $i)
+            f isa PossiblyUninitTangent && !isdefined(p, $i) ||
+                _leaf_current(w, getfield(p, $i), f) ||
+                return false
+        end
+    end
+    return Expr(:block, checks..., :(return true))
+end
+# An uninitialised tangent for a field the primal now defines is stale.
+@noinline function _leaf_current(w, p, f::PossiblyUninitTangent)
+    return is_init(f) && _leaf_current(w, p, val(f))
+end
+@noinline function _leaf_current(w, p, f)
+    h = _read_lifted(w, p, f)
+    return h !== nothing && tangent(h) === f
+end
+@inline function _refresh_leaf(w, p, v, ::Val{false})
+    h = _read_lifted(w, p, v)
+    return h === nothing ? nothing : tangent(h)
+end
+@inline function _refresh_leaf(w, p, v, ::Val{true})
+    if v isa PossiblyUninitTangent
+        is_init(v) || return nothing
+        h = _read_lifted(w, p, val(v))
+        h === nothing && return nothing
+        t = tangent(h)
+        return t === val(v) ? v : typeof(v)(t)
+    end
+    return _refresh_leaf(w, p, v, Val(false))
+end
+
+# Bound tuple specialization while retaining canonical extraction and assembly.
+const _REFRESH_GROUP_SIZE = 16
+@noinline @generated function _refresh_group(w, p::Tuple, v::Tuple)
+    body = Expr(:block)
+    result = [gensym(:r) for _ in 1:fieldcount(v)]
+    for (i, r) in enumerate(result)
+        push!(
+            body.args,
+            :($r = _refresh_leaf(w, getfield(p, $i), getfield(v, $i), Val(false))),
+        )
+        push!(body.args, :($r === nothing && return nothing))
+    end
+    push!(body.args, :(return ($(result...),)))
+    return body
+end
+
+# Preserve declared field types: inferring them from values narrows `Any`.
+@inline @generated function _refresh_bounded_fields(
+    w::Val, p, fields::V, ::Val{wrapped}
+) where {V,wrapped}
+    body = Expr(:block)
+    result = Any[]
+    # Optional-field groups box on return; reuse unchanged wrappers individually.
+    optional = wrapped && any(T -> T <: PossiblyUninitTangent, fieldtypes(V))
+    group_size = optional ? 1 : (wrapped ? 4 : _REFRESH_GROUP_SIZE)
+    for start in 1:group_size:fieldcount(V)
+        inds = start:min(start + group_size - 1, fieldcount(V))
+        group = gensym(:group)
+        keys = V <: NamedTuple ? map(i -> QuoteNode(fieldname(V, i)), inds) : inds
+        vs = [:(getfield(fields, $i)) for i in inds]
+        ps = [:(getfield(p, $key)) for key in keys]
+        if optional
+            call = :(_refresh_leaf(w, $(only(ps)), $(only(vs)), Val(true)))
+            call = :(@noinline $call)
+            v = only(vs)
+            key = only(keys)
+            call = :(
+                if $v isa PossiblyUninitTangent && !isdefined(p, $key)
+                    $v
+                else
+                    $call
+                end
+            )
+        else
+            call = :(_refresh_group(w, ($(ps...),), ($(vs...),)))
+        end
+        push!(body.args, :($group = $call))
+        push!(body.args, :($group === nothing && return nothing))
+        if optional
+            push!(result, group)
+        else
+            append!(result, [:(getfield($group, $i)) for i in 1:length(inds)])
+        end
+    end
+    push!(body.args, :(return V(($(result...),))))
+    return body
+end
+# The rebuild takes the slot, not the loaded `p`, and returns boxed: a rooted argument or an
+# unboxed `Lifted` return would put a GC frame on every read's fast path.
+@inline function _read_lifted(::Val{N}, p::P, v, x::Lifted, key, rest...) where {N,P}
+    isbitstype(typeof(primal(x))) && return Lifted{P,N}(p, v)
+    out = _read_lifted(Val(N), p, v)
+    out === nothing || return out
+    return _rebuild_lifted!(Val(N), x, key, rest...)::lifted_type(Val(N), P)
+end
+# The rebuilt V is stored over the stale one, so the next read is an identity check again.
+@noinline function _rebuild_lifted!(::Val{N}, x::Lifted, key, rest...) where {N}
+    out = zero_lifted(Val(N), _read_key(primal(x), key, rest...))
+    _store_v!(tangent(x), key, tangent(out))
+    return Base.inferencebarrier(out)
+end
+@inline _read_key(parent, name, rest...) = getfield(parent, name, rest...)
+@inline _read_key(parent::Array, inds::Tuple) = parent[inds...]
+@inline _read_key(parent::IdDict, key) = parent[key]
+# Immutable parents retain stale V, so replaced storage is rebuilt on every read.
+@inline _store_v!(parent, key, v) = nothing
+@inline function _store_v!(parent::MutableDual, key::Union{Symbol,Int}, v)
+    name = key isa Int ? fieldname(typeof(getfield(parent, :fields)), key) : key
+    return _setfield_tangent!(parent, name, v)
+end
+@inline _store_v!(parent::Array, inds::Tuple, v) = (parent[inds...]=v; nothing)
+@inline _store_v!(parent::IdDict, key, v) = (parent[key]=v; nothing)
+@static if VERSION >= v"1.11-rc4"
+    @inline function _read_key(parent::MemoryRef, (ordering, boundscheck)::Tuple)
+        return memoryrefget(parent, ordering, boundscheck)
+    end
+    @inline function _store_v!(parent::MemoryRef, (ordering, boundscheck)::Tuple, v)
+        memoryrefset!(parent, v, ordering, boundscheck)
+        return nothing
+    end
+end
+
+# ── `lift` ────────────────────────────────────────────────────────────────────
 
 # Array and dict lifts index the seed by the primal's indices or keys; check it on entry.
 @inline _check_seed_size(x, dx) = Nfwd._check_seed_axes(x, (dx,))
@@ -1057,11 +1738,6 @@ _lift_internal(x, ẋ, cache) = _throw_no_lift_internal(x, ẋ, cache)
         "a `$T` cannot seed a `$P`, whose reverse tangent is `$(tangent_type(P))`."
     end
     throw(ArgumentError(msg))
-end
-const _SEEDED_CONTAINERS = @static if VERSION >= v"1.11-rc4"
-    (Array, Base.RefValue, Memory, MemoryRef)
-else
-    (Array, Base.RefValue)
 end
 # The trait, not a signature, decides whether the element type is concrete.
 for C in _SEEDED_CONTAINERS
@@ -1299,184 +1975,6 @@ _seed_eq(a, b, _) = a === b || isequal(a, b) || a == b
     ),
 )
 
-# One storage identity for primals and tangents: an `Array` and its backing `Memory` are
-# distinct objects over one buffer, as are reshaped arrays.
-@inline _storage_id(@nospecialize(x)) = x
-@inline _storage_offset(@nospecialize(x)) = 0
-@static if VERSION >= v"1.11-rc4"
-    @inline function _storage_id(x::Array)
-        owner = _storage_id(getfield(x, :ref).mem)
-        # Only a zero-length owner cannot be shared: `empty!` can retain nonempty storage.
-        return isempty(owner) ? x : owner
-    end
-    @inline function _storage_id(x::Memory)
-        @static if VERSION < v"1.12-"
-            owner = ccall(:jl_genericmemory_owner, Any, (Any,), x)
-            return owner isa typeof(x) ? owner : x
-        else
-            return x
-        end
-    end
-    @inline _storage_offset(x::Array) =
-        _storage_offset(getfield(x, :ref).mem) + Core.memoryrefoffset(getfield(x, :ref)) - 1
-    @inline function _storage_offset(x::Memory)
-        iszero(Base.elsize(x)) && return 1
-        return Int(UInt(pointer(x)) - UInt(pointer(_storage_id(x)))) ÷ Base.elsize(x) + 1
-    end
-    # A `Memory` header over a window of its owner (1.11 `reshape`) gets the same window of
-    # the owner's tangent, which keeps ownership even for boxed elements.
-    @inline function _tangent_memory_window(x::Memory, t::Memory{T}) where {T}
-        msg =
-            "Julia 1.11 cannot share derivative storage with part of a larger array " *
-            "whose elements are a Union (for example, a reshape of a Vector that has " *
-            "grown). Reshape a copy instead, or use Julia 1.12 or later."
-        Base.isbitsunion(T) && length(x) != length(t) && throw(ArgumentError(msg))
-        ref = memoryref(t, _storage_offset(x))
-        return ccall(
-            :jl_genericmemory_slice,
-            Memory{T},
-            (Any, Ptr{Cvoid}, Int),
-            t,
-            ref.ptr_or_offset,
-            length(x),
-        )
-    end
-else
-    # `reshape` stores its root owner in the header (`how == 3`); `unsafe_wrap` stores none.
-    @inline function _storage_id(x::Array)
-        p = pointer_from_objref(x)
-        flags = GC.@preserve x unsafe_load(Ptr{UInt16}(p + _JL_ARRAY_T_FLAGS_OFFSET))
-        flags & 0x3 == 0x3 || return x
-        offset = 4 * sizeof(Int) + 8 + sizeof(Int) * max(0, ndims(x) - 2)
-        return GC.@preserve x unsafe_pointer_to_objref(
-            unsafe_load(Ptr{Ptr{Cvoid}}(p + offset))
-        )
-    end
-end
-
-const _STRUCTURAL_CONTAINERS = @static if VERSION >= v"1.11-rc4"
-    (Array, Memory)
-else
-    (Array,)
-end
-
-# Derived array growth branches on primal capacity and moves refs by primal offsets.
-# Its element-wise V must therefore mirror the backing storage, not just size(x).
-@inline _structural_dual_shell(x, ::Type{T}) where {T} = similar(x, T)
-@static if VERSION >= v"1.11-rc4"
-    @inline function _structural_dual_shell(x::Array{P,D}, ::Type{T}) where {P,D,T}
-        ref = getfield(x, :ref)
-        mem = Memory{T}(undef, length(ref.mem))
-        return Base.wrap(Array, construct_ref(ref, mem), size(x))::Array{T,D}
-    end
-end
-
-# Headers over one storage (`reshape`, an `Array` beside its `Memory`) must share one
-# representation, or a write through one leaves the other's partials stale. Caches therefore
-# key a structural container on its storage, holding the first header's representation there;
-# any other header is built over that representation's storage and registered under itself.
-@inline _same_window(v, x) = size(v) == size(x) && _storage_offset(v) == _storage_offset(x)
-# Return the storage key and its cache entry (or `nothing`).
-@inline function _extent_key(x, key, cache)
-    cache isa NoCache && return key, nothing
-    return haskey(cache, key) ? (key, cache[key]) : (key, nothing)
-end
-@static if VERSION >= v"1.11-rc4"
-    @inline function _structural_key(x::Array{T}) where {T}
-        mem = getfield(x, :ref).mem
-        owner = _storage_id(mem)
-        return isempty(owner) ? x : _structural_key(mem)
-    end
-    @inline function _structural_key(x::Memory)
-        isempty(x) && return x
-        @static if VERSION < v"1.12-"
-            # Small owned Memory stores its data inline; it cannot have another owner.
-            inline_data = GC.@preserve x pointer(x) == pointer_from_objref(x) + 16
-            inline_data && return x
-        end
-        return _storage_id(x)::typeof(x)
-    end
-    # Caches hold `Any`; asserting the representation keeps the dispatch on it static.
-    @inline function _owner_memory(first, ::Type{T}) where {T}
-        m = (first isa Memory ? first : getfield(getfield(first, :ref), :mem))::Memory{T}
-        return _storage_id(m)::Memory{T}
-    end
-    # An owner `Memory` keys the first header's representation, so its own goes under
-    # `(key,)`, not a tangent `Memory`: `Memory{T}(undef, 0)` is one shared object.
-    @inline _header_key(x, key) = x === key ? (key isa Array ? key : (key,)) : x
-    # `x`'s representation over `m`, the representation of its owning storage. A backing as
-    # long as the owner covers all of it, so `m` itself serves.
-    @inline function _structural_dual_shell(x::Array{P,D}, m::Memory{T}) where {P,D,T}
-        ref = getfield(x, :ref)
-        w = length(ref.mem) == length(m) ? m : _tangent_memory_window(ref.mem, m)
-        return Base.wrap(Array, construct_ref(ref, w), size(x))::Array{T,D}
-    end
-    @inline _structural_dual_shell(x::Memory, m::Memory) =
-        length(x) == length(m) ? m : _tangent_memory_window(x, m)
-    @inline _new_shared_shell(x, ::Type{T}, key) where {T} = _structural_dual_shell(
-        x, Memory{T}(undef, length(key))
-    )
-    @inline _shared_shell(x, first, ::Type{T}) where {T} = _structural_dual_shell(
-        x, _owner_memory(first, T)
-    )
-    # A lane allocates only up to the end of its header's window, not the owner's capacity,
-    # but at the header's offset, which locates later headers. One reaching past that end
-    # gets storage of its own. An empty `Array`'s ref still needs a slot past offset 1.
-    @inline _lane_end(p::Array) =
-        _storage_offset(p) + max(length(p), _storage_offset(p) > 1) - 1
-    @inline _lane_end(p::Memory) = _storage_offset(p) + length(p) - 1
-    @inline function _lane_over(p::Array, m)
-        @static if VERSION < v"1.12-"
-            # Guard 1.11 Base.wrap union slices of non-vectors over longer Memory.
-            if ndims(p) != 1 && length(p) != length(m)
-                return Base.wrap(
-                    Array, _tangent_memory_window(getfield(p, :ref).mem, m), size(p)
-                )
-            end
-        end
-        return Base.wrap(Array, _memoryref_at(m, _storage_offset(p)), size(p))
-    end
-    @inline _lane_over(p::Memory, m) = _structural_dual_shell(p, m)
-    @inline _new_lane(p, ::Type{T}) where {T} = _lane_over(
-        p, Memory{T}(undef, _lane_end(p))
-    )
-    @inline function _shared_lane(p, first, ::Type{T}) where {T}
-        m = _owner_memory(first, T)
-        _lane_end(p) <= length(m) || return _new_lane(p, T)
-        return _lane_over(p, m)
-    end
-else
-    const _JL_ARRAY_T_FLAGS_OFFSET = 2 * sizeof(Int)
-    const _JL_ARRAY_T_FLAGS_ISSHARED = UInt16(0x4000)
-    # A shared header keys on its owner, wrapped so the key never equals a header.
-    @inline function _structural_key(x::Array)
-        flags = GC.@preserve x unsafe_load(
-            Ptr{UInt16}(pointer_from_objref(x) + _JL_ARRAY_T_FLAGS_OFFSET)
-        )
-        return iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) ? x : (_storage_id(x),)
-    end
-    @inline _header_key(x, key) = x === key ? key : x
-    @inline function _new_shared_shell(x::Array{P,D}, ::Type{T}, key) where {P,D,T}
-        key === x && return _structural_dual_shell(x, T)
-        # A shared V must not own its buffer: Julia 1.10 cannot resize a shared owner.
-        owner = Vector{T}(undef, length(x))
-        return ccall(
-            :jl_reshape_array, Array{T,D}, (Any, Any, Any), Array{T,D}, owner, size(x)
-        )
-    end
-    # `reshape`'s `Array` case: the first header's unknown rank would make `reshape` dispatch
-    # at runtime.
-    @inline function _shared_shell(x::Array{P,D}, first, ::Type{T}) where {P,D,T}
-        return ccall(
-            :jl_reshape_array, Array{T,D}, (Any, Any, Any), Array{T,D}, first, size(x)
-        )
-    end
-    @inline _new_lane(p::Array, ::Type{T}) where {T} = _new_shared_shell(
-        p, T, _structural_key(p)
-    )
-    @inline _shared_lane(p, first, ::Type{T}) where {T} = _shared_shell(p, first, T)
-end
-
 # Register before filling, as `zero_tangent_internal(::Array)` does, so cycles terminate and
 # repeated children share one V.
 for C in _STRUCTURAL_CONTAINERS
@@ -1520,468 +2018,7 @@ end
     return Lifted{typeof(x),1}(x, NamedTuple{names}(field_Vs))
 end
 
-# A scalar float's uninit seed is the zero seed (a bits partial can't be read as garbage).
-@inline uninit_dual(w::Val{N}, x::T) where {N,T<:IEEEFloat} = zero_dual(w, x)
-
-@inline function randn_dual(::Val{N}, rng::AbstractRNG, x::T) where {N,T<:IEEEFloat}
-    return NDual{T,N}(x, ntuple(_ -> randn(rng, T), Val(N)))
-end
-
-# Primitive seeds bypass the structural fallback.
-@inline zero_dual(::Val{N}, ::NoDualPrimal) where {N} = NoDual()
-@inline uninit_dual(::Val{N}, ::NoDualPrimal) where {N} = NoDual()
-@inline randn_dual(::Val{N}, ::AbstractRNG, ::NoDualPrimal) where {N} = NoDual()
-
-# Array seeds alias the user's primal and own a slot-local partials block.
-
-@inline function _zero_dual(
-    ::NumericStorage, ::Val{N}, x::A
-) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
-    return NDualArray{E,N,D,A}(x)
-end
-@inline function _uninit_dual(
-    ::NumericStorage, ::Val{N}, x::A
-) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
-    return NDualArray{E,N,D,A}(x, Nfwd._allocate_block(Val(N), x))
-end
-
-# `Ref{P<:FloatOrComplex}` → `NDualRef` (scalar analogue of the `Array` factories above): fresh
-# slot-local parallel partials. Zero and uninit coincide (the partials are bits scalars).
-@inline function _zero_dual(
-    ::NumericStorage, ::Val{N}, ::Base.RefValue{P}
-) where {N,P<:FloatOrComplex}
-    return NDualRef{P,N}()
-end
-@inline _uninit_dual(::NumericStorage, w::Val{N}, r::Base.RefValue{P}) where {N,P<:FloatOrComplex} = zero_dual(
-    w, r
-)
-
-# A seed has no tangent buffer to point at: its lanes repeat a non-differentiable pointee's
-# address, as `uninit_tangent` does, and are null for a differentiable one.
-@inline function uninit_dual(::Val{N}, x::Ptr) where {N}
-    p = _has_tangent(typeof(x)) ? oftype(x, C_NULL) : x
-    return PointerDual{N}(ntuple(_ -> bitcast(Ptr{Cvoid}, p), Val(N)), NoDual)
-end
-@inline zero_dual(w::Val{N}, x::Ptr) where {N} = uninit_dual(w, x)
-@inline randn_dual(w::Val{N}, ::AbstractRNG, x::Ptr) where {N} = uninit_dual(w, x)
-
-@inline function _randn_dual(
-    ::NumericStorage, ::Val{N}, rng::AbstractRNG, x::A
-) where {N,E<:FloatOrComplex,D,A<:AbstractArray{E,D}}
-    return NDualArray{E,N,D,A}(x, ntuple(_ -> randn(rng, E, size(x)), Val(N)))
-end
-@inline function _randn_dual(
-    ::NumericStorage, ::Val{N}, rng::AbstractRNG, ::Base.RefValue{P}
-) where {N,P<:FloatOrComplex}
-    return NDualRef{P,N}(Base.RefValue{NTuple{N,P}}(ntuple(_ -> randn(rng, P), Val(N))))
-end
-
-# Element-wise array seeds skip undefined slots; numeric elements use NDualArray above.
-# Keep dual_type in the caller's world so extension overloads remain visible.
-for factory in (:zero_dual, :uninit_dual, :randn_dual)
-    storage_factory = Symbol(:_, factory)
-    rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
-    rng_vals = factory === :randn_dual ? (:rng,) : ()
-    for C in _SEEDED_CONTAINERS
-        @eval @inline function $factory(w::Val, $(rng_args...), x::$C{T}) where {T}
-            return $storage_factory(_storage_kind(T), w, $(rng_vals...), x)
-        end
-    end
-    for C in _STRUCTURAL_CONTAINERS
-        @eval @inline function $storage_factory(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C{T}
-        ) where {N,T}
-            v = _structural_dual_shell(x, dual_type(w, T))
-            @inbounds for i in eachindex(x)
-                isassigned(x, i) && (v[i] = $factory(w, $(rng_vals...), x[i]))
-            end
-            return v
-        end
-    end
-    # Gate tuple seeds on dual_type: even the empty tuple seeds to NoDual, while the
-    # private _dual_tuple_v recursion base remains Tuple{}.
-    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::Tuple) where {N}
-        dual_type(w, typeof(x)) === NoDual && return NoDual()
-        return map(xi -> $factory(w, $(rng_vals...), xi), x)
-    end
-
-    # map preserves NamedTuple names.
-    # All-non-differentiable NamedTuples seed to whole `NoDual`, matching their
-    # `dual_type`; otherwise build element-wise.
-    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::NamedTuple) where {N}
-        tangent_type(typeof(x)) === NoTangent && return NoDual()
-        return map(xi -> $factory(w, $(rng_vals...), xi), x)
-    end
-
-    @static if VERSION >= v"1.11-rc4"
-        # A `MemoryRef` cannot be built field by field, so take a ref into its `Memory`'s V.
-        @eval @inline function $storage_factory(
-            ::StructuralStorage, w::Val, $(rng_args...), x::MemoryRef
-        )
-            return _memoryref_at(
-                $factory(w, $(rng_vals...), x.mem), Core.memoryrefoffset(x)
-            )
-        end
-    end
-
-    # Complex floats use Complex{NDual}, not the generic structural lift.
-    @eval @inline function $factory(
-        w::Val{N}, $(rng_args...), z::Complex{R}
-    ) where {N,R<:IEEEFloat}
-        return Complex{NDual{R,N}}(
-            $factory(w, $(rng_vals...), real(z)), $factory(w, $(rng_vals...), imag(z))
-        )
-    end
-end
-
-# Structural seeds wrap per-field Vs according to mutability. Sub-function calls stay
-# in the returned expression, with deferred errors for unsupported P.
-
-@inline _zero_dual_zero_field(::Val{N}, x) where {N} = ntuple(_ -> zero_tangent(x), Val(N))
-@inline _uninit_dual_zero_field(::Val{N}, x) where {N} = ntuple(
-    _ -> uninit_tangent(x), Val(N)
-)
-@inline _randn_dual_zero_field(::Val{N}, rng, x) where {N} = ntuple(
-    _ -> randn_tangent(rng, x), Val(N)
-)
-
-# A possibly-uninit field's seed is a `PossiblyUninitTangent` guarded by `isdefined`.
-function _seed_field_expr(N, P, i, callexpr)
-    always_initialised(P)[i] && return callexpr
-    name = QuoteNode(fieldnames(P)[i])
-    Vt = :(dual_type(Val($N), $(fieldtype(P, i))))
-    return :(
-        if isdefined(x, $name)
-            PossiblyUninitTangent{$Vt}($callexpr)
-        else
-            PossiblyUninitTangent{$Vt}()
-        end
-    )
-end
-
-# Coerce into the declared backing NamedTuple, so `typeof(seed) === dual_type(Val(N), P)`.
-for (f, internal, helper) in (
-    (:zero_dual, :_zero_dual_internal, :_zero_dual_zero_field),
-    (:uninit_dual, :_uninit_dual_internal, :_uninit_dual_zero_field),
-    (:randn_dual, :_randn_dual_internal, :_randn_dual_zero_field),
-)
-    rng_args = f === :randn_dual ? (:(rng::AbstractRNG),) : ()
-    rng_vals = f === :randn_dual ? (:rng,) : ()
-    storage_factory = Symbol(:_, f)
-    @eval @inline $f(w::Val, $(rng_args...), x) = $storage_factory(
-        StructuralStorage(), w, $(rng_vals...), x
-    )
-    @eval @generated function $storage_factory(
-        ::StructuralStorage, ::Val{N}, $(rng_args...), x::P
-    ) where {N,P}
-        isconcretetype(P) || return :(error($("$($f): P=$P is not concrete")))
-        # A V of the type's own is built by its cached method; an isbits one shares nothing.
-        custom = :($($internal)(
-            Val($N),
-            $($(QuoteNode(rng_vals))...),
-            x,
-            isbitstype(V) ? NoCache() : IdDict{Any,Any}(),
-        ))
-        # NoDual has no backing to seed. Resolve dual_type at the call world.
-        if fieldcount(P) == 0
-            return quote
-                V = dual_type(Val($N), typeof(x))
-                V === NoDual && return NoDual()
-                V === NTuple{$N,tangent_type(typeof(x))} || return $custom
-                $($(QuoteNode(helper)))(Val($N), $($(QuoteNode(rng_vals))...), x)
-            end
-        end
-        seeds = map(1:fieldcount(P)) do i
-            nm = QuoteNode(fieldnames(P)[i])
-            return _seed_field_expr(
-                N,
-                P,
-                i,
-                :($($f)(Val($N), $($(QuoteNode(rng_vals))...), getfield(x, $nm))),
-            )
-        end
-        wrapper = ismutabletype(P) ? :MutableDual : :ImmutableDual
-        return quote
-            V = dual_type(Val($N), typeof(x))
-            V === NoDual && return NoDual()
-            V <: $wrapper || return $custom
-            $wrapper(fieldtype(V, 1)(($(seeds...),)))
-        end
-    end
-end
-
-# Cache-aware seeds register mutable shells before recursion to preserve cycles and aliases.
-# A type with its own V extends these; the cache-free factories fall back to them.
-@static if VERSION >= v"1.11-rc4"
-    # Window the owning Memory's cached block so every header over it shares partials.
-    @inline function _derived_array_dual(
-        ::Val{N}, x::AbstractArray{E,D}, memv
-    ) where {N,E<:FloatOrComplex,D}
-        dims = (N, size(x)...)
-        block = Nfwd._window_block(
-            getfield(memv, :partials_block), Val(N), _storage_offset(x), dims
-        )
-        return NDualArray{E,N,D,typeof(x)}(x, block)
-    end
-end
-
-# Julia 1.10 refuses to resize an array that `reshape` gave a second header; mark a
-# shared block's parent the same way.
-@inline function _share_block(b::PartialsBlock, dims)
-    @static if VERSION < v"1.11-rc4"
-        p = getfield(b, :parent)
-        flags = GC.@preserve p unsafe_load(
-            Ptr{UInt16}(pointer_from_objref(p) + _JL_ARRAY_T_FLAGS_OFFSET)
-        )
-        iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) && reshape(p, (1, length(p)))
-    end
-    return reshape(b, dims)
-end
-
-# Julia 1.10 has no Memory: key on (_storage_id, length) and share the cached block's
-# parent across reshapes. Every factory uses this; owned runs only on a cache miss.
-@static if VERSION < v"1.11-rc4"
-    @inline function _cached_array_dual(
-        w::Val{N}, x::Array, d::MaybeCache, owned::F
-    ) where {N,F}
-        d isa NoCache && return owned()
-        sk = (_storage_id(x), length(x))
-        if haskey(d, sk)
-            # The cached entry may have another shape; share its flat parent, asserted so the
-            # constructor dispatches statically.
-            shared = getfield(getfield(d[sk], :partials_block), :parent)::Vector{eltype(x)}
-            return NDualArray{eltype(x),N,ndims(x),typeof(x)}(
-                x, _share_block(Nfwd.PartialsBlock(shared, (N, length(x))), (N, size(x)...))
-            )
-        end
-        v = owned()
-        d[sk] = v
-        return v
-    end
-end
-
-# Records, while `_shares_headers` seeds a value, the first header to reach each storage and
-# every later header over a recorded storage.
-struct StorageTracker
-    owners::IdDict{Any,Any}
-    later::Vector{Any}
-end
-
-# Visit array storage at seed entry, before aliases are coalesced. Only record: the first
-# header is untyped here, so testing it would dispatch at runtime in every array seed.
-@inline function _visit_storage(p, cache)
-    haskey(cache, Val(:visit_storage)) || return nothing
-    tangent_type(eltype(p)) === NoTangent && return nothing
-    tracker = cache[Val(:visit_storage)]::StorageTracker
-    get!(tracker.owners, _storage_id(p), p) === p || push!(tracker.later, p)
-    return nothing
-end
-
-for (factory, internal) in (
-    (:zero_dual, :_zero_dual_internal),
-    (:uninit_dual, :_uninit_dual_internal),
-    (:randn_dual, :_randn_dual_internal),
-)
-    rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
-    rng_vals = factory === :randn_dual ? (:rng,) : ()
-    for C in _SEEDED_CONTAINERS
-        visit = if factory === :zero_dual && C in _STRUCTURAL_CONTAINERS
-            :(_visit_storage(x, d))
-        end
-        @eval @inline function $internal(
-            w::Val, $(rng_args...), x::$C{T}, d::MaybeCache
-        ) where {T}
-            $visit
-            return $internal(_storage_kind(T), w, $(rng_vals...), x, d)
-        end
-    end
-    @eval @inline $internal(w::Val, $(rng_args...), x, d::MaybeCache) = $internal(
-        StructuralStorage(), w, $(rng_vals...), x, d
-    )
-    @eval begin
-        @generated function $internal(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::P, d::MaybeCache
-        ) where {N,P}
-            msg = "`$P` has its own `dual_type`, so it needs a `$($internal)` method."
-            # `fieldcount(P) == 0` is world-independent (gen-time); tests on `dual_type`
-            # go in the returned expression, not the body.
-            fieldcount(P) == 0 && return quote
-                V = dual_type(Val(N), P)
-                V === NoDual || V === NTuple{N,tangent_type(P)} || error($msg)
-                $$(QuoteNode(factory))(w, $($(QuoteNode(rng_vals))...), x)
-            end
-            seeds = map(1:fieldcount(P)) do i
-                nm = QuoteNode(fieldnames(P)[i])
-                _seed_field_expr(
-                    N,
-                    P,
-                    i,
-                    :($$(QuoteNode(internal))(
-                        w, $($(QuoteNode(rng_vals))...), getfield(x, $nm), d
-                    )),
-                )
-            end
-            if ismutabletype(P)
-                return quote
-                    V = dual_type(Val(N), P)
-                    V === NoDual && return NoDual()
-                    V <: MutableDual || error($msg)
-                    backing = fieldtype(V, 1)
-                    haskey(d, x) && return d[x]::MutableDual{backing}
-                    shell = MutableDual{backing}()
-                    d[x] = shell
-                    shell.fields = backing(($(seeds...),))
-                    return shell
-                end
-            else
-                return quote
-                    V = dual_type(Val(N), P)
-                    V === NoDual && return NoDual()
-                    V <: ImmutableDual || error($msg)
-                    ImmutableDual(fieldtype(V, 1)(($(seeds...),)))
-                end
-            end
-        end
-        # Assert cache hits to the concrete V or IdDict{Any,Any} poisons inference.
-        # Numeric elements cannot cycle, but headers over one storage share its owner's block.
-        function $internal(
-            ::NumericStorage,
-            w::Val{N},
-            $(rng_args...),
-            x::Union{_STRUCTURAL_CONTAINERS...},
-            d::MaybeCache,
-        ) where {N}
-            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            @static if VERSION >= v"1.11-rc4"
-                owner = _storage_id(x isa Array ? getfield(x, :ref).mem : x)
-                v = if d isa NoCache || owner === x
-                    $factory(w, $(rng_vals...), x)
-                else
-                    # Bypass the visitor: the owner is not a second header.
-                    ov = $internal(NumericStorage(), w, $(rng_vals...), owner, d)
-                    _derived_array_dual(w, x, ov)
-                end
-            else
-                v = _cached_array_dual(w, x, d, () -> $factory(w, $(rng_vals...), x))
-            end
-            d[x] = v
-            return v
-        end
-        # `Ref{P<:FloatOrComplex}` → `NDualRef` (scalar analogue of the `Array` branch): build the
-        # wrapper directly and register by identity, so the generic struct recursion never re-lifts it.
-        function $internal(
-            ::NumericStorage, w::Val{N}, $(rng_args...), x::Base.RefValue{P}, d::MaybeCache
-        ) where {N,P<:FloatOrComplex}
-            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            v = $factory(w, $(rng_vals...), x)
-            d[x] = v
-            return v
-        end
-        function $internal(w::Val{N}, $(rng_args...), x::Tuple, d::MaybeCache) where {N}
-            dual_type(w, typeof(x)) === NoDual && return NoDual()
-            return map(xi -> $internal(w, $(rng_vals...), xi, d), x)
-        end
-        function $internal(
-            w::Val{N}, $(rng_args...), x::NamedTuple{names}, d::MaybeCache
-        ) where {N,names}
-            tangent_type(typeof(x)) === NoTangent && return NoDual()
-            return NamedTuple{names}(
-                map(xi -> $internal(w, $(rng_vals...), xi, d), values(x))
-            )
-        end
-        # These have a non-structural V and hold no storage to share.
-        @inline function $internal(
-            w::Val{N}, $(rng_args...), x::Union{FloatOrComplex,Ptr}, ::MaybeCache
-        ) where {N}
-            return $factory(w, $(rng_vals...), x)
-        end
-    end
-    # Register before filling: nested containers may alias or cycle. Thread the same
-    # cache through children, unlike the deliberately cache-free factories, `Memory`
-    # included: a `Dict`'s `vals` can hold one array in two elements.
-    for C in _STRUCTURAL_CONTAINERS
-        @eval @inline function $internal(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C, d::MaybeCache
-        ) where {N}
-            V = dual_type(Val(N), typeof(x))
-            key = _structural_key(x)
-            key, first = _extent_key(x, key, d)
-            if first !== nothing
-                # A seed has no primal field, so register each header explicitly. Distinct
-                # headers over one window get distinct V wrappers over the shared partials.
-                hkey = _header_key(x, key)
-                haskey(d, hkey) && return d[hkey]::V
-                shell = _shared_shell(x, first, eltype(V))::V
-                d[hkey] = shell
-            else
-                shell = _new_shared_shell(x, eltype(V), key)::V
-                d[key] = shell
-                hkey = _header_key(x, key)
-                hkey === key || (d[hkey] = shell)
-            end
-            @inbounds for i in eachindex(x)
-                isassigned(x, i) && (shell[i] = $internal(w, $(rng_vals...), x[i], d))
-            end
-            return shell
-        end
-    end
-    @static if VERSION >= v"1.11-rc4"
-        # With a cache, MemoryRef must share the backing Memory's partials. Leaf elements
-        # window its block; aggregates reference its element-wise shell. NoCache owns a block.
-        @eval function $internal(
-            ::NumericStorage, w::Val{N}, $(rng_args...), x::MemoryRef{E}, d::MaybeCache
-        ) where {N,E<:FloatOrComplex}
-            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            v = if d isa NoCache
-                $factory(w, $(rng_vals...), x)
-            else
-                NDualMemoryRef{E,N,Memory{E}}(
-                    x,
-                    getfield($internal(w, $(rng_vals...), x.mem, d), :partials_block),
-                    Core.memoryrefoffset(x),
-                )
-            end
-            d[x] = v
-            return v
-        end
-        @eval function $internal(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::MemoryRef, d::MaybeCache
-        ) where {N}
-            haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            v = if d isa NoCache
-                $factory(w, $(rng_vals...), x)
-            else
-                _memoryref_at($internal(w, $(rng_vals...), x.mem, d), Core.memoryrefoffset(x))
-            end
-            d[x] = v
-            return v
-        end
-    end
-end
-
-for (factory, internal) in (
-    (:zero_lifted, :_zero_dual_internal),
-    (:uninit_lifted, :_uninit_dual_internal),
-    (:randn_lifted, :_randn_dual_internal),
-)
-    rng_args = factory === :randn_lifted ? (:(rng::AbstractRNG),) : ()
-    rng_vals = factory === :randn_lifted ? (:rng,) : ()
-    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::P) where {N,P}
-        # A forward value that cannot hold storage needs no cache; building one allocates.
-        d = isbitstype(dual_type(w, P)) ? NoCache() : IdDict{Any,Any}()
-        return Lifted{P,N}(x, $internal(w, $(rng_vals...), x, d))
-    end
-    @eval @doc """
-            zero_lifted(Val(N), x)
-            uninit_lifted(Val(N), x)
-            randn_lifted(Val(N), rng, x)
-
-        Return a width-`N` [`Lifted`](@ref) slot for `x` with zero, unspecified or
-        `randn(rng)` partials. The primal aliases `x`; the partials are fresh. One cache
-        spans the call, so within `x` one object reached twice, or two headers over one
-        buffer, share partials.
-        """ $factory
-end
+# ── Basis seeds ───────────────────────────────────────────────────────────────
 
 # Headers over storage with degrees of freedom share one seed, so have no basis positions
 # of their own. A width-1 seed walks what a forward value holds, keyed on primal storage:
@@ -2200,28 +2237,8 @@ end
     end
 end
 
-# ── Memory and MemoryRef seed factories (Julia 1.11+) ───────────────────────
+# ── Workaround for Julia 1.10 and 1.11 ────────────────────────────────────────
 
-@static if VERSION >= v"1.11-rc4"
-    # Storage dispatch keeps numeric seeds separate from element-wise factories.
-    # MemoryRef blocks cover the whole backing Memory, with the ref's column at its offset.
-    @inline function _zero_dual(
-        ::NumericStorage, ::Val{N}, p::MemoryRef{E}
-    ) where {N,E<:FloatOrComplex}
-        return NDualMemoryRef{E,N,Memory{E}}(p)
-    end
-    @inline function _uninit_dual(
-        ::NumericStorage, ::Val{N}, p::MemoryRef{E}
-    ) where {N,E<:FloatOrComplex}
-        return NDualMemoryRef{E,N,Memory{E}}(
-            p, PartialsBlock{E,2}(undef, N, length(p.mem)), Core.memoryrefoffset(p)
-        )
-    end
-    @inline function _randn_dual(
-        ::NumericStorage, ::Val{N}, rng::AbstractRNG, p::MemoryRef{E}
-    ) where {N,E<:FloatOrComplex}
-        len = length(p.mem)
-        block = PartialsBlock{E,2}(randn(rng, E, N * len), (N, len))
-        return NDualMemoryRef{E,N,Memory{E}}(p, block, Core.memoryrefoffset(p))
-    end
-end
+# Workaround, drop once neither 1.10 nor 1.11 is supported: a fourth method applicable to
+# `String` stops their inference expanding `Tangent` into heap-corrupting `_new_(String)`.
+_add_to_primal_internal(::MaybeCache, x::String, ::NoDual, ::Bool) = x
