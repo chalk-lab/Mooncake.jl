@@ -877,7 +877,8 @@ for (f, internal, helper) in (
     ) where {N,P}
         isconcretetype(P) || return :(error($("$($f): P=$P is not concrete")))
         # A V of the type's own is built by its cached method; an isbits one shares nothing.
-        custom = :($($internal)(
+        # Emit the name: since Julia 1.12, a generator cannot read a binding defined after it.
+        custom = :($($(QuoteNode(internal)))(
             Val($N),
             $($(QuoteNode(rng_vals))...),
             x,
