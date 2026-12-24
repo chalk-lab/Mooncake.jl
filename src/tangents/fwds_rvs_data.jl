@@ -735,7 +735,7 @@ with.
 end
 
 @generated function zero_rdata_from_type(::Type{P}) where {P<:Tuple}
-    has_fields = P isa DataType && Base.datatype_fieldcount(P) !== nothing
+    has_fields = has_definite_fieldcount(P)
     zero_exprs = has_fields ? map(_P -> :(zero_rdata_from_type($_P)), fieldtypes(P)) : []
     return quote
         can_produce_zero_rdata_from_type($P) || return CannotProduceZeroRDataFromType()

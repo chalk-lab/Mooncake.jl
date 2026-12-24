@@ -1562,10 +1562,6 @@ struct TuplePullback{N} end
     return NoRData(), ntuple(_ -> NoRData(), N)...
 end
 
-@inline tuple_pullback(dy) = NoRData(), dy...
-
-@inline tuple_pullback(dy::NoRData) = NoRData()
-
 function frule!!(f::Lifted{typeof(tuple),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = tuple(map(primal, args)...)
     if dual_type(Val(Nw), _typeof(primal_output)) === NoDual

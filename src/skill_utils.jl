@@ -44,6 +44,8 @@ struct IRStage
     meta::StageMeta
 end
 
+IRStage(name::Symbol, ir) = IRStage(name, ir, render_ir(ir), extract_meta(ir))
+
 struct IRInspection
     mode::Symbol
     sig::Type
@@ -258,13 +260,9 @@ function inspect_ir(
     # for a successful run.
     # Stage 1: Raw IR
     raw_ir, normalized_ir, cfg_blocks = primal_stages(interp, sig)
-    stages[:raw] = IRStage(:raw, raw_ir, render_ir(raw_ir), extract_meta(raw_ir))
-    stages[:normalized] = IRStage(
-        :normalized, normalized_ir, render_ir(normalized_ir), extract_meta(normalized_ir)
-    )
-    stages[:cfg_blocks] = IRStage(
-        :cfg_blocks, cfg_blocks, render_ir(cfg_blocks), extract_meta(cfg_blocks)
-    )
+    stages[:raw] = IRStage(:raw, raw_ir)
+    stages[:normalized] = IRStage(:normalized, normalized_ir)
+    stages[:cfg_blocks] = IRStage(:cfg_blocks, cfg_blocks)
 
     # Mode-specific stages
     if mode == :forward
@@ -272,34 +270,22 @@ function inspect_ir(
         dual_ir, _, _ = generate_dual_ir(
             interp, sig; debug_mode, do_inline=false, do_optimize=false
         )
-        stages[:dual_ir] = IRStage(
-            :dual_ir, dual_ir, render_ir(dual_ir), extract_meta(dual_ir)
-        )
+        stages[:dual_ir] = IRStage(:dual_ir, dual_ir)
         if optimize
             opt_ir = optimise_ir!(CC.copy(dual_ir); do_inline)
-            stages[:optimized] = IRStage(
-                :optimized, opt_ir, render_ir(opt_ir), extract_meta(opt_ir)
-            )
+            stages[:optimized] = IRStage(:optimized, opt_ir)
         end
     else
         # Mirror the reverse-mode pipeline before the final optimisation pass so
         # `:fwd_ir`/`:rvs_ir` and `:optimized_*` represent distinct stages.
         dri = generate_ir(interp, sig; debug_mode, do_inline=false, do_optimize=false)
-        stages[:fwd_ir] = IRStage(
-            :fwd_ir, dri.fwd_ir, render_ir(dri.fwd_ir), extract_meta(dri.fwd_ir)
-        )
-        stages[:rvs_ir] = IRStage(
-            :rvs_ir, dri.rvs_ir, render_ir(dri.rvs_ir), extract_meta(dri.rvs_ir)
-        )
+        stages[:fwd_ir] = IRStage(:fwd_ir, dri.fwd_ir)
+        stages[:rvs_ir] = IRStage(:rvs_ir, dri.rvs_ir)
         if optimize
             opt_fwd = optimise_ir!(CC.copy(dri.fwd_ir); do_inline)
             opt_rvs = optimise_ir!(CC.copy(dri.rvs_ir); do_inline)
-            stages[:optimized_fwd] = IRStage(
-                :optimized_fwd, opt_fwd, render_ir(opt_fwd), extract_meta(opt_fwd)
-            )
-            stages[:optimized_rvs] = IRStage(
-                :optimized_rvs, opt_rvs, render_ir(opt_rvs), extract_meta(opt_rvs)
-            )
+            stages[:optimized_fwd] = IRStage(:optimized_fwd, opt_fwd)
+            stages[:optimized_rvs] = IRStage(:optimized_rvs, opt_rvs)
         end
     end
 
