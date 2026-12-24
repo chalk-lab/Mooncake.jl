@@ -874,13 +874,7 @@ function generate_test_functions()
         (false, :none, (lb=1e-3, ub=1_000), pi_node_tester, Ref{Any}(5.0)),
         (false, :none, (lb=1e-3, ub=1_000), pi_node_tester, Ref{Any}(5)),
         (false, :none, nothing, arg_in_pi_node, false),
-        (
-            false,
-            :none,
-            (mode=Mooncake.ReverseMode,), # `TwicePrecision{BigFloat}` has no `dual_type`.
-            getindex_twice,
-            (1.0, Base.TwicePrecision(big(1.0))),
-        ),
+        (false, :none, nothing, getindex_twice, (1.0, Base.TwicePrecision(big(1.0)))),
         (false, :allocs, nothing, intrinsic_tester, 5.0),
         (false, :allocs, nothing, goto_tester, 5.0),
         (false, :allocs, nothing, new_tester, 5.0, :hello),

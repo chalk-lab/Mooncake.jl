@@ -167,7 +167,6 @@ end
         @info "$n: $(_typeof(fx))"
         rng = Xoshiro(123546)
         mode = ForwardMode
-        opts isa NamedTuple && get(opts, :mode, mode) !== mode && continue
         skip_chunked = opts isa NamedTuple && get(opts, :skip_chunked, false)
         TestUtils.test_rule(
             rng,
