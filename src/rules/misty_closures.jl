@@ -1,4 +1,4 @@
-# Caches the width-1 rule that `_materialise_lane` needs for a width-N closure.
+# Caches the width-1 rule that `_tangent_internal` needs for a width-N closure.
 struct MistyClosureFRule{R}
     rule::R
     lane_rule::Base.RefValue{Any}
@@ -32,9 +32,11 @@ end
 @inline tangent_dim(t::MistyClosureTangent, seen::IdDict{Any,Any}) = tangent_dim(
     t.captures_tangent, seen
 )
-function _basis_seed!!(v::MistyClosureTangent, slots::NTuple{N,Int}, cursor, dict) where {N}
+function _basis_lifted_internal!!(
+    v::MistyClosureTangent, slots::NTuple{N,Int}, cursor, dict
+) where {N}
     return MistyClosureTangent(
-        _basis_seed!!(v.captures_tangent, slots, cursor, dict), v.dual_callable
+        _basis_lifted_internal!!(v.captures_tangent, slots, cursor, dict), v.dual_callable
     )
 end
 
@@ -88,28 +90,26 @@ tangent_type(::Type{<:MistyClosure}) = MistyClosureTangent
 
 @foldable @inline dual_type(::Val{N}, ::Type{<:MistyClosure}) where {N} =
     MistyClosureTangent
-lift(x::MistyClosure, ẋ::MistyClosureTangent) = lift(x, ẋ, nothing)
 # Captures lift through the caller's cache, so fwds_oc and pb_oc share each mutable
 # capture's partials. The captures tuple is no key: closures with equal isbits captures
 # would collide.
-function lift(x::MistyClosure, ẋ::MistyClosureTangent, c::Union{Nothing,IdDict})
-    lifted_captures = lift(x.oc.captures, ẋ.captures_tangent, c)
+function _lift_internal(x::MistyClosure, ẋ::MistyClosureTangent, c::IdDict)
+    lifted_captures = _lift_internal(x.oc.captures, ẋ.captures_tangent, c)
     return Lifted{typeof(x),1,MistyClosureTangent}(
         x, MistyClosureTangent(lifted_captures, ẋ.dual_callable)
     )
 end
-
-@inline function _lane_tangent(
-    x::Lifted{P,N,MistyClosureTangent}, lane::Integer
-) where {P<:MistyClosure,N}
-    return _materialise_lane(x, lane)
+# Each tangent builds its own `dual_callable`, so only the captures distinguish seeds.
+function _seed_eq(a::MistyClosureTangent, b::MistyClosureTangent, seen)
+    return _seed_eq(a.captures_tangent, b.captures_tangent, seen)
 end
-function _materialise_lane(
+
+function _tangent_internal(
     x::Lifted{P,N,MistyClosureTangent}, lane::Integer, cache::IdDict
 ) where {P<:MistyClosure,N}
     v = tangent(x)
     return MistyClosureTangent(
-        _materialise_lane(v.captures_tangent, lane, cache),
+        _tangent_internal(v.captures_tangent, lane, cache),
         N == 1 ? v.dual_callable : _mc_lane_rule(primal(x), v.dual_callable),
     )
 end

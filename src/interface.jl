@@ -274,7 +274,7 @@ end
 # mutation is visible through the primal but not through its derivative.
 @inline function _lift_inputs(primals::Tuple, tangents::Tuple)
     c = IdDict{Any,Any}()
-    return tuple_map((p, t) -> lift(p, t, c), primals, tangents)
+    return tuple_map((p, t) -> _lift_internal(p, t, c), primals, tangents)
 end
 
 @inline function _check_tangent_for_primal(primal, tangent)

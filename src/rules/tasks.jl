@@ -67,13 +67,16 @@ end
 ) where {N}
     return TaskTangent()
 end
-for f in (:zero_dual, :uninit_dual)
-    @eval @inline $f(::Val{N}, ::Task) where {N} = TaskTangent()
+@inline function _tangent_internal(
+    x::Lifted{Task,N,TaskTangent}, ::Integer, cache
+) where {N}
+    return _register_leaf(primal(x), TaskTangent(), cache)
 end
-@inline randn_dual(::Val{N}, ::AbstractRNG, ::Task) where {N} = TaskTangent()
-@inline _lane_tangent(::Lifted{Task,N,TaskTangent}, ::Integer) where {N} = TaskTangent()
-@inline lift(x::Task, ẋ::TaskTangent) = Lifted{Task,1}(x, ẋ)
+@inline _lift_internal(x::Task, ẋ::TaskTangent, _) = Lifted{Task,1}(x, ẋ)
+# `==` on this fieldless mutable type compares identity.
+@inline _seed_eq(::TaskTangent, ::TaskTangent, _) = true
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
+@inline _basis_lifted_internal!!(v::TaskTangent, ::NTuple, _, _) = v
 
 function frule!!(::Lifted{typeof(lgetfield),N}, x::TaskDual, ::Lifted{Val{f}}) where {N,f}
     y = getfield(primal(x), f)

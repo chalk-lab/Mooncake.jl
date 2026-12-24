@@ -278,21 +278,54 @@ By following this process—starting with a minimal set of methods and expanding
 
 ### [Forward-mode counterpart](@id custom-forward-representation)
 
-The implementation on this page provides reverse-mode support.
-Forward support also requires `dual_type` and the representation operations described in [`TestUtils.test_lifted`](@ref).
-The generic `zero_lifted`, `uninit_lifted`, and `randn_lifted` wrappers delegate seed construction to `_zero_dual_internal`, `_uninit_dual_internal`, and `_randn_dual_internal`, respectively.
-Custom seed construction requires those methods and the cache-free `zero_dual`, `uninit_dual`, and `randn_dual` entry points, together with `lift` and a `_lane_tangent` method reading one lane.
-A `_zero_dual_internal` method for a type that owns storage must first call `_visit_storage(x, d)`, or the shared-header check in `tangent_dim` and `basis_lifted!!` cannot see that storage.
-Omitting `_visit_storage` disables the shared-header refusal for that storage; neither the implementation nor `test_lifted` detects the omission.
-If two different header objects can reach that storage, the type also needs a `_storage_id` method returning its owner, since the check otherwise matches headers by identity.
-A custom tangent reached by `tangent_dim`, `test_lifted`, or forward cache preparation needs its own two-argument `tangent_dim` method unless it is a `Tangent`, `MutableTangent`, `Tuple`, `NamedTuple`, or array, which the generic methods walk.
+Forward mode represents a value `x::P` by a [`Mooncake.Lifted`](@ref) slot, which pairs `x` with a value of type `V = dual_type(Val(N), P)` holding `N` partials.
+A type whose reverse tangent is a `Tangent`, a `MutableTangent` or `NoTangent` needs no forward methods.
+Any other type is refused until it has a `dual_type` method. Choose V first:
 
-Run `test_lifted` alongside `test_data`.
-At widths 1 and 8, it checks the lifted factories, cache-free `zero_dual`/`uninit_dual`/`randn_dual(Val(N), ...)` factories, and per-lane materialisation.
-It also checks the width-one `lift`/`unlift` round trip.
-[`TestUtils.test_lifted_type`](@ref) checks the type-level contract.
-For cyclic values, use `test_lifted(rng, p; cache_free=false)` to omit cache-free factory checks.
-Test differentiation rules separately with [`TestUtils.test_rule`](@ref).
+- **Field V.** For a struct, return `ImmutableDual{NT}`, or `MutableDual{NT}` if `P` is mutable, where `NT` is a `NamedTuple` type with the field names of `P`. Each entry is `dual_type(w, F)` for a field of type `F`, or `Any` if `F` is abstract or refers back to `P`; wrap it in `PossiblyUninitTangent` if the field may be undefined. Mooncake then seeds V and applies its own rules for construction and field access. The [example for `A`](@ref custom-forward-methods) does this.
+- **Own V.** Any other type. The rows marked "Own V" are then required too.
+- **`NoDual`.** For a value without forward partials, such as an opaque handle.
+
+| Method                                                                              | Returns                                    | Required                              |
+|-------------------------------------------------------------------------------------|--------------------------------------------|---------------------------------------|
+| [`dual_type(::Val{N}, ::Type{P})`](@ref dual_type)                                  | The type V                                 | Always                                |
+| [`_lift_internal(x, ẋ, cache)`](@ref _lift_internal)                                | Width-1 slot with direction `ẋ`            | Always                                |
+| [`_tangent_internal(slot, k, cache)`](@ref _tangent_internal)                       | Lane `k` as a `tangent_type(P)`            | Unless V is `NoDual` or `NTuple{N,P}` |
+| [`tangent_dim(t, seen)`](@ref tangent_dim)                                          | Number of real entries in the tangent `t`  | Always                                |
+| [`_zero_dual_internal(w, x, cache)`](@ref _zero_dual_internal)                      | V with zero partials                       | Own V                                 |
+| [`_uninit_dual_internal(w, x, cache)`](@ref _uninit_dual_internal)                  | V with unspecified partials                | Own V                                 |
+| [`_randn_dual_internal(w, rng, x, cache)`](@ref _randn_dual_internal)               | V with random partials                     | Own V                                 |
+| [`_basis_lifted_internal!!(v, slots, cursor, dict)`](@ref _basis_lifted_internal!!) | V seeded with basis directions             | Own V                                 |
+| `_get_lifted_field(v, name)`                                                        | V of the field `name`, a `Symbol` or `Int` | Own V, for `getfield` and `lgetfield` |
+| `frule!!` for [`_new_`](@ref) and [`lsetfield!`](@ref)                              | Slot of the result                         | Own V, if used on `P`                 |
+
+`w` is `Val(N)`, `v` a V, and `cache`, `seen` and `dict` map objects already visited to their results.
+Pass them on to nested values, and never call `lift`, `tangent(slot, k)` or `zero_lifted` there: a new cache gives aliased parts separate partials.
+There may be no cache: `cache` and `dict` are `nothing`, or `NoCache()` in the seed methods, when the whole value being built is isbits.
+`_lift_internal` and `_tangent_internal` also receive `nothing` for a lone numeric array.
+Inside a larger value the same method receives an `IdDict`, so accept both.
+In `_lift_internal`, call `_check_seed!(cache, x, 0, ẋ)` before returning a cached slot, or a second, conflicting seed is dropped silently.
+`tangent_dim` and `_basis_lifted_internal!!` must visit entries in the same order.
+In your own rules, build the slot of a part read from V with the second form of [`_read_lifted`](@ref).
+
+These methods are optional:
+
+| Method                                                    | Define it when                                                 | Without it                                                    |
+|-----------------------------------------------------------|----------------------------------------------------------------|---------------------------------------------------------------|
+| `_seed_eq(a, b, seen)`                                    | `==` on the tangent compares identity, as for a mutable struct | `lift` refuses equal but distinct seeds for one object        |
+| [`_read_lifted(::Val{N}, x, v)`](@ref _read_lifted)       | Your rules read an array or number of `x` directly from V      | Silent: a constant replaced between calls keeps its old value |
+| `_slot_primal(x, v)`                                      | Your V holds the primal itself                                 | Silent: slot and V can hold different primals                 |
+| `_storage_id(x)`, with a call to [`_visit_storage`](@ref) | `P` is an array type whose storage another array can share     | Silent: `tangent_dim` counts shared entries twice             |
+| `_store_v!(v, name, child)`                               | Your V is mutable                                              | A replaced field of a constant is rebuilt at each read        |
+| `zero_dual`, `uninit_dual`, `randn_dual`                  | The fallback's fresh cache costs too much                      | They call the `_internal` methods with a fresh cache          |
+
+A new array type represented by an `NDualArray` also needs the block layout functions of `src/nfwd/Nfwd.jl`; the CUDA extension is the example to follow.
+
+To test the methods, load `JET` and run [`TestUtils.test_lifted`](@ref) on `x`, on `(x, x)` and on `(x, x.f)` for each field `f` with storage: a method that drops its cache passes for `x` alone.
+It checks every method of the first table except the last two rows, but neither conflicting seeds nor the optional methods, apart from the cache-free factories.
+Pass `cache_free=false` for a cyclic value, which those factories cannot seed.
+In a custom `randn_tangent_internal`, draw with `randn(rng, T)`, not `randn(rng)` or `rand(rng)`: one `rng` that `test_lifted` passes supports only the first.
+Test differentiation rules with [`TestUtils.test_rule`](@ref).
 
 ## Appendix: Full Implementations
 
@@ -807,4 +840,60 @@ Mooncake.TestUtils.test_data(Random.default_rng(), A(1.0, A(2.0, A(3.0))))
 cyclic_a = A(1.0, A(2.0))
 cyclic_a.a.a = cyclic_a
 Mooncake.TestUtils.test_data(Random.default_rng(), cyclic_a)
+```
+
+### [Forward-mode methods](@id custom-forward-methods)
+
+`A` refers back to itself through `a`, so its V declares that field as `Any`:
+
+```@example custom_tangent_type
+function Mooncake.dual_type(w::Val, ::Type{A{T}}) where {T}
+    Mooncake.tangent_type(A{T}) == Mooncake.NoTangent && return Mooncake.NoDual
+    return Mooncake.MutableDual{@NamedTuple{x::Mooncake.dual_type(w, T), a::Any}}
+end
+
+function Mooncake._lift_internal(x::A{T}, ẋ::TangentForA, cache::IdDict) where {T}
+    Mooncake._check_seed!(cache, x, 0, ẋ)
+    haskey(cache, x) && return cache[x]
+    v = Mooncake.dual_type(Val(1), A{T})()
+    slot = Mooncake.Lifted{A{T},1}(x, v)
+    cache[x] = slot  # before the fields, which may refer back to `x`
+    part(y, ẏ) = Mooncake.tangent(Mooncake._lift_internal(y, ẏ, cache))
+    v.fields = (; x=part(x.x, ẋ.x), a=part(x.a, ẋ.a))
+    return slot
+end
+
+# Naming V in the signature avoids an ambiguity with the method for structs.
+function Mooncake._tangent_internal(
+    slot::Mooncake.Lifted{A{T},N,<:Mooncake.MutableDual}, k::Integer, cache::IdDict
+) where {T,N}
+    x = Mooncake.primal(slot)
+    haskey(cache, x) && return cache[x]
+    t = Mooncake.tangent_type(A{T})()
+    cache[x] = t
+    part(y, v) = Mooncake._tangent_internal(Mooncake.Lifted{typeof(y),N}(y, v), k, cache)
+    fields = Mooncake.tangent(slot).fields
+    t.x = part(x.x, fields.x)
+    t.a = part(x.a, fields.a)
+    return t
+end
+
+function Mooncake.tangent_dim(t::TangentForA, seen::IdDict{Any,Any})
+    haskey(seen, t) && return 0
+    seen[t] = nothing
+    return Mooncake.tangent_dim(t.x, seen) + Mooncake.tangent_dim(t.a, seen)
+end
+```
+
+No forward rule is needed:
+
+```@example custom_tangent_type
+a = A(1.0, A(2.0))
+for x in (a, (a, a), (a, a.a))
+    Mooncake.TestUtils.test_lifted(Random.default_rng(), x)
+end
+Mooncake.TestUtils.test_lifted(Random.default_rng(), cyclic_a; cache_free=false)
+
+cache = Mooncake.prepare_derivative_cache(prod_x, sum_a)
+val, (_, grad) = Mooncake.value_and_gradient!!(cache, prod_x, sum_a)
 ```

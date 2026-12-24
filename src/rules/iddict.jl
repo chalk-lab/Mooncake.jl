@@ -24,10 +24,7 @@ function randn_tangent_internal(rng::AbstractRNG, d::P, dict::MaybeCache) where 
     end
 end
 
-@inline function _lane_tangent(x::Lifted{P,N,<:IdDict}, lane::Integer) where {P<:IdDict,N}
-    return _materialise_lane(x, lane)
-end
-function _materialise_lane(
+function _tangent_internal(
     x::Lifted{P,N,<:IdDict}, lane::Integer, cache::IdDict
 ) where {P<:IdDict,N}
     p = primal(x)
@@ -36,7 +33,7 @@ function _materialise_lane(
     cache[p] = t
     for (k, v) in tangent(x)
         pk = p[k]
-        t[k] = _materialise_lane(Lifted{typeof(pk),N}(pk, v), lane, cache)
+        t[k] = _tangent_internal(Lifted{typeof(pk),N}(pk, v), lane, cache)
     end
     return t
 end
@@ -46,11 +43,11 @@ function tangent_dim(t::IdDict, seen::IdDict{Any,Any})
     seen[t] = nothing
     return sum(v -> tangent_dim(v, seen), values(t); init=0)
 end
-function _basis_seed!!(v::IdDict, slots::NTuple{N,Int}, cursor, dict) where {N}
-    haskey(dict, v) && return dict[v]
+function _basis_lifted_internal!!(v::IdDict, slots::NTuple{N,Int}, cursor, dict) where {N}
+    haskey(dict, v) && return v
     dict[v] = v
     for k in keys(v)
-        v[k] = _basis_seed!!(v[k], slots, cursor, dict)
+        v[k] = _basis_lifted_internal!!(v[k], slots, cursor, dict)
     end
     return v
 end
@@ -174,30 +171,31 @@ for f in (:_zero_dual_internal, :_uninit_dual_internal, :_randn_dual_internal)
         return out
     end
 end
-# A real cache, not NoCache, keeps aliased values shared and terminates cycles.
-for (f, internal) in
-    ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
-    @eval @inline $f(w::Val{N}, x::IdDict) where {N} = $internal(w, x, IdDict{Any,Any}())
-end
-@inline function randn_dual(w::Val{N}, rng::AbstractRNG, x::IdDict) where {N}
-    return _randn_dual_internal(w, rng, x, IdDict{Any,Any}())
-end
-@inline lift(x::IdDict, ẋ::IdDict) = lift(x, ẋ, nothing)
 @inline function _check_seed_size(x::IdDict, ẋ::IdDict)
     length(ẋ) == length(x) && all(k -> haskey(ẋ, k), keys(x)) && return nothing
     throw(DimensionMismatch("an `IdDict` seed must have exactly its primal's keys"))
 end
+# `isequal` on dicts compares mutable tangents by identity and does not terminate on a cycle.
+function _seed_eq(a::IdDict, b::IdDict, seen)
+    (a === b || haskey(seen, (a, b))) && return true
+    seen[(a, b)] = nothing
+    length(a) == length(b) || return false
+    return all(k -> haskey(b, k) && _seed_eq(a[k], b[k], seen), keys(a))
+end
 # Register the shell before recursion to preserve aliases and terminate cycles.
-function lift(x::IdDict{K,V}, ẋ::IdDict, c::Union{Nothing,IdDict}) where {K,V}
+function _lift_internal(x::IdDict{K,V}, ẋ::IdDict, d::IdDict) where {K,V}
     _check_seed_size(x, ẋ)
-    d = c === nothing ? IdDict() : c
-    haskey(d, x) && return d[x]::Lifted{IdDict{K,V},1}
+    if haskey(d, x)
+        lifted, seed = d[x]::Tuple{Lifted{IdDict{K,V},1},IdDict}
+        seed === ẋ || _seed_eq(seed, ẋ, IdDict{Any,Nothing}()) || _throw_conflicting_seeds()
+        return lifted
+    end
     DV = dual_type(Val(1), V)
     out = IdDict{K,DV}()
     lifted = Lifted{IdDict{K,V},1}(x, out)
-    d[x] = lifted
+    d[x] = (lifted, ẋ)  # `_check_seed!` would allocate for every dict, even one reached once
     for (k, v) in x
-        out[k] = tangent(lift(v, ẋ[k], d))
+        out[k] = tangent(_lift_internal(v, ẋ[k], d))
     end
     return lifted
 end
