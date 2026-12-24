@@ -61,10 +61,8 @@ function zero_rdata_from_type(P::Type{<:TWP{F}}) where {F}
 end
 
 # TWP is one number, not two differentiable fields; each lane carries one TWP partial.
-@foldable @inline function dual_type(
-    ::Val{N}, ::Type{TwicePrecision{P}}
-) where {N,P<:IEEEFloat}
-    return NTuple{N,TwicePrecision{P}}
+@foldable @inline function dual_type(::Val{N}, ::Type{P}) where {N,P<:TWP}
+    return isconcretetype(P) ? NTuple{N,P} : Any
 end
 
 for f in (:_zero_dual_internal, :_uninit_dual_internal)
@@ -175,21 +173,12 @@ function rrule!!(::CoDual{typeof(-)}, x::CoDual{P}) where {P<:TWP}
     return zero_fcodual(-(x.x)), negate_twice_precision_pb
 end
 
-# Match Base's promotion without rounding away either TWP component.
-@inline function _twp_promote(x::Lifted{P,N}, y::Lifted{S,N}) where {P,S,N}
-    R = promote_type(P, TWP{S})
-    px, py = convert(R, primal(x)), convert(eltype(R), primal(y))
-    a = Lifted{R,N}(px, map(t -> oftype(px, t), tangent(x)))
-    b = Lifted{typeof(py),N}(py, NDual(py, map(t -> oftype(py, t), tangent(y).partials)))
-    return a, b
-end
 @is_primitive MinimalCtx Tuple{typeof(+),TWP,IEEEFloat}
 function frule!!(
-    f::Lifted{typeof(+),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
+    ::Lifted{typeof(+),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
 ) where {N,P<:TWP,S<:IEEEFloat}
-    P === TWP{S} || return @inline frule!!(f, _twp_promote(x, y)...)
-    y_parts = tangent(y).partials
-    return Lifted{P,N}(primal(x) + primal(y), map(+, tangent(x), y_parts))
+    z = primal(x) + primal(y)
+    return Lifted{typeof(z),N}(z, map(+, tangent(x), tangent(y).partials))
 end
 function rrule!!(
     ::CoDual{typeof(+)}, x::CoDual{P}, y::CoDual{S}
@@ -255,14 +244,15 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(/),TWP,IEEEFloat}
 function frule!!(
-    f::Lifted{typeof(/),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
+    ::Lifted{typeof(/),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{S,N,NDual{S,N}}
 ) where {N,P<:TWP,S<:IEEEFloat}
-    P === TWP{S} || return @inline frule!!(f, _twp_promote(x, y)...)
-    xp, yp = primal(x), primal(y)
+    xp = primal(x)
+    z = xp / primal(y)
+    yp = oftype(z.hi, primal(y)) # `yp^2` rounds, overflows or underflows at a narrower type.
     x_parts = tangent(x)
     y_parts = tangent(y).partials
     dz = ntuple(k -> x_parts[k] / yp - y_parts[k] * xp / yp^2, Val(N))
-    return Lifted{P,N}(xp / yp, dz)
+    return Lifted{typeof(z),N}(z, dz)
 end
 function rrule!!(
     ::CoDual{typeof(/)}, x::CoDual{P}, y::CoDual{S}
@@ -601,6 +591,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:twice_precision})
         push!(
             test_cases, (false, :allocs, (mode=ForwardMode,), f, TwicePrecision(2.0), 4.0f0)
         )
+        push!(test_cases, (false, :none, nothing, f, TwicePrecision(big(2.0)), 4.0))
     end
     @static if VERSION >= v"1.11"
         extra_test_cases = Any[
