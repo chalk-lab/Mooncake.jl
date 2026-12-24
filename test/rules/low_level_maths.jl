@@ -104,6 +104,15 @@
                 ),
             ) === one(T)
 
+            for (a, b, da, db) in ((2, 3, 1, 4), (3, 2, 4, 1), (NaN, 2, 5, 0))
+                _, pb = Mooncake.rrule!!(
+                    zero_fcodual(minmax), zero_fcodual(T(a)), zero_fcodual(T(b))
+                )
+                _, dx, dy = pb((one(T), T(4)))
+                @test dx === T(da)
+                @test dy === T(db)
+            end
+
             @test tangent(Mooncake.frule!!(zero_dual(Base.eps), Dual(one(T), one(T)))) ===
                 zero(T)
             @test tangent(Mooncake.frule!!(zero_dual(nextfloat), Dual(one(T), one(T)))) ===

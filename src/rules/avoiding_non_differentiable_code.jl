@@ -2,10 +2,13 @@
 # because we drop the gradient, because the tangent type of integers is NoTangent.
 # https://github.com/JuliaLang/julia/blob/9f9e989f241fad1ae03c3920c20a93d8017a5b8f/base/pointer.jl#L282
 @is_primitive MinimalCtx Tuple{typeof(Base.:(+)),Ptr,Integer}
+@is_primitive MinimalCtx Tuple{typeof(Base.:(-)),Ptr,Integer}
 @inline function frule!!(
-    ::Lifted{typeof(Base.:(+)),Nw}, x::Lifted{P,Nw,PointerDual{Nw}}, y::Lifted{<:Integer}
+    f::Lifted{<:Union{typeof(+),typeof(-)},Nw},
+    x::Lifted{P,Nw,PointerDual{Nw}},
+    y::Lifted{<:Integer},
 ) where {Nw,P<:Ptr}
-    n = primal(y)
+    op, n = primal(f), primal(y)
     v = tangent(x)
     T = eltype(P)
     # An odd source marks partials laid out like the primal, so a byte offset carries over.
@@ -31,12 +34,17 @@
                 ),
             )
         end
-    lanes = map(d -> d == C_NULL ? d : d + offset, v.lanes)
-    return Lifted{P,Nw}(primal(x) + n, PointerDual(lanes, v))
+    lanes = map(d -> d == C_NULL ? d : op(d, offset), v.lanes)
+    return Lifted{P,Nw}(op(primal(x), n), PointerDual(lanes, v))
 end
 function rrule!!(f::CoDual{typeof(Base.:(+))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
     dx = tangent(x)
     return CoDual(primal(x) + primal(y), dx == C_NULL ? dx : dx + primal(y)),
+    NoPullback(f, x, y)
+end
+function rrule!!(f::CoDual{typeof(Base.:(-))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
+    dx = tangent(x)
+    return CoDual(primal(x) - primal(y), dx == C_NULL ? dx : dx - primal(y)),
     NoPullback(f, x, y)
 end
 
@@ -154,20 +162,15 @@ end
 function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_code})
     _x = Ref(5.0)
     _dx = Ref(4.0)
+    _ptrs = CoDual(
+        bitcast(Ptr{Float64}, pointer_from_objref(_x)),
+        bitcast(Ptr{Float64}, pointer_from_objref(_dx)),
+    )
     test_cases = vcat(
         Any[
             # Rules to avoid pointer type conversions.
-            (
-                true,
-                :stability_and_allocs,
-                (skip_chunked=true,),
-                +,
-                CoDual(
-                    bitcast(Ptr{Float64}, pointer_from_objref(_x)),
-                    bitcast(Ptr{Float64}, pointer_from_objref(_dx)),
-                ),
-                2,
-            ),
+            (true, :stability_and_allocs, (skip_chunked=true,), +, _ptrs, 2),
+            (true, :stability_and_allocs, (skip_chunked=true,), -, _ptrs, 2),
             # Rules for handling Atomic read operations.
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int64}(rand(1:100))),
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int32}(rand(1:100))),

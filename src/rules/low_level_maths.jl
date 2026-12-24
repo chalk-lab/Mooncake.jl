@@ -195,6 +195,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:low_level_maths})
                 (max, P(0.45), P(1.1)),
                 (min, P(1.5), P(0.5)),
                 (min, P(0.45), P(1.1)),
+                (minmax, P(1.5), P(0.5)),
+                (minmax, P(0.45), P(1.1)),
                 (Base.eps, P(5.0)),
                 (nextfloat, P(0.25)),
                 (prevfloat, P(1.1)),

@@ -266,8 +266,10 @@ function misty_closure_getfield_rrule_exception()
     throw(UnhandledLanguageFeatureException(msg))
 end
 
-function rrule!!(::CoDual{typeof(_new_)}, p::CoDual{<:MistyClosure}, x::Vararg{CoDual})
-    misty_closure_getfield_rrule_exception()
+function rrule!!(
+    ::CoDual{typeof(_new_)}, ::CoDual{Type{P}}, x::Vararg{CoDual}
+) where {P<:MistyClosure}
+    misty_closure_new_rrule_exception()
 end
 
 function misty_closure_new_rrule_exception()

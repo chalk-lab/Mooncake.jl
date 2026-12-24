@@ -19,14 +19,9 @@ function zero_tangent_internal(p::Task, dict::MaybeCache)
     end
 end
 
-function randn_tangent_internal(rng::AbstractRNG, p::Task, dict::MaybeCache)
-    if haskey(dict, p)
-        return dict[p]::TaskTangent
-    else
-        t = TaskTangent()
-        dict[p] = t
-        return t
-    end
+# A `TaskTangent` holds no values to randomise.
+function randn_tangent_internal(::AbstractRNG, p::Task, dict::MaybeCache)
+    return zero_tangent_internal(p, dict)
 end
 
 increment_internal!!(::IncCache, t::TaskTangent, s::TaskTangent) = t
@@ -50,27 +45,12 @@ rdata_type(::Type{TaskTangent}) = NoRData
 
 tangent(t::TaskTangent, ::NoRData) = t
 
-@inline function _get_fdata_field(_, t::TaskTangent, f)
-    f === :rngState0 && return NoFData()
-    f === :rngState1 && return NoFData()
-    f === :rngState2 && return NoFData()
-    f === :rngState3 && return NoFData()
-    f === :rngState4 && return NoFData()
-    # All other Task fields are non-differentiable runtime infrastructure.
-    return NoFData()
-end
+# Task fields are non-differentiable: RNG state or runtime infrastructure.
+@inline _get_fdata_field(_, ::TaskTangent, f) = NoFData()
 
 @inline increment_field_rdata!(::TaskTangent, ::NoRData, ::Val) = nothing
 
-function get_tangent_field(t::TaskTangent, f)
-    f === :rngState0 && return NoTangent()
-    f === :rngState1 && return NoTangent()
-    f === :rngState2 && return NoTangent()
-    f === :rngState3 && return NoTangent()
-    f === :rngState4 && return NoTangent()
-    # All other Task fields are non-differentiable runtime infrastructure.
-    return NoTangent()
-end
+get_tangent_field(::TaskTangent, f) = NoTangent()
 
 const TaskDual = Lifted{Task,<:Any,TaskTangent}
 const TaskCoDual = CoDual{Task,TaskTangent}

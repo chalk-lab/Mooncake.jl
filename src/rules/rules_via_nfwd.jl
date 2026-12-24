@@ -165,6 +165,29 @@ for (f, derivatives) in (
     end
 end
 
+# On aarch64, Julia 1.10 and 1.11 call LLVM directly in minmax, bypassing our min/max rules.
+@is_primitive MinimalCtx Tuple{typeof(minmax),P,P} where {P<:IEEEFloat}
+function frule!!(
+    ::Lifted{typeof(minmax),N}, x::Lifted{P,N}, y::Lifted{P,N}
+) where {P<:IEEEFloat,N}
+    # Base reaches the `NDual` `min` and `max`, so NaNs and signed zeros select as the primal.
+    dz = minmax(tangent(x), tangent(y))
+    z = map(d -> d.value, dz)
+    return Lifted{typeof(z),N}(z, dz)
+end
+function rrule!!(::CoDual{typeof(minmax)}, x::CoDual{P}, y::CoDual{P}) where {P<:IEEEFloat}
+    a, b = primal(x), primal(y)
+    # Reuse Nfwd's scalar selectors so ties and signed zeros follow the min/max rules.
+    a_min, a_max = Nfwd._ndual_pick_min(a, b), Nfwd._ndual_pick_max(a, b)
+    function minmax_pb((dmin, dmax))
+        # If only one input is NaN, min and max both return it, so it receives dmin + dmax.
+        da = ifelse(a_min, dmin, zero(P)) + ifelse(a_max, dmax, zero(P))
+        db = ifelse(a_min, zero(P), dmin) + ifelse(a_max, zero(P), dmax)
+        return NoRData(), da, db
+    end
+    return zero_fcodual(minmax(a, b)), minmax_pb
+end
+
 # Integer-power fastmath rules share the same local derivative as scalar `pow_fast`,
 # but only the floating-point base is differentiable.
 @is_primitive MinimalCtx Tuple{
