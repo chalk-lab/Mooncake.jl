@@ -269,7 +269,6 @@ Mooncake._dot_internal(c::Mooncake.MaybeCache, t::TangentNode, s::NoTangent) = 0
                 )
             )
         end
-        c[key] = res
         return res
     end
 end
