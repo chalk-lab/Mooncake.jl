@@ -70,6 +70,17 @@ fcache = MC.prepare_derivative_cache(g, x_eval; config=MC.Config(chunk_size=2))
 val, grad = MC.value_and_gradient!!(fcache, g, x_eval)
 ```
 
+Forward entry points leave arguments that `f` mutates as follows:
+
+| Entry point                                              | Argument state after the call                |
+|----------------------------------------------------------|----------------------------------------------|
+| `value_and_derivative!!`, any form                       | Mutations remain                             |
+| Forward `value_and_gradient!!` or `value_and_jacobian!!` | Inputs are restored; on failure, best-effort |
+
+Each gradient or Jacobian chunk starts from the original argument values, so an in-place `f` does not compound across chunks.
+`f` itself is not restored, and RNGs advance once per chunk, as do `BigInt` and `BigFloat` values that a custom rule mutates.
+Arguments whose `deepcopy` cannot be matched to the original, such as a changed raw pointer, are refused before `f` runs; replacing an immutable component of an argument is unsupported.
+
 Separately, the Hessian path exposed by `prepare_hessian_cache` /
 `value_gradient_and_hessian!!` uses forward-over-reverse AD over a captured gradient
 closure.

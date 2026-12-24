@@ -64,6 +64,24 @@ end
     seeds = map(t -> Mooncake.MistyClosureTangent((t,), nothing), (1.0, 2.0))
     vs = tangent(Mooncake.lift((mc2, mc3), seeds))
     @test map(v -> tangent(v.captures_tangent)[1].partials, vs) == ((1.0,), (2.0,))
+    @testset "prepared lane reuse" begin
+        cache = Mooncake.prepare_derivative_cache(run_misty_closure, mc2, 4.0)
+        ordinary = (mc2, zero_tangent(mc2))
+        seed = Mooncake.zero_lifted(Val(8), mc2)
+        materialised = (mc2, tangent(seed, 1))
+        args = ((run_misty_closure, NoTangent()), (4.0, 1.0))
+        for input in (ordinary, materialised)
+            @test Mooncake.value_and_derivative!!(cache, args[1], input, args[2]) ==
+                (9.0, 1.0)
+        end
+        ordinary_bytes = @allocated Mooncake.value_and_derivative!!(
+            cache, args[1], ordinary, args[2]
+        )
+        @test (@allocated Mooncake.value_and_derivative!!(
+            cache, args[1], materialised, args[2]
+        )) <= ordinary_bytes
+        @test tangent(seed, 1).dual_callable === materialised[2].dual_callable
+    end
     TestUtils.test_rule(
         StableRNG(123),
         mc2,

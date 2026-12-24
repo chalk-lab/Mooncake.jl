@@ -235,6 +235,12 @@ function __create_coduals(args)
     end
 end
 
+# One `zero_tangent` over `(f, x...)`: arguments that share storage share one gradient.
+function _zero_tangents(fx::Tuple)
+    t = zero_tangent(fx)
+    return t isa NoTangent ? map(zero_tangent, fx) : t
+end
+
 """
     value_and_derivative!!(rule, f::Lifted, x::Lifted...)
     value_and_derivative!!(rule, (f, df), (x, dx), ...)
@@ -260,9 +266,26 @@ end
 @inline function value_and_derivative!!(rule::R, fx::Vararg{Tuple{Any,Any},N}) where {R,N}
     input_primals = tuple_map(first, fx)
     input_tangents = tuple_map(last, fx)
-    input_duals = tuple_map(Dual, input_primals, input_tangents)
-    output = __call_rule(rule, input_duals)
-    return primal(output), tangent(output)
+    output = __call_rule(rule, _lift_inputs(input_primals, input_tangents))
+    return primal(output), last(unlift(output))
+end
+
+# One lift cache across the arguments: aliased primals must share one partials buffer, or a
+# mutation is visible through the primal but not through its derivative.
+@inline function _lift_inputs(primals::Tuple, tangents::Tuple)
+    c = IdDict{Any,Any}()
+    return tuple_map((p, t) -> lift(p, t, c), primals, tangents)
+end
+
+@inline function _check_tangent_for_primal(primal, tangent)
+    typeof(tangent) <: tangent_type(typeof(primal)) || throw(
+        ArgumentError(
+            "Tangent types do not match primal types: tangent $(typeof(tangent)) is not a " *
+            "$(tangent_type(typeof(primal))) for primal $(typeof(primal)). " *
+            "Supply an internal tangent (e.g. `Mooncake.zero_tangent(x)`).",
+        ),
+    )
+    return nothing
 end
 
 # Cache types in this file:
@@ -928,7 +951,7 @@ value_and_gradient!!(cache, f, x, y)
     return value, friendly_gradient
 end
 
-struct ForwardCache{R,IT<:Union{Nothing,Tuple},OP,FG,GW,S<:Tuple}
+struct ForwardCache{R,IT<:Union{Nothing,Tuple},OP,FG,GW,S<:Tuple,CR,GS}
     rule::R
     input_tangents::IT
     output_primal::OP
@@ -937,10 +960,15 @@ struct ForwardCache{R,IT<:Union{Nothing,Tuple},OP,FG,GW,S<:Tuple}
     gradient_chunk_size::Int
     gradient_chunk_size_auto::Bool
     input_specs::S
+    # `rule` built at width `gradient_chunk_size`.
+    chunk_rule::CR
+    # `(f slot, argument slots, gradient buffers)` for a sweep over float `Vector`s, else
+    # `nothing`.
+    gradient_seed::GS
 end
 
 @inline _dual_primal_type(::Type) = Any
-@inline _dual_primal_type(::Type{Dual{Y,T}}) where {Y,T} = Y
+@inline _dual_primal_type(::Type{Lifted{Y,N,V}}) where {Y,N,V} = Y
 
 @inline function _forward_cache_output_summary(cache::ForwardCache)
     output_primal = getfield(cache, :output_primal)
@@ -955,7 +983,8 @@ end
     else
         dual_arg_types = Tuple{
             map(
-                spec -> dual_type(typeof(spec).parameters[1]), getfield(cache, :input_specs)
+                spec -> lifted_type(Val(1), typeof(spec).parameters[1]),
+                getfield(cache, :input_specs),
             )...,
         }
         output_type = Core.Compiler.return_type(getfield(cache, :rule), dual_arg_types)
@@ -1037,22 +1066,6 @@ PreparedCacheInputSpec(::Type{T}, s::S) where {T,S} = PreparedCacheInputSpec{T,S
 end
 
 @inline _cache_spec_summary(spec::PreparedCacheInputSpec{T}) where {T} = "$(T) ($(_cache_spec_size_summary(spec)))"
-
-"""
-    NTangent(lanes)
-
-Explicit wrapper for chunked forward-mode tangents at the interface boundary.
-
-Each element of `lanes` must itself be a valid width-1 tangent in the corresponding API
-mode. Mooncake repacks chunked results in another `NTangent`.
-"""
-struct NTangent{L<:Tuple}
-    lanes::L
-end
-
-Base.length(x::NTangent) = length(x.lanes)
-Base.getindex(x::NTangent, i::Int) = x.lanes[i]
-Base.iterate(x::NTangent, st...) = iterate(x.lanes, st...)
 
 const _CHUNK_NFWD_MAX_LANES = 8
 
@@ -1187,350 +1200,6 @@ function tangent_dim(t, ::IdDict{Any,Any})
     )
 end
 
-# fcache gradient bookkeeping
-@noinline function _fcache_gradient_throw_uninit_field_error(::Type{P}, n::Int) where {P}
-    throw(
-        ArgumentError(
-            "Forward-mode gradient seeding encountered an undefined field " *
-            "`$(fieldname(P, n))` in a value of type `$P`, but that field is marked " *
-            "always-initialised. This object is in a partially initialised state that " *
-            "Mooncake cannot seed automatically.",
-        ),
-    )
-end
-
-# Bug fix note: forward-cache gradient seeding must walk the whole input tuple with an
-# identity cache, otherwise aliased mutable subobjects are over-counted and cycles recurse
-# forever.
-@inline _fcache_gradient_input_dof(x) = _fcache_gradient_input_dof(x, IdDict{Any,Any}())
-# Mark mutable/shared nodes as seen before descending so aliasing contributes once and
-# cycles terminate locally instead of recursing forever.
-@inline _fcache_mark_seen!(seen::IdDict{Any,Any}, x) = (seen[x] = nothing)
-@inline _fcache_gradient_input_dof(::NoTangent, _seen::IdDict{Any,Any}) = 0
-@inline _fcache_gradient_input_dof(x::Complex{<:IEEEFloat}, _seen::IdDict{Any,Any}) = 2
-@inline function _fcache_gradient_input_dof(
-    x::AbstractArray{<:Complex{<:IEEEFloat}}, seen::IdDict{Any,Any}
-)
-    haskey(seen, x) && return 0
-    _fcache_mark_seen!(seen, x)
-    if x isa _BuiltinArrays
-        total = 0
-        for i in eachindex(x)
-            isassigned(x, i) && (total += 2)
-        end
-        return total
-    end
-    return 2 * length(x)
-end
-@inline function _fcache_gradient_input_dof(x::AbstractArray, seen::IdDict{Any,Any})
-    if _is_ieee_or_bfloat(eltype(x))
-        haskey(seen, x) && return 0
-        _fcache_mark_seen!(seen, x)
-        if x isa _BuiltinArrays
-            total = 0
-            for i in eachindex(x)
-                isassigned(x, i) && (total += 1)
-            end
-            return total
-        end
-        return length(x)
-    end
-    tangent_type(typeof(x)) == NoTangent && return 0
-    haskey(seen, x) && return 0
-    _fcache_mark_seen!(seen, x)
-    total = 0
-    if x isa _BuiltinArrays
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            total += _fcache_gradient_input_dof(x[i], seen)
-        end
-    else
-        for xi in x
-            total += _fcache_gradient_input_dof(xi, seen)
-        end
-    end
-    return total
-end
-@inline function _fcache_gradient_input_dof(x::Tuple, seen::IdDict{Any,Any})
-    total = 0
-    for xi in x
-        total += _fcache_gradient_input_dof(xi, seen)
-    end
-    return total
-end
-@inline function _fcache_gradient_input_dof(x::NamedTuple, seen::IdDict{Any,Any})
-    total = 0
-    for xi in values(x)
-        total += _fcache_gradient_input_dof(xi, seen)
-    end
-    return total
-end
-@inline function _fcache_gradient_input_dof(x::P, seen::IdDict{Any,Any}) where {P}
-    _is_ieee_or_bfloat(P) && return 1
-    tangent_type(P) == NoTangent && return 0
-    if x isa AbstractArray || Base.ismutabletype(P)
-        haskey(seen, x) && return 0
-        _fcache_mark_seen!(seen, x)
-    end
-    total = 0
-    inits = always_initialised(P)
-    for n in 1:fieldcount(P)
-        if isdefined(x, n)
-            total += _fcache_gradient_input_dof(getfield(x, n), seen)
-        elseif inits[n]
-            _fcache_gradient_throw_uninit_field_error(P, n)
-        end
-    end
-    return total
-end
-
-# fcache gradient seeding
-@inline _fcache_gradient_seed_tangent(x, slot::Int) = _fcache_gradient_seed_tangent(
-    x, slot, Ref(0), IdDict{Any,Any}()
-)
-@inline _fcache_gradient_seed_tangent(::NoTangent, _slot::Int, _cursor, _dict) = NoTangent()
-@inline function _fcache_gradient_seed_tangent(
-    ::NoTangent, _slot::Int, _cursor::Base.RefValue{Int}, _dict::IdDict{Any,Any}
-)
-    return NoTangent()
-end
-@inline function _fcache_gradient_seed_tangent(
-    x::Complex{T}, slot::Int, cursor::Base.RefValue{Int}, _dict::IdDict{Any,Any}
-) where {T<:IEEEFloat}
-    cursor[] += 1
-    real_part = cursor[] == slot ? one(T) : zero(T)
-    cursor[] += 1
-    imag_part = cursor[] == slot ? one(T) : zero(T)
-    return complex(real_part, imag_part)
-end
-
-function _fcache_gradient_seed_tangent(
-    x::AbstractArray{Complex{T}},
-    slot::Int,
-    cursor::Base.RefValue{Int},
-    dict::IdDict{Any,Any},
-) where {T<:IEEEFloat}
-    existing = get(dict, x, nothing)
-    !isnothing(existing) && return existing
-    dx = zero_tangent(x)
-    dict[x] = dx
-    @inbounds for I in eachindex(x)
-        cursor[] += 1
-        real_part = cursor[] == slot ? one(T) : zero(T)
-        cursor[] += 1
-        imag_part = cursor[] == slot ? one(T) : zero(T)
-        dx[I] = complex(real_part, imag_part)
-    end
-    return dx
-end
-
-function _fcache_gradient_seed_tangent(
-    x::AbstractArray, slot::Int, cursor::Base.RefValue{Int}, dict::IdDict{Any,Any}
-)
-    is_float = _is_ieee_or_bfloat(eltype(x))
-    !is_float && tangent_type(typeof(x)) == NoTangent && return NoTangent()
-    existing = get(dict, x, nothing)
-    !isnothing(existing) && return existing
-    dx = zero_tangent(x)
-    dict[x] = dx
-    if is_float
-        @inbounds for I in eachindex(x)
-            cursor[] += 1
-            dx[I] = cursor[] == slot ? one(eltype(x)) : zero(eltype(x))
-        end
-    else
-        for I in eachindex(x)
-            dx[I] = _fcache_gradient_seed_tangent(x[I], slot, cursor, dict)
-        end
-    end
-    return dx
-end
-
-@inline function _fcache_gradient_seed_tangent(
-    x::P, slot::Int, cursor::Base.RefValue{Int}, dict::IdDict{Any,Any}
-) where {P<:Tuple}
-    tangent_type(P) == NoTangent && return NoTangent()
-    fields = ntuple(
-        n -> _fcache_gradient_seed_tangent(x[n], slot, cursor, dict), Val(fieldcount(P))
-    )
-    return build_tangent(P, fields...)
-end
-
-@inline function _fcache_gradient_seed_tangent(
-    x::P, slot::Int, cursor::Base.RefValue{Int}, dict::IdDict{Any,Any}
-) where {P<:NamedTuple}
-    tangent_type(P) == NoTangent && return NoTangent()
-    fields = ntuple(
-        n -> _fcache_gradient_seed_tangent(x[n], slot, cursor, dict), Val(fieldcount(P))
-    )
-    return build_tangent(P, fields...)
-end
-
-function _fcache_gradient_seed_tangent(
-    x::P, slot::Int, cursor::Base.RefValue{Int}, dict::IdDict{Any,Any}
-) where {P}
-    if _is_ieee_or_bfloat(P)
-        cursor[] += 1
-        return cursor[] == slot ? one(x) : zero(x)
-    end
-    tangent_type(P) == NoTangent && return NoTangent()
-    if x isa AbstractArray || Base.ismutabletype(P)
-        existing = get(dict, x, nothing)
-        !isnothing(existing) && return existing
-        tx = zero_tangent(x)
-        dict[x] = tx
-        if tx isa MutableTangent
-            inits = always_initialised(P)
-            for n in 1:fieldcount(P)
-                if isdefined(x, n)
-                    set_tangent_field!(
-                        tx,
-                        n,
-                        _fcache_gradient_seed_tangent(getfield(x, n), slot, cursor, dict),
-                    )
-                elseif inits[n]
-                    _fcache_gradient_throw_uninit_field_error(P, n)
-                end
-            end
-        end
-        return tx
-    end
-
-    inits = always_initialised(P)
-    fields = ntuple(Val(fieldcount(P))) do n
-        if isdefined(x, n)
-            return _fcache_gradient_seed_tangent(getfield(x, n), slot, cursor, dict)
-        elseif inits[n]
-            _fcache_gradient_throw_uninit_field_error(P, n)
-        else
-            return PossiblyUninitTangent{tangent_type(fieldtype(P, n))}()
-        end
-    end
-    return build_tangent(P, fields...)
-end
-
-# fcache derivative helpers
-@generated function _fcache_derivative_ntangent_lane_count(ts::T) where {T<:Tuple}
-    lane_count = nothing
-    for entry in T.parameters
-        entry <: NTangent || continue
-        current_lanes = fieldcount(entry.parameters[1])
-        if isnothing(lane_count)
-            lane_count = current_lanes
-        elseif lane_count != current_lanes
-            return quote
-                throw(
-                    ArgumentError(
-                        "All NTangent inputs must have the same number of lanes; " *
-                        "found both $(lane_count) and $(current_lanes).",
-                    ),
-                )
-            end
-        end
-    end
-
-    # Bug fix note: make chunk-size resolution purely type-driven so lane count stays
-    # constant-propagated through tuple-interface forward mode.
-    return isnothing(lane_count) ? :(nothing) : :(Val{$lane_count}())
-end
-
-# fcache forward architecture:
-#
-#   derivative machinery:
-#     _fcache_derivative_chunked!! is the batched forward extension point.
-#     The generic backend is _fcache_derivative_chunked_loop!!, which evaluates one
-#     width-1 lane at a time through the cached frule and repacks the results as
-#     `NTangent`.
-#
-#   gradient machinery:
-#     _fcache_gradient_chunked!! seeds standard-basis `NTangent`s, calls
-#     _fcache_derivative_chunked!! repeatedly, and accumulates the returned lane
-#     contributions into gradient storage.
-#     The scalar gradient fast path bypasses that generic chunked gradient assembly
-#     path.
-#
-# fcache derivative chunk execution
-@noinline function _fcache_derivative_chunked_loop!!(
-    cache::ForwardCache, ::Val{N}, x_dx::Vararg{Tuple,M}; friendly_tangents::Bool
-) where {N,M}
-    return _fcache_derivative_chunked_loop!!(cache, Val(N), Val(friendly_tangents), x_dx...)
-end
-
-@noinline function _fcache_derivative_chunked_loop!!(
-    cache::ForwardCache, ::Val{N}, ::Val{friendly_tangents}, x_dx::Vararg{Tuple,M}
-) where {N,friendly_tangents,M}
-    # Canonical fallback backend for batched forward mode: evaluate one width-1 lane at a
-    # time through the cached `frule!!` (aka ir-based forward) rule, then repack the
-    # outputs into `NTangent`.
-    input_primals = map(first, x_dx)
-    input_tangents = map(last, x_dx)
-    function compute_lane_output(::Val{lane}) where {lane}
-        lane_tangents = tuple_map(t -> t isa NTangent ? t[lane] : t, input_tangents)
-        return if friendly_tangents
-            native_tangents = tuple_map(
-                primal_to_tangent!!, cache.input_tangents, lane_tangents
-            )
-            cache.rule(tuple_map(Dual, input_primals, native_tangents)...)
-        else
-            lane_duals = tuple_map(Dual, input_primals, lane_tangents)
-            error_if_incorrect_dual_types(lane_duals...)
-            cache.rule(lane_duals...)
-        end
-    end
-
-    first_output = compute_lane_output(Val(1))
-    y = primal(first_output)
-    first_tangent = if friendly_tangents
-        tangent_to_primal_internal!!(
-            _copy_output(y),
-            tangent(first_output),
-            isbitstype(typeof(y)) ? NoCache() : IdDict{Any,Any}(),
-        )
-    else
-        # Bug fix note: chunked forward can return `NoTangent()` lanes for
-        # nondifferentiable outputs, and the generic `_copy` fallback does not
-        # support `NoTangent`.
-        first_output_tangent = tangent(first_output)
-        if first_output_tangent isa NoTangent
-            first_output_tangent
-        else
-            _copy(first_output_tangent)
-        end
-    end
-
-    # Bug fix note: keep the lane count in dispatch so chunked tuple evaluation does not
-    # depend on `Val` internals, which broke ordinary interface calls during refactoring.
-    rest_tangents = ntuple(
-        n -> begin
-            lane_output = compute_lane_output(Val(n + 1))
-            return if friendly_tangents
-                tangent_to_primal_internal!!(
-                    _copy_output(y),
-                    tangent(lane_output),
-                    isbitstype(typeof(y)) ? NoCache() : IdDict{Any,Any}(),
-                )
-            else
-                lane_output_tangent = tangent(lane_output)
-                if lane_output_tangent isa NoTangent
-                    lane_output_tangent
-                else
-                    _copy(lane_output_tangent)
-                end
-            end
-        end,
-        Val(N - 1),
-    )
-
-    return y, NTangent((first_tangent, rest_tangents...))
-end
-
-@noinline function _fcache_derivative_chunked!!(
-    cache::ForwardCache, ::Val{N}, x_dx::Vararg{Tuple,M}; friendly_tangents::Bool=false
-) where {N,M}
-    N < 1 && throw(ArgumentError("NTangent inputs must contain at least one lane."))
-    return _fcache_derivative_chunked_loop!!(cache, Val(N), x_dx...; friendly_tangents)
-end
-
 """
     prepare_derivative_cache(fx...; config=Mooncake.Config())
 
@@ -1559,12 +1228,23 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
             PreparedCacheInputSpec(typeof(x), ())
         end
     end
-    gradient_chunk_size = let total_dof = _fcache_gradient_input_dof(fx)
+    # Count without refusing shared headers, which `value_and_derivative!!` accepts.
+    gradient_chunk_size = let total_dof = tangent_dim(zero_tangent(fx), IdDict{Any,Any}())
         if gradient_chunk_size_auto
             min(total_dof, _CHUNK_NFWD_MAX_LANES)
         else
             min(total_dof, requested_chunk_size)
         end
+    end
+    chunk_rule = if gradient_chunk_size > 1
+        build_frule(
+            fx...;
+            chunk_size=gradient_chunk_size,
+            config.debug_mode,
+            config.silence_debug_messages,
+        )
+    else
+        rule
     end
     output_primal = nothing
     if config.friendly_tangents
@@ -1579,6 +1259,8 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
             gradient_chunk_size,
             gradient_chunk_size_auto,
             input_specs,
+            chunk_rule,
+            _flat_gradient_seed(fx, Val(gradient_chunk_size)),
         )
     end
     return ForwardCache(
@@ -1590,31 +1272,48 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
         gradient_chunk_size,
         gradient_chunk_size_auto,
         input_specs,
+        chunk_rule,
+        _flat_gradient_seed(fx, Val(gradient_chunk_size)),
     )
 end
 
-#
-# `value_and_gradient!!` generic `_fcache_derivative_chunked!!` path
-#
+function _flat_gradient_seed((f, args...)::Tuple, ::Val{W}) where {W}
+    (W == 0 || tangent_type(typeof(f)) !== NoTangent) && return nothing
+    (isempty(args) || !(args[1] isa Vector{<:IEEEFloat})) && return nothing
+    all(a -> typeof(a) == typeof(args[1]), args) || return nothing
+    seeds = map(a -> zero_lifted(Val(W), similar(a)), args)
+    # The sweep seeds partials blocks; a non-concrete eltype stores elements separately.
+    tangent(first(seeds)) isa NDualArray || return nothing
+    return (zero_lifted(Val(W), f), seeds, map(similar, args))
+end
+
+@inline function _fcache_friendly_gradient(cache::ForwardCache, y, native_gradients, fx)
+    isnothing(cache.input_tangents) && return y, native_gradients
+    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, fx)
+    return y,
+    tangent_to_primal_internal!!(
+        friendly_gradients,
+        native_gradients,
+        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
+    )
+end
+
 """
     value_and_gradient!!(cache::ForwardCache, f, x...)
 
-Compute the value and gradient of a scalar-returning function using the generic
-`_fcache_derivative_chunked!!` path: seed standard-basis `NTangent`s,
-call the batched forward interface, then accumulate the lane contributions into gradient
-storage. Specialized backends behind `_fcache_derivative_chunked!!` may
-pack/unpack those `NTangent`s into a different representation (for example NDual lanes),
-but this generic path is expressed at the
-`NTangent` boundary.
+Compute the value and gradient of a scalar-returning function by forward mode, one
+standard-basis direction per degree of freedom of `(f, x...)`, evaluated in chunks of the
+cache's chunk width.
 
 This overload exists so callers can prepare a forward cache once, then use it either for
-directional derivatives via [`value_and_derivative!!`](@ref) or full gradients via chunked
-forward mode.
+directional derivatives via [`value_and_derivative!!`](@ref) or full gradients.
 """
-function _fcache_gradient_chunked!!(cache::ForwardCache, input_primals::Tuple)
+function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where {F,N}
+    input_primals = (f, x...)
+    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     native_gradients = let workspace = cache.gradient_workspace[]
         if isnothing(workspace)
-            workspace = tuple_map(zero_tangent, input_primals)
+            workspace = _zero_tangents(input_primals)
             cache.gradient_workspace[] = workspace
             workspace
         else
@@ -1623,177 +1322,303 @@ function _fcache_gradient_chunked!!(cache::ForwardCache, input_primals::Tuple)
             zeroed
         end
     end
-    total_dof = _fcache_gradient_input_dof(input_primals)
-
-    if total_dof == 0
-        output = cache.rule(tuple_map(Dual, input_primals, native_gradients)...)
-        y = primal(output)
-        y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
-        if isnothing(cache.input_tangents)
-            return y, native_gradients
+    total_dim = tangent_dim(input_primals)
+    # An in-place `f` must not compound across chunks or leak to the caller.
+    snapshot = _snapshot(x)
+    y, native_gradients = try
+        if total_dim == 0
+            output = __call_rule(cache.rule, _lift_inputs(input_primals, native_gradients))
+            primal(output), native_gradients
+        else
+            W = Val(getfield(cache, :gradient_chunk_size))
+            _gradient_sweep!!(
+                cache, W, input_primals, native_gradients, total_dim, snapshot
+            )
         end
-        friendly_gradients = _copy_to_output!!(cache.friendly_gradients, input_primals)
-        return y,
-        tangent_to_primal_internal!!(
-            friendly_gradients,
-            native_gradients,
-            isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-        )
+    catch
+        # `f`'s exception takes precedence over a failure to restore after it.
+        try
+            _restore_input!(x, snapshot)
+        catch
+        end
+        rethrow()
     end
-
-    chunk_size = cache.gradient_chunk_size
-    first_chunk_width = min(chunk_size, total_dof)
-    # Build one chunk of standard-basis directions, then transpose from lane-major
-    # storage to the input-major `NTangent` tuple expected by `_fcache_derivative_chunked!!`.
-    first_lane_tangents = ntuple(
-        lane -> _fcache_gradient_seed_tangent(input_primals, lane), first_chunk_width
-    )
-    first_input_tangents = ntuple(
-        i -> NTangent(ntuple(lane -> first_lane_tangents[lane][i], first_chunk_width)),
-        Val(fieldcount(typeof(input_primals))),
-    )
-    # `value_and_gradient!!` is a client of the batched forward interface: it seeds
-    # standard-basis chunk tangents, calls `_fcache_derivative_chunked!!`, and
-    # accumulates the resulting lane contributions into gradient storage.
-    y, first_chunk_dy = _fcache_derivative_chunked!!(
-        cache,
-        Val(first_chunk_width),
-        map(tuple, input_primals, first_input_tangents)...;
-        friendly_tangents=false,
-    )
+    _restore_input!(x, snapshot)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
-    # A scalar output turns each derivative lane into one coefficient for the corresponding
-    # seeded basis direction, so accumulate `coeff * lane_tangent` into the full gradient.
-    for lane in 1:first_chunk_width
-        coeff = Float64(first_chunk_dy[lane])
-        native_gradients = tuple_map(
-            (g, dx) -> begin
-                lane_tangent = dx[lane]
-                lane_tangent isa NoTangent && return g
-                return increment!!(g, _scale(coeff, lane_tangent))
-            end,
-            native_gradients,
-            first_input_tangents,
-        )
-    end
+    return _fcache_friendly_gradient(cache, y, native_gradients, input_primals)
+end
 
-    for start_slot in (1 + chunk_size):chunk_size:total_dof
-        chunk_width = min(chunk_size, total_dof - start_slot + 1)
-        # Same seed/transposition step for the remaining basis-direction chunks.
-        lane_tangents = ntuple(
-            lane -> _fcache_gradient_seed_tangent(input_primals, start_slot + lane - 1),
-            chunk_width,
+function _gradient_sweep!!(
+    cache, ::Val{W}, input_primals::P, native_gradients, total_dim, snapshot
+) where {W,P}
+    local y
+    for start in 1:W:total_dim
+        start == 1 || _restore_input!(Base.tail(input_primals), snapshot)
+        slots = ntuple(k -> start + k - 1, Val(W))
+        # Keep lane seeds separate: the rule may write into its slots' partials.
+        lanes = map(slots) do slot
+            last(unlift(basis_lifted!!(zero_lifted(Val(1), input_primals), (slot,))))
+        end
+        # One joint seed lets basis directions reach aliased captures.
+        vs = tangent(basis_lifted!!(zero_lifted(Val(W), input_primals), slots))
+        lifted = ntuple(
+            i -> Lifted{fieldtype(P, i),W}(input_primals[i], vs[i]), Val(fieldcount(P))
         )
-        input_tangents = ntuple(
-            i -> NTangent(ntuple(lane -> lane_tangents[lane][i], chunk_width)),
-            Val(fieldcount(typeof(input_primals))),
+        output = __call_rule(cache.chunk_rule, lifted)
+        if start == 1
+            y = primal(output)
+            y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
+        end
+        for k in 1:W
+            slots[k] <= total_dim || break
+            coeff = Float64(tangent(output, k))
+            native_gradients = increment!!(native_gradients, _scale(coeff, lanes[k]))
+        end
+    end
+    return y, native_gradients
+end
+
+# A `deepcopy` of `x`, and a map from each copied object back to its original.
+function _snapshot(x)
+    copies = IdDict{Any,Any}()
+    snapshot = Base.deepcopy_internal(x, copies)::typeof(x)
+    originals = IdDict{Any,Any}(c => o for (o, c) in copies)
+    _snapshot_originals!(originals, x, snapshot, IdDict{Any,Nothing}(), copies)
+    return snapshot, originals
+end
+
+# Preserve container storage layouts and validate each snapshot object's original identity.
+function _snapshot_originals!(originals, dst::P, src::P, seen, copies) where {P}
+    dst isa Ptr &&
+        dst !== src &&
+        throw(
+            ArgumentError(
+                "Forward-mode `value_and_gradient!!` cannot restore a changed raw pointer of type $P. " *
+                "Use reverse mode or `value_and_derivative!!` for these inputs.",
+            ),
         )
-        _, chunk_dy = _fcache_derivative_chunked!!(
-            cache,
-            Val(chunk_width),
-            map(tuple, input_primals, input_tangents)...;
-            friendly_tangents=false,
+    if ismutable(dst) || (isbitstype(P) && dst !== src)
+        (
+            dst === src ||
+            dst isa Union{AbstractRNG,BigInt,BigFloat} ||
+            get(copies, dst, nothing) === src
+        ) && get!(originals, src, dst)
+        (!isbitstype(P) && get(originals, src, nothing) === dst) || throw(
+            ArgumentError(
+                "Forward-mode `value_and_gradient!!` cannot restore this custom deepcopy " *
+                "layout for $P. Use reverse mode or `value_and_derivative!!` for these inputs.",
+            ),
         )
-        for lane in 1:chunk_width
-            coeff = Float64(chunk_dy[lane])
-            native_gradients = tuple_map(
-                (g, dx) -> begin
-                    lane_tangent = dx[lane]
-                    lane_tangent isa NoTangent && return g
-                    return increment!!(g, _scale(coeff, lane_tangent))
-                end,
-                native_gradients,
-                input_tangents,
+        haskey(seen, dst) && return nothing
+        seen[dst] = nothing
+    end
+    (isbitstype(P) || dst === src || dst isa Union{AbstractRNG,BigInt,BigFloat}) &&
+        return nothing
+    if dst isa Union{Dict,IdDict}
+        # Preserve Dict tangent slot order and IdDict hash table layout;
+        # `deepcopy` rebuilds dictionary storage.
+        for n in 1:nfields(dst)
+            original = getfield(dst, n)
+            copied = Base.deepcopy_internal(original, copies)
+            setfield!(src, n, copied)
+            if copied isa _BuiltinArrays && !isbitstype(eltype(copied))
+                # Deleted immutable entries must retain their original mutable children.
+                for i in eachindex(copied)
+                    isassigned(copied, i) || continue
+                    entry = copied[i]
+                    (isbits(entry) || ismutable(entry)) ||
+                        get!(originals, entry, original[i])
+                end
+            end
+        end
+    end
+    if dst isa DenseArray && isbitstype(eltype(P))
+        return nothing
+    elseif dst isa _BuiltinArrays
+        for i in eachindex(src)
+            isassigned(src, i) &&
+                _snapshot_originals!(originals, dst[i], src[i], seen, copies)
+        end
+    else
+        for n in 1:nfields(dst)
+            isdefined(src, n) && _snapshot_originals!(
+                originals, getfield(dst, n), getfield(src, n), seen, copies
             )
         end
     end
-
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, input_primals)
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-    )
+    return nothing
 end
 
-#
-# `value_and_gradient!!` fast paths
-#
-# ForwardCache path overview:
-# - derivative machinery:
-#   `value_and_derivative!!`, `_fcache_derivative_chunked!!`.
-# - gradient machinery:
-#   `value_and_gradient!!`, `_fcache_gradient_chunked!!`.
-#
-# Gradient dispatch summary for `value_and_gradient!!(cache, f, x...)`:
-# - `x::IEEEFloat`: scalar width-1 path
-# - otherwise: generic vararg path, which seeds standard-basis `NTangent` chunks and
-#   repeatedly calls `_fcache_derivative_chunked!!`
+@static if VERSION >= v"1.11.0-rc4"
+    function _snapshot_originals!(
+        originals, dst::P, src::P, seen, copies
+    ) where {P<:MemoryRef}
+        return _snapshot_originals!(originals, dst.mem, src.mem, seen, copies)
+    end
+    function _restore_input!(dst::P, src::P, seen, originals) where {P<:MemoryRef}
+        dst.mem === originals[src.mem] &&
+        Core.memoryrefoffset(dst) == Core.memoryrefoffset(src) ||
+            _throw_unrestorable_input(dst)
+        return _restore_input!(dst.mem, src.mem, seen, originals)
+    end
+end
 
-# Scalar `value_and_gradient!!` fast path: this is a width-1 forward evaluation through
-# `cache.rule`. The win here is avoiding the generic `_fcache_derivative_chunked!!`
-# path's chunk seeding and lane accumulation.
+# Undo a mutating `f` from a snapshot taken before it ran. Mutable objects are restored in
+# place and rebound to their slots, so identities and aliases survive; an RNG stays advanced,
+# so each chunk draws afresh.
+function _restore_input!(dst, (src, originals))
+    _restore_input!(dst, src, IdDict{Any,Nothing}(), originals)
+    return nothing
+end
+function _restore_input!(
+    ::P, ::P, seen, originals
+) where {P<:Union{AbstractRNG,BigInt,BigFloat}}
+    nothing
+end
+function _restore_input!(dst::P, src::P, seen, originals) where {P}
+    (isbitstype(P) || dst === src) && return nothing
+    if ismutable(dst)
+        haskey(seen, dst) && return nothing
+        seen[dst] = nothing
+    end
+    dst isa Vector && resize!(dst, length(src))
+    # `DenseArray` covers GPU arrays, whose fields are device handles rather than values.
+    if dst isa DenseArray && isbitstype(eltype(P))
+        copyto!(dst, src)
+    elseif dst isa _BuiltinArrays
+        for i in eachindex(src)
+            if !isassigned(src, i)
+                Base._unsetindex!(dst, i)
+                continue
+            end
+            current = get(originals, src[i], isassigned(dst, i) ? dst[i] : nothing)
+            dst[i] = _restored(current, src[i], seen, originals)
+        end
+    else
+        for n in 1:nfields(dst)
+            isdefined(src, n) || continue
+            current = isdefined(dst, n) ? getfield(dst, n) : nothing
+            v = _restored(current, getfield(src, n), seen, originals)
+            v === current && continue
+            ismutable(dst) || _throw_unrestorable_input(dst)
+            setfield!(dst, n, v)
+        end
+    end
+    return nothing
+end
+
+# The value a slot held before `f` ran: a mutable object's original, restored in place, else
+# the snapshot's value. An immutable component cannot be rebound, so `f` must not replace it.
+function _restored(current, src, seen, originals)
+    isbits(src) && return src
+    if ismutable(src)
+        original = originals[src]
+        _restore_input!(original, src, seen, originals)
+        return original
+    end
+    typeof(current) === typeof(src) || _throw_unrestorable_input(src)
+    _restore_input!(current, src, seen, originals)
+    return current
+end
+
+@noinline _throw_unrestorable_input(x) = throw(
+    ArgumentError(
+        "`f` replaced an immutable component of type $(typeof(x)), so the forward gradient " *
+        "cannot restore that argument between chunks. Mutate its mutable parts in place.",
+    ),
+)
+
+# Scalar `value_and_gradient!!` fast path: a single width-1 forward evaluation. A
+# differentiable `f` carries degrees of freedom of its own, so it takes the generic path.
 @inline function value_and_gradient!!(
     cache::ForwardCache, f::F, x::T
 ) where {F,T<:IEEEFloat}
+    tangent_type(F) === NoTangent || return invoke(
+        value_and_gradient!!, Tuple{ForwardCache,Any,Vararg{Any}}, cache, f, x
+    )
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, x))
-    output = cache.rule(Dual(f, NoTangent()), Dual(x, one(x)))
+    output = __call_rule(cache.rule, (lift(f, NoTangent()), lift(x, one(x))))
     y = primal(output)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
-    native_gradients = (NoTangent(), tangent(output))
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
+    return _fcache_friendly_gradient(cache, y, (NoTangent(), last(unlift(output))), (f, x))
+end
+
+# Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned seeds without
+# allocating. Each chunk copies `x` into them, so an in-place `f` never reaches the caller.
+function value_and_gradient!!(
+    cache::ForwardCache, f::F, x1::Vector{T}, x_rest::Vararg{Vector{T},M}
+) where {F,T<:IEEEFloat,M}
+    xs = (x1, x_rest...)
+    seed = getfield(cache, :gradient_seed)
+    generic = Tuple{ForwardCache,Any,Vararg{Any}}
+    seed isa Tuple || return invoke(value_and_gradient!!, generic, cache, f, xs...)
+    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, xs...))
+    f_seed, arg_seeds, grad_bufs = seed
+    f_slot = typeof(f_seed)(f, tangent(f_seed))
+    W = _lifted_width(f_seed)
+    total_dim = sum(length, xs)
+    local y
+    for start in 1:W:total_dim
+        offset = 0
+        for i in 1:(M + 1)
+            nda = tangent(arg_seeds[i])
+            # A rule that resized a seed left its partials block out of step with `x`. The
+            # generic path cannot infer `y`; asserting its type keeps the return unboxed.
+            if length(nda.primal) != length(xs[i])
+                rt = Core.Compiler.return_type(
+                    getfield(cache, :chunk_rule),
+                    Tuple{typeof(f_slot),map(typeof, arg_seeds)...},
+                )
+                y, g = invoke(value_and_gradient!!, generic, cache, f, xs...)
+                return y::_dual_primal_type(rt), g
+            end
+            copyto!(nda.primal, xs[i])
+            block = Nfwd._block_storage(getfield(nda, :partials_block))
+            fill!(block, zero(T))
+            for k in 1:W
+                elem = start + k - 1 - offset
+                1 <= elem <= length(xs[i]) &&
+                    (block[Nfwd._lane_index(nda, elem, k)] = one(T))
+            end
+            offset += length(xs[i])
+        end
+        output = __call_rule(getfield(cache, :chunk_rule), (f_slot, arg_seeds...))
+        y = primal(output)
+        y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
+        offset = 0
+        for i in 1:(M + 1)
+            for k in 1:W
+                elem = start + k - 1 - offset
+                1 <= elem <= length(xs[i]) && (grad_bufs[i][elem] = tangent(output, k))
+            end
+            offset += length(xs[i])
+        end
     end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, x))
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
+    return _fcache_friendly_gradient(cache, y, (NoTangent(), grad_bufs...), (f, xs...))
+end
+
+"""
+    value_and_derivative!!(cache::ForwardCache, f::Lifted, x::Vararg{Lifted,N})
+
+Returns a `Lifted` containing the result of applying forward-mode AD to compute the
+(Fréchet) derivative of `primal(f)` at the primal values in `x` in the direction of the
+tangent values in `f` and `x`. The slots must all have chunk width 1 or the cache's chunk
+width; for other widths, build a rule with `build_frule(f, x...; chunk_size)` and use the
+rule-taking form.
+"""
+function value_and_derivative!!(cache::ForwardCache, fx::Vararg{Lifted,N}) where {N}
+    _validate_prepared_cache_inputs(getfield(cache, :input_specs), map(primal, fx))
+    widths = map(_lifted_width, fx)
+    all(==(1), widths) && return __call_rule(cache.rule, fx)
+    W = getfield(cache, :gradient_chunk_size)
+    all(==(W), widths) || throw(
+        ArgumentError(
+            "`Lifted` inputs have chunk widths $widths, but this cache's rules have chunk " *
+            "widths 1 and $W. Use `build_frule(f, x...; chunk_size)` and the " *
+            "rule-taking `value_and_derivative!!(rule, f, x...)` for other widths.",
+        ),
     )
-end
-
-function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where {F,N}
-    input_primals = (f, x...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
-    return _fcache_gradient_chunked!!(cache, input_primals)
-end
-
-"""
-    value_and_derivative!!(cache::ForwardCache, f::Dual, x::Vararg{Dual,N})
-
-Returns a `Dual` containing the result of applying forward-mode AD to compute the (Fréchet)
-derivative of `primal(f)` at the primal values in `x` in the direction of the tangent values
-in `f` and `x`.
-"""
-# Derivative dispatch summary for `value_and_derivative!!(cache, ...)`:
-# - `value_and_derivative!!(cache, duals...)`: native/internal tangent interface;
-#   calls the cached `frule` directly
-# - `value_and_derivative!!(cache, (f, df), (x, dx), ...)`: tuple interface
-# - tuple inputs whose tangents are `NTangent`s use the chunked forward path:
-#   `_fcache_derivative_chunked!!(cache, Val(N), ...)`, where `N` is the
-#   lane count
-# - tuple inputs whose tangents are ordinary width-1 tangents are first wrapped into
-#   `Dual(primal, tangent)` values, then passed to the cached `frule`
-function value_and_derivative!!(cache::ForwardCache, fx::Vararg{Dual,N}) where {N}
-    input_primals = map(primal, fx)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
-    if any(x -> tangent(x) isa NTangent, fx)
-        # Bug fix note: routing chunked `Dual(...)` inputs through the tuple path hit a
-        # Julia 1.10 compiler/codegen crash, so chunked inputs currently stay tuple-only.
-        throw(
-            ArgumentError(
-                "NTangent inputs are currently supported via the tuple interface " *
-                "only. Use `value_and_derivative!!(cache, (f, df), (x, dx), ...)`.",
-            ),
-        )
-    end
-    # TODO: check Dual coherence here like we do below?
-    return __call_rule(cache.rule, fx)
+    return __call_rule(cache.chunk_rule, fx)
 end
 
 """
@@ -1801,7 +1626,7 @@ end
 
 Returns a tuple `(y, dy)` containing the result of applying forward-mode AD to compute the (Fréchet) derivative of `primal(f)` at the primal values in `x` in the direction of the tangent values contained in `df` and `dx`.
 
-Tuples are used as inputs and outputs instead of `Dual` numbers to accommodate the case where internal Mooncake tangent types do not coincide with tangents provided by the user (in which case we translate between "friendly tangents" and internal tangents using cache storage).
+Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate the case where internal Mooncake tangent types do not coincide with tangents provided by the user (in which case we translate between "friendly tangents" and internal tangents using cache storage).
 
 !!! info
     `cache` must be the output of [`prepare_derivative_cache`](@ref), and (fields of) `f` and `x` must be of the same size and shape as those used to construct the `cache`. This is to ensure that the gradient can be written to the memory allocated when the `cache` was built.
@@ -1814,32 +1639,15 @@ Tuples are used as inputs and outputs instead of `Dual` numbers to accommodate t
 ) where {R,IT<:Tuple,OP,FG,GW,S,M}
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
-    input_friendly_tangents = tuple_map(last, fx)
-    N_val = _fcache_derivative_ntangent_lane_count(input_friendly_tangents)
-    !isnothing(N_val) && return _fcache_derivative_chunked!!(
-        cache,
-        N_val,
-        map(tuple, input_primals, input_friendly_tangents)...;
-        friendly_tangents=true,
-    )
-
     input_tangents = tuple_map(
-        primal_to_tangent!!, cache.input_tangents, input_friendly_tangents
+        primal_to_tangent!!, cache.input_tangents, tuple_map(last, fx)
     )
-    N_val = _fcache_derivative_ntangent_lane_count(input_tangents)
-    !isnothing(N_val) && return _fcache_derivative_chunked!!(
-        cache,
-        N_val,
-        map(tuple, input_primals, input_tangents)...;
-        friendly_tangents=true,
-    )
-
-    output = __call_rule(cache.rule, tuple_map(Dual, input_primals, input_tangents))
+    output = __call_rule(cache.rule, _lift_inputs(input_primals, input_tangents))
     output_primal = primal(output)
     output_friendly_tangent = tangent_to_friendly!!(
         friendly_tangent_cache(output_primal),
         output_primal,
-        tangent(output),
+        last(unlift(output)),
         _friendly_cache((output_primal,)),
     )
     return output_primal, output_friendly_tangent
@@ -1851,18 +1659,9 @@ end
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     input_tangents = tuple_map(last, fx)
-    N_val = _fcache_derivative_ntangent_lane_count(input_tangents)
-    !isnothing(N_val) && return _fcache_derivative_chunked!!(
-        cache,
-        N_val,
-        map(tuple, input_primals, input_tangents)...;
-        friendly_tangents=false,
-    )
-
-    input_duals = tuple_map(Dual, input_primals, input_tangents)
-    error_if_incorrect_dual_types(input_duals...)
-    output = __call_rule(cache.rule, input_duals)
-    return primal(output), tangent(output)
+    tuple_map(_check_tangent_for_primal, input_primals, input_tangents)
+    output = __call_rule(cache.rule, _lift_inputs(input_primals, input_tangents))
+    return primal(output), last(unlift(output))
 end
 
 # `fwd_cache` is the derivative cache for `grad_f`. For non-primitive `f`, the compiled
@@ -1973,7 +1772,7 @@ true
     # `f` returns an `IEEEFloat` and supplies the tangent buffers and `output_spec` below.
     grad_cache = prepare_gradient_cache(f, x...; config)
 
-    # `DerivedFoRRule` wraps a pre-built `Dual(rule, rule_tangent)` so forward AD reuses
+    # `DerivedFoRRule` wraps a pre-built `Lifted` rule slot so forward AD reuses
     # the rule's forward-mode-compiled dual callables; letting `zero_tangent` re-derive
     # them leaks reverse-mode primitives (e.g. inlined `IdDict()`) into the forward IR.
     # `DerivedFoRRule{Nothing}` instead means `f` is itself a reverse-mode primitive: no
@@ -2045,8 +1844,8 @@ function _make_hessian_buffers(::Type{T}, xs::Tuple) where {T}
     H_blocks = ntuple(
         k -> ntuple(j -> fill!(similar(xs[k], ns[k], ns[j]), zero(T)), nargs), nargs
     )
-    grads = tuple_map(zero_tangent, xs)
-    vs = tuple_map(zero_tangent, xs)
+    grads = zero_tangent(xs)
+    vs = zero_tangent(xs)
     return (; H_blocks, grads, vs)
 end
 
@@ -2280,49 +2079,36 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
-    chunk_size = min(cache.gradient_chunk_size, total_dof)
-    dz = zero_tangent(f)
-    y, chunk_dy = value_and_derivative!!(
-        cache,
-        (f, dz),
-        (x, NTangent(ntuple(lane -> _fcache_gradient_seed_tangent(x, lane), chunk_size))),
-    )
-    Ty = _validate_jacobian_output(y, eltype(x))
-    J = zeros(Ty, length(y), total_dof)
-    if chunk_dy isa NTangent
-        @inbounds for lane in 1:length(chunk_dy)
-            J[:, lane] .= chunk_dy[lane]
-        end
-    else
-        @inbounds J[:, 1] .= chunk_dy
+    x0 = copy(x)
+    try
+        return _jacobian_sweep(cache, Val(getfield(cache, :gradient_chunk_size)), f, x, x0)
+    finally
+        copyto!(x, x0)
     end
-    for start_col in (chunk_size + 1):chunk_size:total_dof
-        _, chunk_dy = value_and_derivative!!(
-            cache,
-            (f, dz),
-            (
-                x,
-                NTangent(
-                    ntuple(
-                        lane -> let slot = start_col + lane - 1
-                            if slot <= total_dof
-                                _fcache_gradient_seed_tangent(x, slot)
-                            else
-                                zero_tangent(x)
-                            end
-                        end, chunk_size
-                    ),
-                ),
-            ),
-        )
-        if chunk_dy isa NTangent
-            @inbounds for lane in 1:length(chunk_dy)
-                col = start_col + lane - 1
-                col <= total_dof || break
-                J[:, col] .= chunk_dy[lane]
-            end
-        else
-            @inbounds J[:, start_col] .= chunk_dy
+end
+
+function _jacobian_sweep(cache, ::Val{W}, f::F, x, x0) where {W,F}
+    local y, J
+    n = length(x0)
+    for start in 1:W:n
+        # Each chunk starts from the original `x`, so an in-place `f` does not compound.
+        start == 1 || copyto!(x, x0)
+        cols = ntuple(k -> start + k - 1, Val(W))
+        # One lift over `(f, x)` lets x's basis directions reach aliased captures in `f`.
+        vs = tangent(zero_lifted(Val(W), (f, x)))
+        x_seed = basis_lifted!!(Lifted{typeof(x),W}(x, vs[2]), cols)
+        output = __call_rule(cache.chunk_rule, (Lifted{F,W}(f, vs[1]), x_seed))
+        if start == 1
+            y = primal(output)
+            Ty = _validate_jacobian_output(y, eltype(x))
+            # Restoring `x` must not overwrite a value that shares its storage.
+            Base.mightalias(y, x) && (y = copy(y))
+            J = zeros(Ty, length(y), n)
+        end
+        for k in 1:W
+            cols[k] <= n || break
+            dy = _arrayify_lane(primal(output), tangent(output), k, Val(:read))
+            copyto!(J, (cols[k] - 1) * length(y) + 1, dy, 1, length(y))
         end
     end
     return y, J
@@ -2530,7 +2316,7 @@ end
     return value, grads, H_blocks
 end
 
-# IT=Nothing specialisation: disambiguates against the Dual-vararg and Tuple-vararg
+# IT=Nothing specialisation: disambiguates against the Lifted-vararg and Tuple-vararg
 # zero-arg overloads (Aqua detects the ambiguity without this more-specific method).
 function value_and_derivative!!(
     cache::ForwardCache{R,Nothing,OP,FG,GW,S}
