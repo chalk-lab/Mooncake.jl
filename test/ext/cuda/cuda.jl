@@ -168,6 +168,43 @@ end
             @test_throws "conflicting tangents" Mooncake.value_and_derivative!!(
                 cache, (g2, Mooncake.NoTangent()), (x, dx1), (x, dx2)
             )
+            @test_throws DimensionMismatch Mooncake.lift((x, x), (dx1, CuArray([1.0])))
+
+            y = reshape(x, 2, 1)
+            @test_throws "conflicting tangents" Mooncake.lift(
+                (x, y), (dx1, reshape(dx2, 2, 1))
+            )
+            @test_throws "different headers" Mooncake.tangent_dim((x, y))
+            part = view(x, 1:1)
+            sums(a, b) = sum(a) * sum(b)
+            cache = Mooncake.prepare_derivative_cache(sums, x, part)
+            @test_throws "different headers" Mooncake.value_and_gradient!!(
+                cache, sums, x, part
+            )
+            reads_both = z -> sum(z .* x) * sum(part)
+            cache = Mooncake.prepare_derivative_cache(reads_both, dx1)
+            _, (_, dz) = Mooncake.value_and_gradient!!(cache, reads_both, dx1)
+            @test Array(dz) == [1.0, 2.0]
+            @test_throws "different headers" Mooncake.value_and_gradient!!(
+                cache, reads_both, x
+            )
+            scaled = z -> z .* sum(y)
+            cache = Mooncake.prepare_derivative_cache(scaled, x)
+            _, jac = Mooncake.value_and_jacobian!!(cache, scaled, x)
+            @test Array(jac) == [4.0 1.0; 2.0 5.0]
+            double_first(a, b) = (a .*= 2; sum(b))
+            _, dz = Mooncake.value_and_derivative!!(
+                Mooncake.build_frule(double_first, x, y),
+                (double_first, Mooncake.NoTangent()),
+                (x, dx1),
+                (y, reshape(copy(dx1), 2, 1)),
+            )
+            @test dz == 2.0
+            b, c = CuArray(CUDA.CUDACore.BFloat16[1, 2]), CuArray([1.0 + 2.0im])
+            for z in ((x, y), (b, reshape(b, 2, 1)), (c, reinterpret(Float64, c)))
+                lane = Mooncake.tangent(Mooncake.randn_lifted(Val(2), StableRNG(1), z), 2)
+                @test reinterpret(eltype(z[2]), lane[1]) == vec(lane[2])
+            end
         end
 
         @testset "$f ($T, distribution=$distribution) restores arrays but not the RNG" for (

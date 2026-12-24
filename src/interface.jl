@@ -973,7 +973,8 @@ them (complex values count real then imaginary). An object reached twice counts 
 Throws an `ArgumentError` if `x` reaches one storage through two headers that both carry a
 derivative: a `reshape` or `vec`, an `Array` beside its own `Memory`, or a 1.11 `Memory`
 slice. Headers that carry none, such as empty arrays or `Any` arrays holding only integers,
-may share storage with each other and with a header that does.
+may share storage with each other and with a header that does. `CuArray`s that overlap only
+in part count separately.
 """
 function tangent_dim(x)
     _shares_headers(x) && _throw_shared_headers()
@@ -1135,6 +1136,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             zeroed
         end
     end
+    _shares_headers(f, x) && _throw_shared_headers()
     total_dim = tangent_dim(input_primals)
     saved = deep_copyto!!(IdDict{Any,Any}(), x)
     W = max(getfield(cache, :gradient_chunk_size), 1)

@@ -305,24 +305,60 @@ end
 const _CuDualArray = Union{CuMaybeComplexArray,CuBFloatArray}
 # On the device: the generic method compares element by element.
 function Mooncake._seeds_agree(o::Int, a::_CuDualArray, n::Int, b::_CuDualArray, _)
-    return o == n && size(a) == size(b) && all(isequal.(a, b) .| (a .== b))
+    o == n && sizeof(a) == sizeof(b) || return false
+    x, y = map(z -> reinterpret(real(eltype(z)), vec(z)), (a, b))
+    return all(isequal.(x, y) .| (x .== y))
 end
+# Holds the `RefCounted`, not an address, so reused memory never matches.
+_cu_window(x) = isempty(x) ? x : (x.data.rc, x.offset, sizeof(x), real(eltype(x)))
+# Limit: a write, or a Jacobian whose `f` captures an overlapping array, misses the overlap.
+function _cu_shared_dual(build::F, w::Val{N}, x::A, d) where {F,N,A<:_CuDualArray}
+    V = dual_type(w, A)
+    haskey(d, x) && return d[x]::V
+    window = _cu_window(x)
+    tracking = haskey(d, Val(:visit_storage))
+    v = if !haskey(d, window)
+        d[window] = x
+        haskey(d, Val(:in_args)) && !isempty(x) && _refuse_partial_overlap!(d, x)
+        build()
+    elseif tracking
+        tracker = d[Val(:visit_storage)]::Mooncake.StorageTracker
+        tracker.owners[x] = d[window]
+        push!(tracker.later, x)
+        build()
+    else
+        _over_block(V, x, d[d[window]])
+    end
+    d[x] = v
+    return v::V
+end
+# The arguments' spans are sorted and disjoint, so only the neighbours of `x` can overlap it.
+function _refuse_partial_overlap!(d, x)
+    lo, hi = x.offset, x.offset + sizeof(x)
+    S = Vector{Tuple{Int,Int}}
+    spans = get!(S, d, (x.data.rc, Val(:arg_spans)))::S
+    i = searchsortedfirst(spans, (lo, hi))
+    if (i > 1 && spans[i - 1][2] > lo) || (i <= length(spans) && spans[i][1] < hi)
+        Mooncake._throw_shared_headers()
+    end
+    d[Val(:in_args)]::Bool && insert!(spans, i, (lo, hi))
+    return nothing
+end
+function _over_block(::Type{V}, x, v::NDualArray{<:Any,N}) where {V,N}
+    block = reinterpret(eltype(x), vec(getfield(v, :partials_block)))
+    return V(x, reshape(block, size(x)..., N))
+end
+_over_block(::Type, x::CuBFloatArray, v::CuArray) = reshape(v, size(x))
 for (factory, internal) in
     ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
-    @eval function Mooncake.$internal(w::Val{N}, x::_CuDualArray, d::MaybeCache) where {N}
-        haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-        v = Mooncake.$factory(w, x)
-        d[x] = v
-        return v
+    @eval function Mooncake.$internal(w::Val, x::_CuDualArray, d::MaybeCache)
+        return _cu_shared_dual(() -> Mooncake.$factory(w, x), w, x, d)
     end
 end
 function Mooncake._randn_dual_internal(
-    w::Val{N}, rng::Random.AbstractRNG, x::_CuDualArray, d::MaybeCache
-) where {N}
-    haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-    v = Mooncake.randn_dual(w, rng, x)
-    d[x] = v
-    return v
+    w::Val, rng::Random.AbstractRNG, x::_CuDualArray, d::MaybeCache
+)
+    return _cu_shared_dual(() -> Mooncake.randn_dual(w, rng, x), w, x, d)
 end
 @foldable @inline function dual_type(::Val{N}, ::Type{CuPtr{T}}) where {N,T}
     return tangent_type(T) === NoTangent ? NoDual : NTuple{N,CuPtr{T}}
@@ -340,15 +376,18 @@ end
 @inline function Mooncake._lift_internal(x::CuPtr{T}, ẋ::CuPtr{T}, _) where {T}
     return Mooncake.Lifted{CuPtr{T},1}(x, (ẋ,))
 end
-# Arguments that repeat one array must share its partials block.
+function _seed_dual(x::A, ẋ) where {A<:CuMaybeComplexArray}
+    NDualArray{eltype(A),1,ndims(A),A}(x, (ẋ,))
+end
+_seed_dual(::CuBFloatArray, ẋ) = map(tuple, ẋ)
 @inline function Mooncake._lift_internal(
     x::A, ẋ::A, c::Union{Nothing,IdDict}
-) where {A<:CuMaybeComplexArray}
-    V = NDualArray{eltype(A),1,ndims(A),A}
-    c === nothing && return Mooncake.Lifted{A,1}(x, V(x, (ẋ,)))
-    Mooncake._check_seed!(c, x, 0, ẋ)
-    v = get!(() -> V(x, (ẋ,)), c, x)
-    return Mooncake.Lifted{A,1}(x, v::V)
+) where {A<:_CuDualArray}
+    Mooncake._check_seed_size(x, ẋ)
+    c === nothing && return Lifted{A,1}(x, _seed_dual(x, ẋ))
+    v = _cu_shared_dual(() -> _seed_dual(x, ẋ), Val(1), x, c)
+    Mooncake._check_seed!(c, _cu_window(x), 0, ẋ)
+    return Lifted{A,1}(x, v)
 end
 @inline function Mooncake._lift_internal(x::A, ::A, _) where {A<:CuDataRef}
     return Mooncake.Lifted{A,1}(x, NoDual())
@@ -5886,17 +5925,6 @@ Mooncake.uninit_dual(w::Val, x::CuBFloatArray) = Mooncake.zero_dual(w, x)
 function Mooncake.randn_dual(w::Val{N}, rng::AbstractRNG, x::CuBFloatArray) where {N}
     lanes = ntuple(_ -> randn_tangent_internal(rng, x, IdDict()), Val(N))
     return _wrap_v_lanes(x, lanes)
-end
-function Mooncake._lift_internal(
-    x::A, dx::A, c::Union{Nothing,IdDict}
-) where {A<:CuBFloatArray}
-    Mooncake._check_seed_size(x, dx)
-    c === nothing && return Lifted{A,1}(x, map(tuple, dx))
-    Mooncake._check_seed!(c, x, 0, dx)
-    v = get!(c, x) do
-        map(tuple, dx)
-    end
-    return Lifted{A,1}(x, v)
 end
 function arrayify(x::Lifted{<:CuBFloatArray,N}) where {N}
     p = primal(x)
