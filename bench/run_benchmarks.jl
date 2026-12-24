@@ -23,6 +23,8 @@ using Mooncake:
     Lifted,
     lift,
     CoDual,
+    ForwardMode,
+    ReverseMode,
     hand_written_rule_test_cases,
     derived_rule_test_cases,
     TestUtils,
@@ -229,19 +231,23 @@ function benchmark_rules!!(
             )
 
             # Benchmark AD via Mooncake.
-            @info "Mooncake (Forward)"
-            rule = Mooncake.build_frule(args...)
-            duals = map(x -> x isa CoDual ? lift(x.x, x.dx) : zero_lifted(Val(1), x), args)
-            to_benchmark(rule, copy_coduals(duals...)...)
-            include_other_frameworks && GC.gc(true)
-            suite["mooncake_fwd"] = Chairmarks.benchmark(
-                () -> (rule, duals),
-                ((rule, duals),) -> (rule, copy_coduals(duals...)),
-                a -> to_benchmark(a[1], a[2]...),
-                _ -> GC.gc(false);
-                evals=1,
-                seconds=seconds,
-            )
+            if ranges[n] === nothing || get(ranges[n], :mode, nothing) !== ReverseMode
+                @info "Mooncake (Forward)"
+                rule = Mooncake.build_frule(args...)
+                duals = map(
+                    x -> x isa CoDual ? lift(x.x, x.dx) : zero_lifted(Val(1), x), args
+                )
+                to_benchmark(rule, copy_coduals(duals...)...)
+                include_other_frameworks && GC.gc(true)
+                suite["mooncake_fwd"] = Chairmarks.benchmark(
+                    () -> (rule, duals),
+                    ((rule, duals),) -> (rule, copy_coduals(duals...)),
+                    a -> to_benchmark(a[1], a[2]...),
+                    _ -> GC.gc(false);
+                    evals=1,
+                    seconds=seconds,
+                )
+            end
 
             if include_other_frameworks
                 if should_run_benchmark(Val(:zygote), args...)
@@ -314,7 +320,8 @@ function combine_results(result, tag, _range, default_range)
     d = result[2]
     primal_time = median(d["primal"]).time
     mooncake_time = median(d["mooncake"]).time
-    mooncake_fwd_time = median(d["mooncake_fwd"]).time
+    mooncake_fwd_time =
+        in("mooncake_fwd", keys(d)) ? median(d["mooncake_fwd"]).time : missing
     zygote_time = in("zygote", keys(d)) ? median(d["zygote"]).time : missing
     rd_time = in("rd", keys(d)) ? median(d["rd"]).time : missing
     ez_time = in("enzyme", keys(d)) ? median(d["enzyme"]).time : missing
@@ -332,7 +339,7 @@ function combine_results(result, tag, _range, default_range)
         ReverseDiff=rd_time / primal_time,
         enzyme_time=ez_time,
         Enzyme=ez_time / primal_time,
-        range=_range === nothing ? default_range : _range,
+        range=_range === nothing ? default_range : merge(default_range, _range),
     )
 end
 
@@ -350,6 +357,14 @@ function benchmark_hand_written_rrules!!(rng_ctor)
         :new,
     ]) do s
         test_cases, memory = hand_written_rule_test_cases(rng_ctor, Val(s))
+        # The checked ratio times reverse mode, which these rows do not support or test.
+        skip = map(test_cases) do (_, _, opts)
+            opts !== nothing &&
+                (haskey(opts, :throws) || get(opts, :mode, nothing) === ForwardMode)
+        end
+        fs = unique(x[4] for x in test_cases[skip])
+        any(skip) && @info "$s: skipped $(sum(skip)) forward-only or throwing rows" fs
+        test_cases = test_cases[.!skip]
         ranges = map(x -> x[3], test_cases)
         tags = fill(nothing, length(test_cases))
         return map(x -> x[4:end], test_cases), memory, ranges, tags
