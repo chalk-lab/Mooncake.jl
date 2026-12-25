@@ -5,6 +5,9 @@ Consequently, the versions of Julia which are officially supported by `Mooncake.
 
 We may also run CI against a prerelease of the next Julia minor version to find compatibility problems before release. These lanes are preparatory: a Julia version becomes officially supported only when its stable release is available.
 
+Compat admits Julia 1.14 prereleases. We run `basic` and `rules/misc` as non-blocking CI
+jobs on the latest 1.14 prerelease, with the same checks as on supported versions.
+
 The LTS is 1.10 and the latest stable release is 1.13, at the time of writing. With the release of 1.13, we
 1. run required CI on 1.10 and stable 1.13, including extension and integration tests,
 1. cease to run CI or guarantee bug fixes for 1.12,

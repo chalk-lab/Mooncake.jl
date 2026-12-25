@@ -19,6 +19,18 @@
             Val((:foo, :libfoo))
         @test_throws ErrorException Mooncake.__extract_foreigncall_name(:(sin(1.0)))
 
+        if isdefined(Base.Libc.Libdl, :LazyLibrary)
+            bundled = Base.Libc.Libdl.dlpath(BLAS.libblastrampoline)
+            lib = Base.Libc.Libdl.LazyLibrary(bundled)
+            @test Mooncake.__extract_foreigncall_name((:foo, lib)) ===
+                Val((:foo, Symbol(basename(bundled))))
+            # A library outside Julia keeps its path: the name also loads it.
+            outside = cp(bundled, joinpath(mktempdir(), basename(bundled)))
+            lib = Base.Libc.Libdl.LazyLibrary(outside)
+            @test Mooncake.__extract_foreigncall_name((:foo, lib)) ===
+                Val((:foo, Symbol(Base.Libc.Libdl.dlpath(lib))))
+        end
+
         foreigncall = Expr(
             :foreigncall,
             :(:jl_array_isassigned),
@@ -34,6 +46,25 @@
         call = Mooncake.foreigncall_to_call(foreigncall, sp_map)
         @test Meta.isexpr(call, :call)
         @test call.args[1] == Mooncake._foreigncall_
+    end
+    @testset "foreignglobal_to_call" begin
+        f() = cglobal(:jl_n_threads)
+        ir, _ = Mooncake.lookup_ir(CC.NativeInterpreter(), Tuple{typeof(f)})
+        call = first(stmt(Mooncake.normalise!(ir, Symbol[]).stmts))
+        @test Meta.isexpr(call, :call)
+        @test call.args[1] === Mooncake.IntrinsicsWrappers.__cglobal
+        @test call.args[1](call.args[2]) === f()
+    end
+    @testset "static_parameter_to_value" begin
+        for (typ, val) in ((Core.Const(:value), :value), (Type{Float64}, Float64))
+            state = if applicable(CC.VarState, typ, false)
+                CC.VarState(typ, false)
+            else
+                CC.VarState(typ, typemin(Int), false)
+            end
+            @test Mooncake.static_parameter_to_value(Expr(:static_parameter, 1), [state]) ==
+                Expr(:call, identity, QuoteNode(val))
+        end
     end
     @testset "fix_up_invoke_inference!" begin
         if VERSION >= v"1.11" # Base.method_instance does not exist on 1.10.

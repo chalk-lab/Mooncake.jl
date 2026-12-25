@@ -918,7 +918,13 @@ If the signature has a custom rule ([`Mooncake.is_primitive`](@ref) returns `tru
 uses that rule. Otherwise it looks up the primal IR and differentiates it.
 
 [`lookup_ir`](@ref Mooncake.lookup_ir) calls `Core.Compiler.typeinf_ircode` on a method
-instance, which is a lower-level version of `Base.code_ircode`.
+instance, which is a lower-level version of `Base.code_ircode`. On Julia 1.14, optimised IR
+can access globals through `Core.BindingPartition`s; `lookup_ir` rewrites these back into the
+`GlobalRef`-based forms produced by earlier Julia versions.
+
+Julia 1.14 also ties the inference stack to the interpreter type. `MooncakeInterpreter`
+therefore infers primitive calls itself instead of delegating to `NativeInterpreter`.
+It still prevents inlining and constant folding so the AD transform can apply custom rules.
 
 The transform works on `Core.Compiler.IRCode`, not the `CodeInfo` shown by `@code_typed`.
 [`normalise!`](@ref Mooncake.normalise!) rewrites some `IRCode` expressions into forms that are

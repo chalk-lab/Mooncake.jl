@@ -21,6 +21,11 @@ function Mooncake.rrule!!(::CoDual{typeof(fake_grad_955)}, x::CoDual, y::CoDual)
     return CoDual(x.x, y.dx), fake_grad_955_pullback
 end
 
+# The callee operand can be a GlobalRef or BindingPartition. Check the invoked method.
+function invoked_function(inst)
+    CC.singleton_type(Mooncake.get_mi(inst.args[1]).specTypes.parameters[1])
+end
+
 @testset "abstract_interpretation" begin
     # Check that inlining doesn't / does happen as expected.
     @testset "MooncakeInterpreter" begin
@@ -34,13 +39,13 @@ end
             # Pre-condition: must inline away under usual compilation.
             usual_ir = Base.code_ircode_by_type(sig)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(usual_ir.stmts))
-            @assert stmt(usual_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :sin)
+            @assert invoked_function(stmt(usual_ir.stmts)[invoke_line]) === sin
 
             # Should continue to inline away under AD compilation.
             interp = Mooncake.MooncakeInterpreter(DefaultCtx, ReverseMode)
             ad_ir = Base.code_ircode_by_type(sig; interp)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(ad_ir.stmts))
-            @test stmt(ad_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :sin)
+            @test invoked_function(stmt(ad_ir.stmts)[invoke_line]) === sin
         end
         @testset "primitive is no longer inlined away" begin
 
@@ -51,13 +56,13 @@ end
             # Pre-condition: must inline away under usual compilation.
             usual_ir = Base.code_ircode_by_type(sig)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(usual_ir.stmts))
-            @assert stmt(usual_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :sin)
+            @assert invoked_function(stmt(usual_ir.stmts)[invoke_line]) === sin
 
             # Should not inline away under AD compilation.
             interp = Mooncake.MooncakeInterpreter(DefaultCtx, ReverseMode)
             ad_ir = Base.code_ircode_by_type(sig; interp)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(ad_ir.stmts))
-            @test stmt(ad_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :a_primitive)
+            @test invoked_function(stmt(ad_ir.stmts)[invoke_line]) === a_primitive
         end
         @testset "deep primitive is not inlined away" begin
 
@@ -70,13 +75,13 @@ end
             # Pre-condition: both functions should be inlined away under usual conditions.
             usual_ir = Base.code_ircode_by_type(sig)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(usual_ir.stmts))
-            @assert stmt(usual_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :sin)
+            @assert invoked_function(stmt(usual_ir.stmts)[invoke_line]) === sin
 
             # Should not inline away under AD compilation.
             interp = Mooncake.MooncakeInterpreter(DefaultCtx, ReverseMode)
             ad_ir = Base.code_ircode_by_type(sig; interp)[1][1]
             invoke_line = findfirst(x -> Meta.isexpr(x, :invoke), stmt(ad_ir.stmts))
-            @test stmt(ad_ir.stmts)[invoke_line].args[2] == GlobalRef(Main, :a_primitive)
+            @test invoked_function(stmt(ad_ir.stmts)[invoke_line]) === a_primitive
         end
         @testset "no inline away union splitting" begin
 
@@ -95,14 +100,14 @@ end
             # Pre-condition: a invoke sites inline away to reveal calls to `sin`.
             usual_ir = Base.code_ircode_by_type(sig)[1][1]
             for line in findall(x -> Meta.isexpr(x, :invoke), stmt(usual_ir.stmts))
-                @assert stmt(usual_ir.stmts)[line].args[2] == GlobalRef(Main, :sin)
+                @assert invoked_function(stmt(usual_ir.stmts)[line]) === sin
             end
 
             # Should not inline away under AD compilation.
             interp = Mooncake.MooncakeInterpreter(DefaultCtx, ReverseMode)
             ad_ir = Base.code_ircode_by_type(sig; interp)[1][1]
             for line in findall(x -> Meta.isexpr(x, :invoke), stmt(ad_ir.stmts))
-                @test stmt(ad_ir.stmts)[line].args[2] != GlobalRef(Main, :sin)
+                @test invoked_function(stmt(ad_ir.stmts)[line]) !== sin
             end
         end
 
@@ -145,5 +150,24 @@ end
         val, grad = Mooncake.value_and_gradient!!(cache, f, x)
         @test val ≈ sin(x[1]) + x[2]^2
         @test grad[2] ≈ [cos(x[1]), 2x[2]]
+
+        config = Mooncake.Config(; enable_nfwd=false)
+        Mooncake.prepare_derivative_cache(f, x; config)
+        interps = values(Mooncake.GLOBAL_INTERPRETERS)
+        @static if isdefined(CC, :InferenceCache)
+            @test all(i -> !isempty(i.inf_cache.index), interps)
+        end
+        Mooncake.empty_mooncake_caches!()
+        for i in interps
+            @test isempty(i.oc_cache) && isempty(i.code_cache.dict) && isempty(i.inf_cache)
+            @static if isdefined(CC, :InferenceCache)
+                @test isempty(i.inf_cache.index)
+            end
+        end
+        fcache = Mooncake.prepare_derivative_cache(f, x; config)
+        _, deriv = Mooncake.value_and_derivative!!(
+            fcache, (f, NoTangent()), (x, [3.0, -2.0])
+        )
+        @test deriv ≈ 3cos(x[1]) - 4x[2]
     end
 end

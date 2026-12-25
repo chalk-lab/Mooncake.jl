@@ -319,7 +319,8 @@ function rrule!!(::CoDual{typeof(deepcopy)}, x::CoDual)
     return y, deepcopy_pb!!
 end
 
-@zero_derivative MinimalCtx Tuple{typeof(fieldoffset),DataType,Integer}
+# `Type`, not `DataType`: from Julia 1.14 a type argument's `Type{T}` is not a `DataType`.
+@zero_derivative MinimalCtx Tuple{typeof(fieldoffset),Type,Integer}
 @zero_derivative MinimalCtx Tuple{Type{UnionAll},TypeVar,Any}
 @zero_derivative MinimalCtx Tuple{Type{UnionAll},TypeVar,Type}
 @zero_derivative MinimalCtx Tuple{typeof(hash),Vararg}
