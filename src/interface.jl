@@ -144,8 +144,9 @@ recommend using `value_and_gradient!!` where possible.
 should use the same instance of `rule` each time.
 
 *Note:* Arguments that share storage, such as `X` in `value_and_pullback!!(rule, 1.0, dot,
-X, X)`, share one gradient, which each position reports. On Julia 1.10 a `reshape` of an
-argument is the exception: it gets a gradient of its own.
+X, X)`, share one gradient, which each position reports. Exceptions, which get gradients
+of their own: a `reshape` of an `Array` on Julia 1.10, and `CuArray`s that overlap only in
+part.
 
 *Note:* This method of `value_and_pullback!!` has to first build zero tangents for all its
 arguments. This may cause some additional allocations. If this is a problem in your
@@ -694,7 +695,7 @@ will return both to their original state as part of the process of computing the
     `cache` must be the output of [`prepare_pullback_cache`](@ref), and (fields of) `f` and
     `x` must be of the same size and shape as those used to construct the `cache`. This is
     to ensure that the gradient can be written to the memory allocated when the `cache` was
-    built.
+    built. Storage within and among them must also be shared as it was then.
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable
@@ -791,7 +792,7 @@ will return both to their original state as part of the process of computing the
     `cache` must be the output of [`prepare_gradient_cache`](@ref), and (fields of) `f` and
     `x` must be of the same size and shape as those used to construct the `cache`. This is
     to ensure that the gradient can be written to the memory allocated when the `cache` was
-    built.
+    built. Storage within and among them must also be shared as it was then.
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable

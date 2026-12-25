@@ -675,19 +675,26 @@ function zero_tangent_internal(
     x::Union{CuMaybeComplexArray,CuBFloatArray}, dict::MaybeCache
 )
     haskey(dict, x) && return dict[x]::tangent_type(typeof(x))
-    t = zero(x)
-    dict[x] = t
-    return t
+    # Arrays over one device window share a tangent; partly overlapping ones do not.
+    window = _cu_window(x)
+    t = haskey(dict, window) ? derive(eltype(x), dict[window], size(x), 0) : zero(x)
+    dict[window] = dict[x] = t
+    return t::typeof(x)
 end
 function randn_tangent_internal(
     rng::AbstractRNG, x::Union{CuMaybeComplexArray,CuBFloatArray}, dict::MaybeCache
 )
-    haskey(dict, x) && return dict[x]::tangent_type(typeof(x))
-    # Use `similar` to match the memory kind of `x` (DeviceMemory, UnifiedMemory, or
-    # HostMemory), then populate from a CPU-side randn so we don't need a GPU RNG.
-    t = copyto!(similar(x), randn(rng, eltype(x), size(x)))
-    dict[x] = t
-    return t
+    # Populate from a CPU-side randn so we don't need a GPU RNG.
+    return copyto!(zero_tangent_internal(x, dict), randn(rng, eltype(x), size(x)))
+end
+# Forward calls (`!exact`) build tangents of their own for inputs that hold a `CuArray`.
+function Mooncake._can_reuse_tangent(
+    seen::IdDict{Any,Any}, p::P, t, exact::Bool
+)::Bool where {P<:_CuDualArray}
+    t isa P && size(p) == size(t) || return false
+    exact || return true
+    pw, tw = _cu_window(p), _cu_window(t)
+    return pw !== tw && get!(seen, pw, tw) === tw && get!(seen, tw, pw) === pw
 end
 function TestUtils.has_equal_data_internal(
     x::P, y::P, equal_undefs::Bool, d::IdDict{Any,Bool}
