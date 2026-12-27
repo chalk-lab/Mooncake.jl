@@ -50,8 +50,8 @@
     @testset "foreignglobal_to_call" begin
         f() = cglobal(:jl_n_threads)
         ir, _ = Mooncake.lookup_ir(CC.NativeInterpreter(), Tuple{typeof(f)})
-        call = first(stmt(Mooncake.normalise!(ir, Symbol[]).stmts))
-        @test Meta.isexpr(call, :call)
+        insts = stmt(Mooncake.normalise!(ir, Symbol[]).stmts)
+        call = only(x for x in insts if Meta.isexpr(x, :call))
         @test call.args[1] === Mooncake.IntrinsicsWrappers.__cglobal
         @test call.args[1](call.args[2]) === f()
     end
