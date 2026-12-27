@@ -1398,7 +1398,14 @@ function value_and_gradient!!(
     xs = (x1, x_rest...)
     seed = getfield(cache, :gradient_seed)
     generic = Tuple{ForwardCache,Any,Vararg{Any}}
-    seed isa Tuple || return invoke(value_and_gradient!!, generic, cache, f, xs...)
+    # Separate seeds would hide from `f` that two vectors share a buffer. `mightalias` alone
+    # misses a repeated empty vector.
+    shared = any(
+        xs[i] === xs[j] || Base.mightalias(xs[i], xs[j]) for i in 1:(M + 1) for
+        j in 1:(i - 1)
+    )
+    (seed isa Tuple && !shared) ||
+        return invoke(value_and_gradient!!, generic, cache, f, xs...)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, xs...))
     f_seed, arg_seeds, grad_bufs = seed
     f_slot = typeof(f_seed)(f, tangent(f_seed))

@@ -813,6 +813,14 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test bump_grad[2] == [12.0, 12.0]
             @test bump_args[2] == Dict(1 => 2) && bump_args[3][] == 3
 
+            # A mutation through one position shows at the other; both report the total.
+            same_f, same = (a, b) -> (a .*= 2; sum(a .* b)), [1.0, 2.0, 3.0]
+            same_cache = Mooncake.prepare_derivative_cache(
+                same_f, same, same; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(same_cache, same_f, same, same) ==
+                (56.0, (Mooncake.NoTangent(), 8 * same, 8 * same))
+
             f_struct = v -> v[1].hi * v[1].lo
             struct_x = [TwoFieldFloat(1.0, 2.0)]
             struct_cache_grad_fwd = Mooncake.prepare_derivative_cache(
