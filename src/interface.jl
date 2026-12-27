@@ -1292,7 +1292,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
         end
     end
     total_dim = tangent_dim(input_primals)
-    saved = _save_contents!(IdDict{Any,Any}(), x)
+    backups = _backup_mutables!(IdDict{Any,Any}(), x)
     W = max(getfield(cache, :gradient_chunk_size), 1)
     local y
     for start in 1:W:max(total_dim, 1)
@@ -1303,23 +1303,13 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             p = input_primals[i]
             Lifted{typeof(p),W}(p, vs isa NoDual ? vs : vs[i])
         end
-        # Not `output = try`: Julia 1.10 crashes on it if the rule always throws, e.g. when a
-        # nested rule is missing. Simplify when 1.10 support ends.
+        # Julia 1.10 crashes on `output = try` if the rule always throws, e.g. a missing one.
         local output
         try
             output = value_and_derivative!!(cache, lifted...)
         finally
             # An in-place `f` must not compound across chunks or leak to the caller.
-            for (obj, old) in saved
-                if old isa Tuple
-                    for (n, v) in old
-                        getfield(obj, n) === v || setfield!(obj, n, v)
-                    end
-                else
-                    length(obj) == length(old) || resize!(obj, length(old))
-                    copyto!(obj, old)
-                end
-            end
+            _restore_mutables!(backups)
         end
         if start == 1
             y = primal(output)
@@ -1345,24 +1335,38 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
     )
 end
 
-# Record each mutable object `x` reaches with its shallow contents. Writing those back keeps
-# identities, aliases and `Dict` slot order, all of which a `deepcopy` of `x` can change.
-# RNGs, `BigInt`s and `BigFloat`s are left as `f` leaves them.
-function _save_contents!(saved::IdDict{Any,Any}, x)
-    isbits(x) && return saved
-    x isa Union{Type,Module,Core.TypeName,Core.OpaqueClosure,MistyClosure} && return saved
-    x isa Union{AbstractRNG,BigInt,BigFloat} && return saved
-    haskey(saved, x) && return saved
+# Not a `deepcopy`, which can reorder `Dict` slots and so misplace gradient entries.
+# Not backed up: RNGs must keep advancing, a restored `BigInt` could point at freed memory,
+# and nothing mutates a compiled closure's cyclic reflection objects.
+function _backup_mutables!(backups::IdDict{Any,Any}, x)
+    isbits(x) && return backups
+    x isa Union{Type,Module,Core.TypeName,Core.OpaqueClosure,MistyClosure} && return backups
+    x isa Union{AbstractRNG,BigInt,BigFloat} && return backups
+    haskey(backups, x) && return backups
     if x isa DenseArray && (x isa _BuiltinArrays || isbitstype(eltype(x)))
-        saved[x] = copy(x)
-        isbitstype(eltype(x)) && return saved
-        foreach(i -> isassigned(x, i) && _save_contents!(saved, x[i]), eachindex(x))
+        backups[x] = copy(x)
+        isbitstype(eltype(x)) && return backups
+        foreach(i -> isassigned(x, i) && _backup_mutables!(backups, x[i]), eachindex(x))
     else
         fields = Tuple(n => getfield(x, n) for n in 1:nfields(x) if isdefined(x, n))
-        ismutable(x) && (saved[x] = fields)
-        foreach(p -> _save_contents!(saved, last(p)), fields)
+        ismutable(x) && (backups[x] = fields)
+        foreach(p -> _backup_mutables!(backups, last(p)), fields)
     end
-    return saved
+    return backups
+end
+
+function _restore_mutables!(backups::IdDict{Any,Any})
+    for (obj, old) in backups
+        if old isa Tuple
+            for (n, v) in old
+                getfield(obj, n) === v || setfield!(obj, n, v)
+            end
+        else
+            length(obj) == length(old) || resize!(obj, length(old))
+            copyto!(obj, old)
+        end
+    end
+    return nothing
 end
 
 # Scalar `value_and_gradient!!` fast path: a single width-1 forward evaluation. A
