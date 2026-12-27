@@ -4,7 +4,6 @@ struct MistyClosureFRule{R}
     lane_rule::Base.RefValue{Any}
 end
 MistyClosureFRule(rule) = MistyClosureFRule(rule, Ref{Any}())
-MistyClosureFRule(rule::MistyClosureFRule) = rule
 
 @inline (rule::MistyClosureFRule)(args::Vararg{Lifted,N}) where {N} = rule.rule(args...)
 
