@@ -26,6 +26,12 @@ function cached_report(x...; options...)
 end
 
 function Mooncake.TestUtils.test_opt_internal(::Mooncake.TestUtils.Shim, x...)
+    # StructFoo.a is deliberately abstract (Real), so zero_rdata dispatches at runtime.
+    if x === (Mooncake.lazy_zero_rdata, Tuple{Mooncake.TestResources.StructFoo})
+        return JET.func_test(
+            cached_report, :test_opt, x...; function_filter=f -> f !== Mooncake.zero_rdata
+        )
+    end
     return JET.func_test(cached_report, :test_opt, x...)
 end
 Mooncake.TestUtils.report_opt_internal(::Mooncake.TestUtils.Shim, tt) = cached_report(tt)
