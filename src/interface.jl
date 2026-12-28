@@ -1189,8 +1189,7 @@ shallow copy of its contents, and restoring refills the same objects. Identities
 `Dict` order survive, even if a field was replaced or an array resized in between.
 
 Not saved: RNGs, `BigInt`s, `BigFloat`s, types, modules, compiled closures and the elements of a
-`Core.SimpleVector`. A field undefined when saved is not cleared again, and restoring a changed
-`@atomic` field throws.
+`Core.SimpleVector`. A field undefined when saved is not cleared again.
 """
 function deep_copyto!!(saved::IdDict{Any,Any}, x)
     isbits(x) && return saved
@@ -1215,7 +1214,9 @@ function deep_copyto!!(x::Tuple, saved::IdDict{Any,Any})
     for (obj, old) in saved
         if old isa Tuple
             for (n, v) in old
-                getfield(obj, n) === v || setfield!(obj, n, v)
+                getfield(obj, n) === v && continue
+                atomic = Base.isfieldatomic(typeof(obj), n)
+                setfield!(obj, n, v, atomic ? :sequentially_consistent : :not_atomic)
             end
         else
             length(obj) == length(old) || resize!(obj, length(old))

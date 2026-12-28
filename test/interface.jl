@@ -49,6 +49,13 @@ mutable struct MaybeInitBox
     MaybeInitBox(x::Float64) = new(x)
 end
 
+mutable struct AtomicCounter
+    @atomic n::Int
+end
+# Forward mode has no rule for an atomic write.
+increment!(c::AtomicCounter) = (@atomic c.n += 1; nothing)
+Mooncake.@zero_derivative Mooncake.MinimalCtx Tuple{typeof(increment!),AtomicCounter}
+
 const CHUNK_SCALAR_EVAL_COUNT = Ref(0)
 struct CountedChunkScalarCall end
 (::CountedChunkScalarCall)(x, y) = (CHUNK_SCALAR_EVAL_COUNT[] += 1; x * y + cos(x))
@@ -802,15 +809,22 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                     [2x, 2y]
             end
 
-            # Each chunk sees the original contents of a `Dict` and a `MemoryRef`.
-            bump = (v, d, r) -> (d[1] += 1; r[] += 1; sum(v) * d[1] * r[])
-            bump_args = ([x, y], Dict(1 => 2), VERSION >= v"1.11" ? [3].ref : Ref(3))
+            # Each chunk sees the original contents of a `Dict`, a `MemoryRef` and an
+            # atomic field.
+            bump = (v, d, r, c) -> (d[1] += 1; r[] += 1; increment!(c); sum(v) * d[1] * r[])
+            bump_args = (
+                [x, y],
+                Dict(1 => 2),
+                VERSION >= v"1.11" ? [3].ref : Ref(3),
+                AtomicCounter(4),
+            )
             bump_cache = Mooncake.prepare_derivative_cache(
                 bump, bump_args...; config=Mooncake.Config(; chunk_size=1, kwargs...)
             )
             bump_grad = Mooncake.value_and_gradient!!(bump_cache, bump, bump_args...)[2]
             @test bump_grad[2] == [12.0, 12.0]
             @test bump_args[2] == Dict(1 => 2) && bump_args[3][] == 3
+            @test bump_args[4].n == 4
 
             # A mutation through one position shows at the other; both report the total.
             same_f, same = (a, b) -> (a .*= 2; sum(a .* b)), [1.0, 2.0, 3.0]
