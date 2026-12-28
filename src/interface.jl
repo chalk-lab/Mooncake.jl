@@ -295,9 +295,6 @@ struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
     output_spec::TOS
 end
 
-@inline _cache_input_count(cache) = length(getfield(cache, :input_specs)) - 1
-@inline _cache_x_input_specs(cache::Cache) = Base.tail(getfield(cache, :input_specs))
-
 @inline function _cache_type_size_summary(::Type{T}) where {T}
     return if T <: IEEEFloat || T <: Complex{<:IEEEFloat}
         "scalar"
@@ -336,7 +333,7 @@ function Base.show(io::IO, cache::Cache)
         "friendly_tangents=",
         !isnothing(getfield(cache, :dests)),
         ", inputs=",
-        _cache_input_count(cache),
+        length(getfield(cache, :input_specs)) - 1,
         ")",
     )
 end
@@ -350,10 +347,12 @@ function Base.show(io::IO, ::MIME"text/plain", cache::Cache)
         !isnothing(getfield(cache, :dests)),
         "\n",
         "  inputs: ",
-        _cache_input_count(cache),
+        length(getfield(cache, :input_specs)) - 1,
     )
     _cache_print_io_summary(
-        io, _cache_x_input_specs(cache), _cache_spec_summary(getfield(cache, :output_spec))
+        io,
+        Base.tail(getfield(cache, :input_specs)),
+        _cache_spec_summary(getfield(cache, :output_spec)),
     )
 end
 
@@ -983,7 +982,7 @@ function Base.show(io::IO, cache::ForwardCache)
         ", chunk_size=",
         getfield(cache, :gradient_chunk_size_auto) ? "$(chunk_size) (auto)" : chunk_size,
         ", inputs=",
-        _cache_input_count(cache),
+        length(getfield(cache, :input_specs)) - 1,
         ")",
     )
 end
@@ -1001,7 +1000,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::ForwardCache)
         getfield(cache, :gradient_chunk_size_auto) ? "$(chunk_size) (auto)" : chunk_size,
         "\n",
         "  inputs: ",
-        _cache_input_count(cache),
+        length(getfield(cache, :input_specs)) - 1,
     )
     _cache_print_io_summary(
         io, Base.tail(getfield(cache, :input_specs)), _forward_cache_output_summary(cache)
@@ -1027,8 +1026,8 @@ end
 
 PreparedCacheInputSpec(::Type{T}, s::S) where {T,S} = PreparedCacheInputSpec{T,S}(s)
 
-@inline function _cache_spec_size_summary(spec::PreparedCacheInputSpec{T}) where {T}
-    return if T <: IEEEFloat || T <: Complex{<:IEEEFloat}
+@inline function _cache_spec_summary(spec::PreparedCacheInputSpec{T}) where {T}
+    size_summary = if T <: IEEEFloat || T <: Complex{<:IEEEFloat}
         "scalar"
     elseif T <: AbstractArray
         "size $(spec.size)"
@@ -1043,11 +1042,8 @@ PreparedCacheInputSpec(::Type{T}, s::S) where {T,S} = PreparedCacheInputSpec{T,S
     else
         "value"
     end
+    return "$(T) ($size_summary)"
 end
-
-@inline _cache_spec_summary(spec::PreparedCacheInputSpec{T}) where {T} = "$(T) ($(_cache_spec_size_summary(spec)))"
-
-const _CHUNK_NFWD_MAX_LANES = 8
 
 struct PreparedCacheSpecError <: Exception
     msg::String
@@ -1211,7 +1207,7 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     # Count without refusing shared headers, which `value_and_derivative!!` accepts.
     gradient_chunk_size = let total_dof = tangent_dim(zero_tangent(fx), IdDict{Any,Any}())
         if gradient_chunk_size_auto
-            min(total_dof, _CHUNK_NFWD_MAX_LANES)
+            min(total_dof, 8)
         else
             min(total_dof, requested_chunk_size)
         end
@@ -1582,7 +1578,7 @@ function Base.show(io::IO, cache::HVPCache)
         "Mooncake.HVPCache(",
         "mode=:forward_over_reverse, ",
         "inputs=",
-        _cache_input_count(getfield(cache, :fwd_cache)),
+        length(getfield(getfield(cache, :fwd_cache), :input_specs)) - 1,
         ")",
     )
 end
@@ -1593,7 +1589,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::HVPCache)
         "Mooncake.HVPCache\n",
         "  mode: forward_over_reverse\n",
         "  inputs: ",
-        _cache_input_count(getfield(cache, :fwd_cache)),
+        length(getfield(getfield(cache, :fwd_cache), :input_specs)) - 1,
     )
     _cache_print_io_summary(
         io,
@@ -1736,17 +1732,21 @@ function _make_hessian_buffers(::Type{T}, xs::Tuple) where {T}
     return (; H_blocks, grads, vs)
 end
 
-@noinline _throw_not_hessian_cache() = throw(
-    ArgumentError(
-        "`cache` was not built with `prepare_hessian_cache`; rebuild via `prepare_hessian_cache(f, x...)` to use `value_gradient_and_hessian!!`",
-    ),
-)
-
-@noinline _throw_hessian_arity_mismatch(cached::Int, got::Int) = throw(
-    ArgumentError(
-        "cache was prepared for $cached argument$(cached == 1 ? "" : "s") but called with $got; rebuild via `prepare_hessian_cache`",
-    ),
-)
+@inline function _hessian_buffers(cache::HVPCache, nargs::Int)
+    buf = cache.hess_buffers
+    buf === nothing && throw(
+        ArgumentError(
+            "`cache` was not built with `prepare_hessian_cache`; rebuild via `prepare_hessian_cache(f, x...)` to use `value_gradient_and_hessian!!`",
+        ),
+    )
+    cached = haskey(buf, :vs) ? length(buf.vs) : 1
+    cached == nargs || throw(
+        ArgumentError(
+            "cache was prepared for $cached argument$(cached == 1 ? "" : "s") but called with $nargs; rebuild via `prepare_hessian_cache`",
+        ),
+    )
+    return buf
+end
 
 """
     value_and_hvp!!(cache::HVPCache, f, v, x...)
@@ -1866,25 +1866,20 @@ Mooncake.value_gradient_and_hessian!!(cache, f, x)
     )
 end
 
-function _validate_hessian_argument(x, i::Int)
-    x isa AbstractVector || throw(
-        ArgumentError(
-            "Hessian computation only supports AbstractVector inputs; argument $i has type $(typeof(x))",
-        ),
-    )
-    T = eltype(x)
-    T <: IEEEFloat || throw(
-        ArgumentError(
-            "Hessian computation only supports AbstractVector inputs with IEEEFloat element types; argument $i has eltype $T",
-        ),
-    )
-    return T
-end
-
 function _validate_hessian_arguments(x::Vararg{Any,N}) where {N}
-    T = _validate_hessian_argument(x[1], 1)
-    for i in 2:N
-        Ti = _validate_hessian_argument(x[i], i)
+    T = eltype(x[1])
+    for i in 1:N
+        x[i] isa AbstractVector || throw(
+            ArgumentError(
+                "Hessian computation only supports AbstractVector inputs; argument $i has type $(typeof(x[i]))",
+            ),
+        )
+        Ti = eltype(x[i])
+        Ti <: IEEEFloat || throw(
+            ArgumentError(
+                "Hessian computation only supports AbstractVector inputs with IEEEFloat element types; argument $i has eltype $Ti",
+            ),
+        )
         Ti == T || throw(
             ArgumentError(
                 "Hessian computation requires all arguments to share the same IEEEFloat element type; argument 1 has eltype $T but argument $i has eltype $Ti",
@@ -1914,31 +1909,23 @@ function _validate_jacobian_argument(x)
     return T
 end
 
-function _throw_jacobian_eltype_mismatch(Tx, Ty)
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! requires input and output AbstractVector element types to match; got input eltype $Tx and output eltype $Ty",
-        ),
-    )
-end
-
-function _throw_jacobian_output_type_error(y)
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports AbstractVector outputs; got $(typeof(y))"
-        ),
-    )
-end
-
 function _validate_jacobian_output(y, Tx)
-    y isa AbstractVector || _throw_jacobian_output_type_error(y)
+    y isa AbstractVector || throw(
+        ArgumentError(
+            "value_and_jacobian!! only supports AbstractVector outputs; got $(typeof(y))",
+        ),
+    )
     Ty = eltype(y)
     Ty <: IEEEFloat || throw(
         ArgumentError(
             "value_and_jacobian!! only supports AbstractVector outputs with IEEEFloat element types; got eltype $Ty",
         ),
     )
-    Ty == Tx || _throw_jacobian_eltype_mismatch(Tx, Ty)
+    Ty == Tx || throw(
+        ArgumentError(
+            "value_and_jacobian!! requires input and output AbstractVector element types to match; got input eltype $Tx and output eltype $Ty",
+        ),
+    )
     return Ty
 end
 
@@ -2098,12 +2085,8 @@ H
     cache.f === f || throw(
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
-    buf = cache.hess_buffers
-    buf === nothing && _throw_not_hessian_cache()
-    if buf isa NamedTuple{(:H_blocks, :grads, :vs)}
-        _throw_hessian_arity_mismatch(length(buf.vs), 1)
-    end
-    T = _validate_hessian_argument(x1, 1)
+    buf = _hessian_buffers(cache, 1)
+    T = _validate_hessian_arguments(x1)
     H = buf.H
     g = buf.grad
     v = buf.v
@@ -2146,22 +2129,16 @@ end
     cache.f === f || throw(
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
-    buf = cache.hess_buffers
     nargs = N + 1
-    buf === nothing && _throw_not_hessian_cache()
-    if buf isa NamedTuple{(:H, :grad, :v)}
-        _throw_hessian_arity_mismatch(1, nargs)
-    end
+    buf = _hessian_buffers(cache, nargs)
     all_xs = (x1, xrest...)
     T = _validate_hessian_arguments(all_xs...)
     ns = tuple_map(length, all_xs)
     H_blocks = buf.H_blocks
     grads = buf.grads
     v = buf.vs
-    # Buffer arity/sizes are fixed at cache build time; reject mismatched inputs
-    # before indexing `v[k]`/`H_blocks`, otherwise the sweep below raises a raw
-    # `BoundsError`.
-    nargs == length(v) || _throw_hessian_arity_mismatch(length(v), nargs)
+    # Buffer sizes are fixed at cache build time; reject mismatched inputs before
+    # indexing `v[k]`/`H_blocks`, otherwise the sweep below raises a raw `BoundsError`.
     for k in 1:nargs
         ns[k] == length(v[k]) || throw(
             ArgumentError(
