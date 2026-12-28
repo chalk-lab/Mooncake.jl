@@ -124,6 +124,8 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
     end
 
     @testset "beta_inc" begin
+        # SpecialFunctions issue: on 1.10, `beta_inc` itself is type-unstable.
+        perf_flag = VERSION < v"1.11" ? :allocs : :stability_and_allocs
         for T in (Float32, Float64),
             (a, b, x) in (
                 (1, 2, 0.5),
@@ -134,23 +136,12 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
                 (100, 100, 0.5),
             )
 
-            test_rule(
-                StableRNG(123), beta_inc, T(a), T(b), T(x); perf_flag=:stability_and_allocs
-            )
+            test_rule(StableRNG(123), beta_inc, T(a), T(b), T(x); perf_flag)
         end
-        test_rule(
-            StableRNG(123), beta_inc, 1.0f0, 2.0, 0.5f0; perf_flag=:stability_and_allocs
-        )
+        test_rule(StableRNG(123), beta_inc, 1.0f0, 2.0, 0.5f0; perf_flag)
         for x in (0.25, 0.75)
             test_rule(
-                StableRNG(123),
-                beta_inc,
-                2.0,
-                2.0,
-                x,
-                1-x;
-                interface_only=true,
-                perf_flag=:stability_and_allocs,
+                StableRNG(123), beta_inc, 2.0, 2.0, x, 1-x; interface_only=true, perf_flag
             )
             # Finite differences must preserve y = 1-x.
             test_rule(
