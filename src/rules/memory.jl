@@ -120,7 +120,7 @@ function primal_to_tangent_internal!!(
 ) where {T}
     haskey(c, x) && return c[x]::Memory{T}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end
@@ -259,7 +259,7 @@ function primal_to_tangent_internal!!(
 ) where {T,N}
     haskey(c, x) && return c[x]::Array{T,N}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end

@@ -2050,6 +2050,7 @@ tangents, but they're unable to check that [`increment!!`](@ref) is correct in a
         ([3.0, 2.0], Vector{Float64}),
         (Float64[], Vector{Float64}),
         ([1, 2], Vector{NoTangent}),
+        (Vector{Symbol}(undef, 1), Vector{NoTangent}),
         ([[1.0], [1.0, 2.0]], Vector{Vector{Float64}}),
         (setindex!(Vector{Vector{Float64}}(undef, 2), [1.0], 1), Vector{Vector{Float64}}),
         (setindex!(Vector{Vector{Float64}}(undef, 2), [1.0], 2), Vector{Vector{Float64}}),
@@ -2085,6 +2086,7 @@ tangents, but they're unable to check that [`increment!!`](@ref) is correct in a
         TestResources.StructFoo(6.0),
         TestResources.MutableFoo(6.0, [1.0, 2.0]),
         TestResources.MutableFoo(6.0),
+        Dict(:a => 5.0), # Unused key slots are undefined, but not their tangents.
         TestResources.StructNoFwds(5.0),
         TestResources.StructNoRvs([5.0]),
         TestResources.TypeStableMutableStruct{Float64}(5.0, 3.0),
