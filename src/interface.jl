@@ -1425,7 +1425,10 @@ tangent values in `f` and `x`. The slots must all have chunk width 1 or the cach
 width; for other widths, build a rule with `build_frule(f, x...; chunk_size)` and use the
 rule-taking form.
 """
-function value_and_derivative!!(cache::ForwardCache, fx::Vararg{Lifted,N}) where {N}
+function value_and_derivative!!(
+    cache::ForwardCache, f::Lifted, x::Vararg{Lifted,N}
+) where {N}
+    fx = (f, x...)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), map(primal, fx))
     widths = map(_lifted_width, fx)
     all(==(1), widths) && return __call_rule(cache.rule, fx)
@@ -1454,8 +1457,9 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
     `cache` owns any mutable state returned by this function, meaning that mutable components of values returned by it will be mutated if you run this function again with different arguments. Therefore, if you need to keep the values returned by this function around over multiple calls to this function with the same `cache`, you should take a copy (using `copy` or `deepcopy`) of them before calling again.
 """
 @inline function value_and_derivative!!(
-    cache::ForwardCache{R,IT,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
-) where {R,IT<:Tuple,FG,GW,S,M}
+    cache::ForwardCache{<:Any,<:Tuple}, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
+) where {M}
+    fx = (f, x...)
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     input_tangents = tuple_map(
@@ -1474,8 +1478,9 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
 end
 
 @inline function value_and_derivative!!(
-    cache::ForwardCache{R,Nothing,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
-) where {R,FG,GW,S<:Tuple,M}
+    cache::ForwardCache{<:Any,Nothing}, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
+) where {M}
+    fx = (f, x...)
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     input_tangents = tuple_map(last, fx)
@@ -2118,18 +2123,4 @@ end
         end
     end
     return value, grads, H_blocks
-end
-
-# IT=Nothing specialisation: disambiguates against the Lifted-vararg and Tuple-vararg
-# zero-arg overloads (Aqua detects the ambiguity without this more-specific method).
-function value_and_derivative!!(
-    cache::ForwardCache{R,Nothing,FG,GW,S}
-) where {R,FG,GW,S<:Tuple}
-    _validate_prepared_cache_inputs(cache.input_specs, ())
-    error("unreachable")
-end
-
-function value_and_derivative!!(cache::ForwardCache)
-    _validate_prepared_cache_inputs(cache.input_specs, ())
-    error("unreachable")
 end
