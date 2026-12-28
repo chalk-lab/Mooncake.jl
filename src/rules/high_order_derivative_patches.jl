@@ -382,6 +382,23 @@ end
     end
 end
 
+# On 1.11, inlining the `Memory` constructor's `rrule!!` exposes this allocation.
+@static if v"1.11-" < VERSION < v"1.12-"
+    function frule!!(
+        ::Lifted{typeof(_foreigncall_),Nw},
+        ::Lifted{Val{:jl_alloc_genericmemory},Nw},
+        ::Lifted, # return type
+        ::Lifted, # arg types are (Any, Int)
+        ::Lifted, # nreq
+        ::Lifted, # calling convention
+        T::Lifted{Type{Memory{P}},Nw},
+        n::Lifted{Int},
+        args::Vararg{Lifted},
+    ) where {Nw,P}
+        return frule!!(T, zero_lifted(Val(Nw), undef), n)
+    end
+end
+
 # This rule is potentially unnecessary if fixes are made elsewhere,
 # but currently fixes differentiating through zero_tangent_internal for Arrays.
 @zero_derivative MinimalCtx Tuple{typeof(zero_tangent),Any}
