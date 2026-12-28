@@ -1155,7 +1155,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x_jac;
                 config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
             )
-            @test_throws "value_and_jacobian!! only supports AbstractVector outputs" Mooncake.value_and_jacobian!!(
+            @test_throws "value_and_jacobian!! output" Mooncake.value_and_jacobian!!(
                 scalar_out_fwd_cache, sum, x_jac
             )
 
@@ -1164,7 +1164,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x_jac;
                 config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
             )
-            @test_throws "value_and_jacobian!! only supports AbstractVector outputs" Mooncake.value_and_jacobian!!(
+            @test_throws "value_and_jacobian!! output" Mooncake.value_and_jacobian!!(
                 scalar_out_rev_cache, sum, x_jac
             )
 

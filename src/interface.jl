@@ -1773,7 +1773,7 @@ Mooncake.value_gradient_and_hessian!!(cache, f, x)
     f::F, x::Vararg{Any,N}; config=Config()
 ) where {F,N}
     N == 0 && throw(ArgumentError("prepare_hessian_cache requires at least one x argument"))
-    T = _validate_hessian_arguments(x...)
+    T = _check_float_vectors("Hessian input", x...)
     base = prepare_hvp_cache(f, x...; config)
     return HVPCache(
         base.f,
@@ -1785,67 +1785,18 @@ Mooncake.value_gradient_and_hessian!!(cache, f, x)
     )
 end
 
-function _validate_hessian_arguments(x::Vararg{Any,N}) where {N}
-    T = eltype(x[1])
+function _check_float_vectors(what::String, xs::Vararg{Any,N}) where {N}
+    T = eltype(xs[1])
     for i in 1:N
-        x[i] isa AbstractVector || throw(
+        xs[i] isa AbstractVector && eltype(xs[i]) == T && T <: IEEEFloat && continue
+        throw(
             ArgumentError(
-                "Hessian computation only supports AbstractVector inputs; argument $i has type $(typeof(x[i]))",
-            ),
-        )
-        Ti = eltype(x[i])
-        Ti <: IEEEFloat || throw(
-            ArgumentError(
-                "Hessian computation only supports AbstractVector inputs with IEEEFloat element types; argument $i has eltype $Ti",
-            ),
-        )
-        Ti == T || throw(
-            ArgumentError(
-                "Hessian computation requires all arguments to share the same IEEEFloat element type; argument 1 has eltype $T but argument $i has eltype $Ti",
+                "$what: expected `AbstractVector`s sharing one `IEEEFloat` element type, " *
+                "got $(join(map(typeof, xs), ", ")) (number $i does not fit)",
             ),
         )
     end
     return T
-end
-
-function _validate_jacobian_argument(x)
-    x isa AbstractVector || throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports AbstractVector inputs; got $(typeof(x))"
-        ),
-    )
-    T = eltype(x)
-    T <: IEEEFloat || throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports AbstractVector inputs with IEEEFloat element types; got eltype $T",
-        ),
-    )
-    x isa DenseVector || throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports dense vector inputs; got $(typeof(x))"
-        ),
-    )
-    return T
-end
-
-function _validate_jacobian_output(y, Tx)
-    y isa AbstractVector || throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports AbstractVector outputs; got $(typeof(y))",
-        ),
-    )
-    Ty = eltype(y)
-    Ty <: IEEEFloat || throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports AbstractVector outputs with IEEEFloat element types; got eltype $Ty",
-        ),
-    )
-    Ty == Tx || throw(
-        ArgumentError(
-            "value_and_jacobian!! requires input and output AbstractVector element types to match; got input eltype $Tx and output eltype $Ty",
-        ),
-    )
-    return Ty
 end
 
 """
@@ -1865,9 +1816,8 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     to construct the cache.
 """
 @unstable @inline function value_and_jacobian!!(
-    cache::ForwardCache, f::F, x::AbstractVector{<:IEEEFloat}
+    cache::ForwardCache, f::F, x::DenseVector{<:IEEEFloat}
 ) where {F}
-    _validate_jacobian_argument(x)
     _check_fits_cache(cache, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
@@ -1886,7 +1836,9 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
             output = value_and_derivative!!(cache, Lifted{F,W}(f, vf), x_seed)
             if start_col == 1
                 y = primal(output)
-                Ty = _validate_jacobian_output(y, eltype(x))
+                Ty = _check_float_vectors(
+                    "value_and_jacobian!! output (number 2, after the input)", x, y
+                )
                 # Restoring `x` must not overwrite a value that shares its storage.
                 Base.mightalias(y, x) && (y = copy(y))
                 J = zeros(Ty, length(y), total_dof)
@@ -1904,15 +1856,16 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
 end
 
 @unstable @inline function value_and_jacobian!!(
-    cache::Cache, f::F, x::AbstractVector{<:IEEEFloat}
+    cache::Cache, f::F, x::DenseVector{<:IEEEFloat}
 ) where {F}
-    _validate_jacobian_argument(x)
     _check_fits_cache(cache, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
     y_cache = cache.y_cache
-    Ty = _validate_jacobian_output(y_cache, eltype(x))
+    Ty = _check_float_vectors(
+        "value_and_jacobian!! output (number 2, after the input)", x, y_cache
+    )
     ȳ = zeros(Ty, length(y_cache))
     J = zeros(Ty, length(ȳ), total_dof)
     if isempty(ȳ)
@@ -1936,8 +1889,12 @@ end
 end
 
 @unstable function value_and_jacobian!!(cache::Union{Cache,ForwardCache}, f::F, x) where {F}
-    _validate_jacobian_argument(x)
-    _check_fits_cache(cache, (f, x))
+    _check_float_vectors("value_and_jacobian!! input", x)
+    throw(
+        ArgumentError(
+            "value_and_jacobian!! only supports dense vector inputs; got $(typeof(x))"
+        ),
+    )
 end
 
 @unstable function value_and_jacobian!!(cache, f::F, x) where {F}
@@ -2005,7 +1962,7 @@ H
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     buf = _hessian_buffers(cache, 1)
-    T = _validate_hessian_arguments(x1)
+    T = _check_float_vectors("Hessian input", x1)
     H = buf.H
     g = buf.grad
     v = buf.v
@@ -2051,7 +2008,7 @@ end
     nargs = N + 1
     buf = _hessian_buffers(cache, nargs)
     all_xs = (x1, xrest...)
-    T = _validate_hessian_arguments(all_xs...)
+    T = _check_float_vectors("Hessian input", all_xs...)
     ns = tuple_map(length, all_xs)
     H_blocks = buf.H_blocks
     grads = buf.grads
