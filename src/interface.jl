@@ -295,40 +295,6 @@ struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
     output_spec::TOS
 end
 
-function _cache_print_input_summary(io::IO, input_specs::Tuple)
-    for (i, spec) in enumerate(input_specs)
-        print(io, "\n  input_", i, ": ", spec)
-    end
-end
-
-function Base.show(io::IO, cache::Cache)
-    print(
-        io,
-        "Mooncake.Cache(",
-        "mode=:reverse, ",
-        "friendly_tangents=",
-        !isnothing(getfield(cache, :dests)),
-        ", inputs=",
-        length(getfield(cache, :input_specs)) - 1,
-        ")",
-    )
-end
-
-function Base.show(io::IO, ::MIME"text/plain", cache::Cache)
-    print(
-        io,
-        "Mooncake.Cache\n",
-        "  mode: reverse\n",
-        "  friendly_tangents: ",
-        !isnothing(getfield(cache, :dests)),
-        "\n",
-        "  inputs: ",
-        length(getfield(cache, :input_specs)) - 1,
-    )
-    _cache_print_input_summary(io, Base.tail(getfield(cache, :input_specs)))
-    print(io, "\n  output: ", getfield(cache, :output_spec))
-end
-
 """
     __exclude_unsupported_output(y)
     __exclude_func_with_unsupported_output(fx)
@@ -899,40 +865,6 @@ end
 @inline _dual_primal_type(::Type) = Any
 @inline _dual_primal_type(::Type{Lifted{Y,N,V}}) where {Y,N,V} = Y
 
-function Base.show(io::IO, cache::ForwardCache)
-    chunk_size = getfield(cache, :gradient_chunk_size)
-    print(
-        io,
-        "Mooncake.ForwardCache(",
-        "mode=:forward, ",
-        "friendly_tangents=",
-        !isnothing(getfield(cache, :input_tangents)),
-        ", chunk_size=",
-        getfield(cache, :gradient_chunk_size_auto) ? "$(chunk_size) (auto)" : chunk_size,
-        ", inputs=",
-        length(getfield(cache, :input_specs)) - 1,
-        ")",
-    )
-end
-
-function Base.show(io::IO, ::MIME"text/plain", cache::ForwardCache)
-    chunk_size = getfield(cache, :gradient_chunk_size)
-    print(
-        io,
-        "Mooncake.ForwardCache\n",
-        "  mode: forward\n",
-        "  friendly_tangents: ",
-        !isnothing(getfield(cache, :input_tangents)),
-        "\n",
-        "  chunk_size: ",
-        getfield(cache, :gradient_chunk_size_auto) ? "$(chunk_size) (auto)" : chunk_size,
-        "\n",
-        "  inputs: ",
-        length(getfield(cache, :input_specs)) - 1,
-    )
-    _cache_print_input_summary(io, Base.tail(getfield(cache, :input_specs)))
-end
-
 @generated function _fcache_gradient_lazy_workspace_ref(::Type{T}) where {T<:Tuple}
     tangent_types = map(P -> :(tangent_type($P)), T.parameters)
     workspace_type = Expr(:curly, :Tuple, tangent_types...)
@@ -1494,29 +1426,47 @@ struct HVPCache{Tf,Tgrad_f,Tgrad_tangent,Tfwd_cache,TOS,THB}
     hess_buffers::THB
 end
 
-function Base.show(io::IO, cache::HVPCache)
-    print(
-        io,
-        "Mooncake.HVPCache(",
-        "mode=:forward_over_reverse, ",
-        "inputs=",
-        length(getfield(getfield(cache, :fwd_cache), :input_specs)) - 1,
-        ")",
-    )
+function Base.show(io::IO, cache::Union{Cache,ForwardCache,HVPCache})
+    mode = if cache isa Cache
+        "reverse"
+    else
+        cache isa ForwardCache ? "forward" : "forward_over_reverse"
+    end
+    print(io, "Mooncake.", nameof(typeof(cache)), "(mode=:", mode)
+    if !(cache isa HVPCache)
+        friendly = cache isa Cache ? cache.dests : cache.input_tangents
+        print(io, ", friendly_tangents=", !isnothing(friendly))
+    end
+    if cache isa ForwardCache
+        auto = cache.gradient_chunk_size_auto ? " (auto)" : ""
+        print(io, ", chunk_size=", cache.gradient_chunk_size, auto)
+    end
+    specs = cache isa HVPCache ? cache.fwd_cache.input_specs : cache.input_specs
+    return print(io, ", inputs=", length(specs) - 1, ")")
 end
 
-function Base.show(io::IO, ::MIME"text/plain", cache::HVPCache)
-    print(
-        io,
-        "Mooncake.HVPCache\n",
-        "  mode: forward_over_reverse\n",
-        "  inputs: ",
-        length(getfield(getfield(cache, :fwd_cache), :input_specs)) - 1,
-    )
-    _cache_print_input_summary(
-        io, Base.tail(getfield(getfield(cache, :fwd_cache), :input_specs))
-    )
-    print(io, "\n  output: ", getfield(cache, :output_spec))
+function Base.show(io::IO, ::MIME"text/plain", cache::Union{Cache,ForwardCache,HVPCache})
+    mode = if cache isa Cache
+        "reverse"
+    else
+        cache isa ForwardCache ? "forward" : "forward_over_reverse"
+    end
+    print(io, "Mooncake.", nameof(typeof(cache)), "\n  mode: ", mode)
+    if !(cache isa HVPCache)
+        friendly = cache isa Cache ? cache.dests : cache.input_tangents
+        print(io, "\n  friendly_tangents: ", !isnothing(friendly))
+    end
+    if cache isa ForwardCache
+        auto = cache.gradient_chunk_size_auto ? " (auto)" : ""
+        print(io, "\n  chunk_size: ", cache.gradient_chunk_size, auto)
+    end
+    specs = cache isa HVPCache ? cache.fwd_cache.input_specs : cache.input_specs
+    print(io, "\n  inputs: ", length(specs) - 1)
+    for i in 2:length(specs)
+        print(io, "\n  input_", i - 1, ": ", specs[i])
+    end
+    cache isa ForwardCache || print(io, "\n  output: ", cache.output_spec)
+    return nothing
 end
 
 """
