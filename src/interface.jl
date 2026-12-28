@@ -761,7 +761,7 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
     args_to_zero::NTuple=ntuple(Returns(true), Val(N + 1)),
 ) where {F,N}
     fx = (f, x...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), fx)
+    _check_fits_cache(cache, fx)
     tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     if isnothing(cache.dests)
@@ -864,7 +864,7 @@ value_and_gradient!!(cache, f, x, y)
     args_to_zero::NTuple=ntuple(Returns(true), Val(N + 1)),
 ) where {F,N}
     fx = (f, x...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), fx)
+    _check_fits_cache(cache, fx)
     tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     if isnothing(cache.dests)
@@ -943,7 +943,7 @@ end
 end
 
 # Type and size of an input or output. `T` is a type parameter, not a `DataType` field, so
-# that `_validate_prepared_cache_inputs` can compare it as a compile-time constant.
+# that `_check_fits_cache` can compare it as a compile-time constant.
 struct ValueSpec{T,S}
     size::S
 end
@@ -1002,11 +1002,9 @@ function _throw_prepared_cache_spec_error(kind::Symbol, i::Int, expected, got)
     throw(PreparedCacheSpecError(msg))
 end
 
-# Shared prepared-cache input validation for Cache, ForwardCache, and HVPCache entry points.
-# The expected type T_i is extracted from the ValueSpec{T_i,S_i} type parameter
-# at @generated specialisation time, so the emitted `typeof(x_i) == T_i` comparison uses a
-# compile-time constant type — eliminating the runtime jl_types_equal call.
-@generated function _validate_prepared_cache_inputs(specs::Tuple, fx::Tuple)
+# Refuse inputs whose top-level types or sizes differ from those `cache` was prepared with.
+@generated function _check_fits_cache(cache, fx::Tuple)
+    specs = fieldtype(cache, :input_specs)
     n = length(specs.parameters)
     m = length(fx.parameters)
     n == m || return :(_throw_prepared_cache_spec_error(:arity, 0, $n, $m))
@@ -1029,8 +1027,9 @@ end
         )
     end
     return quote
+        specs = getfield(cache, :input_specs)
         $checks
-        return fx
+        return nothing
     end
 end
 
@@ -1193,7 +1192,7 @@ directional derivatives via [`value_and_derivative!!`](@ref) or full gradients.
 """
 function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where {F,N}
     input_primals = (f, x...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
+    _check_fits_cache(cache, input_primals)
     native_gradients = let workspace = cache.gradient_workspace[]
         if isnothing(workspace)
             workspace = tuple_map(zero_tangent, input_primals)
@@ -1305,7 +1304,7 @@ end
     tangent_type(F) === NoTangent || return invoke(
         value_and_gradient!!, Tuple{ForwardCache,Any,Vararg{Any}}, cache, f, x
     )
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, x))
+    _check_fits_cache(cache, (f, x))
     output = __call_rule(cache.rule, (lift(f, NoTangent()), lift(x, one(x))))
     y = primal(output)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
@@ -1338,7 +1337,7 @@ function value_and_gradient!!(
     )
     (seed isa Tuple && !shared) ||
         return invoke(value_and_gradient!!, generic, cache, f, xs...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, xs...))
+    _check_fits_cache(cache, (f, xs...))
     f_seed, arg_seeds, grad_bufs = seed
     f_slot = typeof(f_seed)(f, tangent(f_seed))
     W = _lifted_width(f_seed)
@@ -1402,7 +1401,7 @@ function value_and_derivative!!(
     cache::ForwardCache, f::Lifted, x::Vararg{Lifted,N}
 ) where {N}
     fx = (f, x...)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), map(primal, fx))
+    _check_fits_cache(cache, map(primal, fx))
     widths = map(_lifted_width, fx)
     all(==(1), widths) && return __call_rule(cache.rule, fx)
     W = getfield(cache, :gradient_chunk_size)
@@ -1434,7 +1433,7 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
 ) where {M}
     fx = (f, x...)
     input_primals = tuple_map(first, fx)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
+    _check_fits_cache(cache, input_primals)
     input_tangents = tuple_map(
         primal_to_tangent!!, cache.input_tangents, tuple_map(last, fx)
     )
@@ -1455,7 +1454,7 @@ end
 ) where {M}
     fx = (f, x...)
     input_primals = tuple_map(first, fx)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
+    _check_fits_cache(cache, input_primals)
     input_tangents = tuple_map(last, fx)
     # `lift` reads a `NoTangent` for a differentiable primal as a zero derivative.
     all(
@@ -1712,9 +1711,7 @@ true
     cache.f === f || throw(
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
-    _validate_prepared_cache_inputs(
-        getfield(cache.fwd_cache, :input_specs), (cache.grad_f, x1)
-    )
+    _check_fits_cache(cache.fwd_cache, (cache.grad_f, x1))
     _assert_matching_tangent_shape(x1, v, 1)
     (f_val, grad), (_, hvp) = value_and_derivative!!(
         cache.fwd_cache, (cache.grad_f, cache.grad_tangent), (x1, v)
@@ -1730,7 +1727,7 @@ end
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     input_primals = (cache.grad_f, all_x...)
-    _validate_prepared_cache_inputs(getfield(cache.fwd_cache, :input_specs), input_primals)
+    _check_fits_cache(cache.fwd_cache, input_primals)
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))
     for i in eachindex(all_x)
@@ -1871,7 +1868,7 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     cache::ForwardCache, f::F, x::AbstractVector{<:IEEEFloat}
 ) where {F}
     _validate_jacobian_argument(x)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, x))
+    _check_fits_cache(cache, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
@@ -1910,7 +1907,7 @@ end
     cache::Cache, f::F, x::AbstractVector{<:IEEEFloat}
 ) where {F}
     _validate_jacobian_argument(x)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, x))
+    _check_fits_cache(cache, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
@@ -1940,7 +1937,7 @@ end
 
 @unstable function value_and_jacobian!!(cache::Union{Cache,ForwardCache}, f::F, x) where {F}
     _validate_jacobian_argument(x)
-    _validate_prepared_cache_inputs(getfield(cache, :input_specs), (f, x))
+    _check_fits_cache(cache, (f, x))
 end
 
 @unstable function value_and_jacobian!!(cache, f::F, x) where {F}

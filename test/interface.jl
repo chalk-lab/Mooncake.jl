@@ -1039,7 +1039,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ) == (sum(abs2, singleton_x_arr), (array_f, 2 .* singleton_x_arr))
                 @test CHUNK_ARRAY_EVAL_COUNT[] == 1
 
-                # Regression: _validate_prepared_cache_inputs must not allocate.
+                # Regression: _check_fits_cache must not allocate.
                 # length-5 vector: a single chunk.
                 x5 = collect(1.0:5.0)
                 f5 = x -> sum(abs2, x)
