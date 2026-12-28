@@ -297,7 +297,7 @@ end
 
 function _cache_print_input_summary(io::IO, input_specs::Tuple)
     for (i, spec) in enumerate(input_specs)
-        print(io, "\n  input_", i, ": ", _cache_spec_summary(spec))
+        print(io, "\n  input_", i, ": ", spec)
     end
 end
 
@@ -326,7 +326,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::Cache)
         length(getfield(cache, :input_specs)) - 1,
     )
     _cache_print_input_summary(io, Base.tail(getfield(cache, :input_specs)))
-    print(io, "\n  output: ", _cache_spec_summary(getfield(cache, :output_spec)))
+    print(io, "\n  output: ", getfield(cache, :output_spec))
 end
 
 """
@@ -682,19 +682,8 @@ The API guarantees that tangents are initialized at zero before the first autodi
 
     # Run reverse-pass in order to reset stacks + state.
     rvs!!(zero_rdata(primal(y)))
-    input_specs = map(fx) do x
-        if x isa AbstractArray
-            PreparedCacheInputSpec(typeof(x), size(x))
-        else
-            PreparedCacheInputSpec(typeof(x), ())
-        end
-    end
-    output_primal = y_cache
-    output_spec = if output_primal isa AbstractArray
-        PreparedCacheInputSpec(typeof(output_primal), size(output_primal))
-    else
-        PreparedCacheInputSpec(typeof(output_primal), ())
-    end
+    input_specs = map(ValueSpec, fx)
+    output_spec = ValueSpec(y_cache)
     if config.friendly_tangents
         dests = map(friendly_tangent_cache, fx)
         return Cache(
@@ -806,19 +795,8 @@ The API guarantees that tangents are initialized at zero before the first autodi
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
     primal(y) isa IEEEFloat || throw_val_and_grad_ret_type_error(primal(y))
     rvs!!(zero_tangent(primal(y))) # run reverse-pass to reset stacks + state
-    input_specs = map(fx) do x
-        if x isa AbstractArray
-            PreparedCacheInputSpec(typeof(x), size(x))
-        else
-            PreparedCacheInputSpec(typeof(x), ())
-        end
-    end
-    output_primal = primal(y)
-    output_spec = if output_primal isa AbstractArray
-        PreparedCacheInputSpec(typeof(output_primal), size(output_primal))
-    else
-        PreparedCacheInputSpec(typeof(output_primal), ())
-    end
+    input_specs = map(ValueSpec, fx)
+    output_spec = ValueSpec(primal(y))
     if config.friendly_tangents
         dests = tuple(map(friendly_tangent_cache, fx)...)
         return Cache(rule, nothing, tangents, dests, nothing, input_specs, output_spec)
@@ -964,17 +942,18 @@ end
     return :(Ref{Union{Nothing,$workspace_type}}(nothing))
 end
 
-# Cache specs are compared again when a prepared cache is reused. The input type `T` is
-# encoded as a type parameter so that `_validate_prepared_cache_inputs` can read it at
-# @generated specialisation time — eliminating the runtime `jl_types_equal` call that
-# a `DataType`-valued field would require.
-struct PreparedCacheInputSpec{T,S}
+# Type and size of an input or output. `T` is a type parameter, not a `DataType` field, so
+# that `_validate_prepared_cache_inputs` can compare it as a compile-time constant.
+struct ValueSpec{T,S}
     size::S
 end
 
-PreparedCacheInputSpec(::Type{T}, s::S) where {T,S} = PreparedCacheInputSpec{T,S}(s)
+function ValueSpec(x)
+    s = x isa AbstractArray ? size(x) : ()
+    return ValueSpec{typeof(x),typeof(s)}(s)
+end
 
-@inline function _cache_spec_summary(spec::PreparedCacheInputSpec{T}) where {T}
+function Base.show(io::IO, spec::ValueSpec{T}) where {T}
     size_summary = if T <: IEEEFloat || T <: Complex{<:IEEEFloat}
         "scalar"
     elseif T <: AbstractArray
@@ -990,7 +969,7 @@ PreparedCacheInputSpec(::Type{T}, s::S) where {T,S} = PreparedCacheInputSpec{T,S
     else
         "value"
     end
-    return "$(T) ($size_summary)"
+    return print(io, "$(T) ($size_summary)")
 end
 
 struct PreparedCacheSpecError <: Exception
@@ -1024,7 +1003,7 @@ function _throw_prepared_cache_spec_error(kind::Symbol, i::Int, expected, got)
 end
 
 # Shared prepared-cache input validation for Cache, ForwardCache, and HVPCache entry points.
-# The expected type T_i is extracted from the PreparedCacheInputSpec{T_i,S_i} type parameter
+# The expected type T_i is extracted from the ValueSpec{T_i,S_i} type parameter
 # at @generated specialisation time, so the emitted `typeof(x_i) == T_i` comparison uses a
 # compile-time constant type — eliminating the runtime jl_types_equal call.
 @generated function _validate_prepared_cache_inputs(specs::Tuple, fx::Tuple)
@@ -1145,13 +1124,7 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     end
     gradient_chunk_size_auto = requested_chunk_size == 0
     rule = build_frule(fx...; config.debug_mode, config.silence_debug_messages)
-    input_specs = map(fx) do x
-        if x isa AbstractArray
-            PreparedCacheInputSpec(typeof(x), size(x))
-        else
-            PreparedCacheInputSpec(typeof(x), ())
-        end
-    end
+    input_specs = map(ValueSpec, fx)
     # Count without refusing shared headers, which `value_and_derivative!!` accepts.
     gradient_chunk_size = let total_dof = tangent_dim(zero_tangent(fx), IdDict{Any,Any}())
         if gradient_chunk_size_auto
@@ -1544,7 +1517,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::HVPCache)
     _cache_print_input_summary(
         io, Base.tail(getfield(getfield(cache, :fwd_cache), :input_specs))
     )
-    print(io, "\n  output: ", _cache_spec_summary(getfield(cache, :output_spec)))
+    print(io, "\n  output: ", getfield(cache, :output_spec))
 end
 
 @inline function _assert_matching_tangent_shape(primal, tangent, arg_index::Int)
