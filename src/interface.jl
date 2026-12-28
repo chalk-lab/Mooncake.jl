@@ -18,7 +18,7 @@ function __value_and_pullback!!(
         # Restore mutated inputs and pop the rule's stacks; `ȳ` is not validated yet.
         pb!!(zero_rdata(primal(out)))
         throw(
-            PreparedCacheSpecError(
+            PreparedCacheError(
                 "The output no longer fits the cached storage; prepare a new cache."
             ),
         )
@@ -972,15 +972,15 @@ function Base.show(io::IO, spec::ValueSpec{T}) where {T}
     return print(io, "$(T) ($size_summary)")
 end
 
-struct PreparedCacheSpecError <: Exception
+struct PreparedCacheError <: Exception
     msg::String
 end
 
-function Base.showerror(io::IO, err::PreparedCacheSpecError)
-    _print_boxed_error(io, split("PreparedCacheSpecError:\n$(err.msg)", '\n'))
+function Base.showerror(io::IO, err::PreparedCacheError)
+    _print_boxed_error(io, split("PreparedCacheError:\n$(err.msg)", '\n'))
 end
 
-function _throw_prepared_cache_spec_error(kind::Symbol, i::Int, expected, got)
+function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
     label = i == 1 ? "`f`" : "`x$(i - 1)`"
     msg = if kind === :arity
         "Cached autodiff call expected $(expected) total arguments `(f, x...)`, got $(got).\n" *
@@ -999,7 +999,7 @@ function _throw_prepared_cache_spec_error(kind::Symbol, i::Int, expected, got)
         "Prepared pullback, gradient, derivative, HVP, and Hessian caches must be reused " *
         "with the same top-level array sizes they were prepared with."
     end
-    throw(PreparedCacheSpecError(msg))
+    throw(PreparedCacheError(msg))
 end
 
 # Refuse inputs whose top-level types or sizes differ from those `cache` was prepared with.
@@ -1007,7 +1007,7 @@ end
     specs = fieldtype(cache, :input_specs)
     n = length(specs.parameters)
     m = length(fx.parameters)
-    n == m || return :(_throw_prepared_cache_spec_error(:arity, 0, $n, $m))
+    n == m || return :(_throw_prepared_cache_error(:arity, 0, $n, $m))
     checks = Expr(:block)
     for i in 1:n
         T_i = specs.parameters[i].parameters[1]
@@ -1016,9 +1016,9 @@ end
             quote
                 let x_i = fx[$i]
                     typeof(x_i) == $T_i ||
-                        _throw_prepared_cache_spec_error(:type, $i, $T_i, typeof(x_i))
+                        _throw_prepared_cache_error(:type, $i, $T_i, typeof(x_i))
                     if x_i isa AbstractArray
-                        size(x_i) == specs[$i].size || _throw_prepared_cache_spec_error(
+                        size(x_i) == specs[$i].size || _throw_prepared_cache_error(
                             :size, $i, specs[$i].size, size(x_i)
                         )
                     end

@@ -1,3 +1,7 @@
+# 0.6.0
+
+- `PreparedCacheSpecError` is renamed `PreparedCacheError`.
+
 # 0.5.70
 
 - Friendly tangents of structs with custom tangent types (`Complex`, `Base.TwicePrecision`) no longer throw, and a non-differentiable struct's friendly tangent changes from `(n = NoTangent(),)` to `NoTangent()`.
