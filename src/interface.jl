@@ -1717,7 +1717,7 @@ function _check_float_vectors(what::String, xs::Vararg{Any,N}) where {N}
         throw(
             ArgumentError(
                 "$what: expected `AbstractVector`s sharing one `IEEEFloat` element type, " *
-                "got $(join(map(typeof, xs), ", ")) (number $i does not fit)",
+                "got $(join(map(typeof, xs), ", "))",
             ),
         )
     end
@@ -1761,9 +1761,7 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
             output = value_and_derivative!!(cache, Lifted{F,W}(f, vf), x_seed)
             if start_col == 1
                 y = primal(output)
-                Ty = _check_float_vectors(
-                    "value_and_jacobian!! output (number 2, after the input)", x, y
-                )
+                Ty = _check_float_vectors("value_and_jacobian!! output", x, y)
                 # Restoring `x` must not overwrite a value that shares its storage.
                 Base.mightalias(y, x) && (y = copy(y))
                 J = zeros(Ty, length(y), total_dof)
@@ -1788,9 +1786,7 @@ end
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
     y_cache = cache.y_cache
-    Ty = _check_float_vectors(
-        "value_and_jacobian!! output (number 2, after the input)", x, y_cache
-    )
+    Ty = _check_float_vectors("value_and_jacobian!! output", x, y_cache)
     ȳ = zeros(Ty, length(y_cache))
     J = zeros(Ty, length(ȳ), total_dof)
     if isempty(ȳ)
