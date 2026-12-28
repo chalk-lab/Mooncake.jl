@@ -932,8 +932,9 @@ function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
 end
 
 # Refuse inputs whose top-level types or sizes differ from those `cache` was prepared with.
-@generated function _check_fits_cache(cache, fx::Tuple)
-    specs = fieldtype(cache, :input_specs)
+# Inlined because a caller not specialised on `f` would otherwise box the whole cache.
+@inline _check_fits_cache(cache, fx::Tuple) = _check_fits_cache(cache.input_specs, fx)
+@generated function _check_fits_cache(specs::Tuple, fx::Tuple)
     n = length(specs.parameters)
     m = length(fx.parameters)
     n == m || return :(_throw_prepared_cache_error(:arity, 0, $n, $m))
@@ -956,7 +957,6 @@ end
         )
     end
     return quote
-        specs = getfield(cache, :input_specs)
         $checks
         return nothing
     end
