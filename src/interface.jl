@@ -295,34 +295,10 @@ struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
     output_spec::TOS
 end
 
-@inline function _cache_type_size_summary(::Type{T}) where {T}
-    return if T <: IEEEFloat || T <: Complex{<:IEEEFloat}
-        "scalar"
-    elseif T <: AbstractArray
-        "size unknown"
-    elseif T === Any
-        "unknown"
-    elseif T <: NamedTuple
-        "named tuple"
-    elseif T <: Tuple
-        "tuple"
-    elseif T <: Function
-        "function"
-    elseif fieldcount(T) > 0 || Base.ismutabletype(T)
-        "struct"
-    else
-        "value"
-    end
-end
-
-@inline _cache_type_summary(::Type{T}) where {T} =
-    T === Any ? "unknown" : "$(T) ($(_cache_type_size_summary(T)))"
-
-function _cache_print_io_summary(io::IO, input_specs::Tuple, output_summary)
+function _cache_print_input_summary(io::IO, input_specs::Tuple)
     for (i, spec) in enumerate(input_specs)
         print(io, "\n  input_", i, ": ", _cache_spec_summary(spec))
     end
-    print(io, "\n  output: ", output_summary)
 end
 
 function Base.show(io::IO, cache::Cache)
@@ -349,11 +325,8 @@ function Base.show(io::IO, ::MIME"text/plain", cache::Cache)
         "  inputs: ",
         length(getfield(cache, :input_specs)) - 1,
     )
-    _cache_print_io_summary(
-        io,
-        Base.tail(getfield(cache, :input_specs)),
-        _cache_spec_summary(getfield(cache, :output_spec)),
-    )
+    _cache_print_input_summary(io, Base.tail(getfield(cache, :input_specs)))
+    print(io, "\n  output: ", _cache_spec_summary(getfield(cache, :output_spec)))
 end
 
 """
@@ -930,10 +903,9 @@ value_and_gradient!!(cache, f, x, y)
     return value, friendly_gradient
 end
 
-struct ForwardCache{R,IT<:Union{Nothing,Tuple},OP,FG,GW,S<:Tuple,CR,GS}
+struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,GW,S<:Tuple,CR,GS}
     rule::R
     input_tangents::IT
-    output_primal::OP
     friendly_gradients::FG
     gradient_workspace::GW
     gradient_chunk_size::Int
@@ -948,28 +920,6 @@ end
 
 @inline _dual_primal_type(::Type) = Any
 @inline _dual_primal_type(::Type{Lifted{Y,N,V}}) where {Y,N,V} = Y
-
-@inline function _forward_cache_output_summary(cache::ForwardCache)
-    output_primal = getfield(cache, :output_primal)
-    return if !isnothing(output_primal)
-        _cache_spec_summary(
-            if output_primal isa AbstractArray
-                PreparedCacheInputSpec(typeof(output_primal), size(output_primal))
-            else
-                PreparedCacheInputSpec(typeof(output_primal), ())
-            end,
-        )
-    else
-        dual_arg_types = Tuple{
-            map(
-                spec -> lifted_type(Val(1), typeof(spec).parameters[1]),
-                getfield(cache, :input_specs),
-            )...,
-        }
-        output_type = Core.Compiler.return_type(getfield(cache, :rule), dual_arg_types)
-        _cache_type_summary(_dual_primal_type(output_type))
-    end
-end
 
 function Base.show(io::IO, cache::ForwardCache)
     chunk_size = getfield(cache, :gradient_chunk_size)
@@ -1002,9 +952,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::ForwardCache)
         "  inputs: ",
         length(getfield(cache, :input_specs)) - 1,
     )
-    _cache_print_io_summary(
-        io, Base.tail(getfield(cache, :input_specs)), _forward_cache_output_summary(cache)
-    )
+    _cache_print_input_summary(io, Base.tail(getfield(cache, :input_specs)))
 end
 
 @generated function _fcache_gradient_lazy_workspace_ref(::Type{T}) where {T<:Tuple}
@@ -1232,14 +1180,12 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
         else
             nothing
         end
-    output_primal = nothing
     if config.friendly_tangents
         input_tangents = tuple_map(zero_tangent, fx)
         gradient_workspace = Ref{Union{Nothing,typeof(input_tangents)}}(nothing)
         return ForwardCache(
             rule,
             input_tangents,
-            output_primal,
             _copy_output(fx),
             gradient_workspace,
             gradient_chunk_size,
@@ -1252,7 +1198,6 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     return ForwardCache(
         rule,
         nothing,
-        output_primal,
         nothing,
         _fcache_gradient_lazy_workspace_ref(typeof(fx)),
         gradient_chunk_size,
@@ -1509,8 +1454,8 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
     `cache` owns any mutable state returned by this function, meaning that mutable components of values returned by it will be mutated if you run this function again with different arguments. Therefore, if you need to keep the values returned by this function around over multiple calls to this function with the same `cache`, you should take a copy (using `copy` or `deepcopy`) of them before calling again.
 """
 @inline function value_and_derivative!!(
-    cache::ForwardCache{R,IT,OP,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
-) where {R,IT<:Tuple,OP,FG,GW,S,M}
+    cache::ForwardCache{R,IT,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
+) where {R,IT<:Tuple,FG,GW,S,M}
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     input_tangents = tuple_map(
@@ -1529,8 +1474,8 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
 end
 
 @inline function value_and_derivative!!(
-    cache::ForwardCache{R,Nothing,OP,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
-) where {R,OP,FG,GW,S<:Tuple,M}
+    cache::ForwardCache{R,Nothing,FG,GW,S}, fx::Vararg{Tuple{Any,Any},M}
+) where {R,FG,GW,S<:Tuple,M}
     input_primals = tuple_map(first, fx)
     _validate_prepared_cache_inputs(getfield(cache, :input_specs), input_primals)
     input_tangents = tuple_map(last, fx)
@@ -1591,11 +1536,10 @@ function Base.show(io::IO, ::MIME"text/plain", cache::HVPCache)
         "  inputs: ",
         length(getfield(getfield(cache, :fwd_cache), :input_specs)) - 1,
     )
-    _cache_print_io_summary(
-        io,
-        Base.tail(getfield(getfield(cache, :fwd_cache), :input_specs)),
-        _cache_spec_summary(getfield(cache, :output_spec)),
+    _cache_print_input_summary(
+        io, Base.tail(getfield(getfield(cache, :fwd_cache), :input_specs))
     )
+    print(io, "\n  output: ", _cache_spec_summary(getfield(cache, :output_spec)))
 end
 
 @inline function _assert_matching_tangent_shape(primal, tangent, arg_index::Int)
@@ -2179,8 +2123,8 @@ end
 # IT=Nothing specialisation: disambiguates against the Lifted-vararg and Tuple-vararg
 # zero-arg overloads (Aqua detects the ambiguity without this more-specific method).
 function value_and_derivative!!(
-    cache::ForwardCache{R,Nothing,OP,FG,GW,S}
-) where {R,OP,FG,GW,S<:Tuple}
+    cache::ForwardCache{R,Nothing,FG,GW,S}
+) where {R,FG,GW,S<:Tuple}
     _validate_prepared_cache_inputs(cache.input_specs, ())
     error("unreachable")
 end

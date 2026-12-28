@@ -171,7 +171,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test occursin("friendly_tangents: true", forward_plain)
             @test occursin("chunk_size: 1", forward_plain)
             @test occursin("input_1: Float64 (scalar)", forward_plain)
-            @test occursin("output: Float64 (scalar)", forward_plain)
 
             forward_cache_chunk2 = Mooncake.prepare_derivative_cache(
                 (x, y) -> x * y + sin(x),
