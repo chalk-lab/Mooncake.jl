@@ -641,6 +641,7 @@ end
     ) where {P<:Union{Array,Memory},N}
         p = primal(x)
         haskey(cache, p) && return cache[p]::tangent_type(P)
+        _is_growing(p) && return similar(p)
         E = eltype(P)
         mem = _storage_id(p isa Array ? getfield(p, :ref).mem : p)::Memory{E}
         p === mem && return _register_leaf(p, tangent(x, lane), cache)
@@ -715,6 +716,7 @@ function _materialise_lane_elementwise(
     # Elements without a tangent need no walk: `t` already holds them, and walking would
     # register every `String` or `Symbol` element in `cache`.
     tangent_type(eltype(P)) === NoTangent && return t
+    _is_growing(p) && return t
     # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
     _map_if_assigned!(
         (pe, ve) -> _materialise_lane(_lane_child(Val(N), pe, ve), lane, cache),
