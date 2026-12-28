@@ -75,6 +75,20 @@ struct LiftedTest_CustomTangent
     id::Int
 end
 Mooncake.tangent_type(::Type{LiftedTest_CustomTangent}) = LiftedTest_CustomTangent
+# Custom reverse tangents with a V over the primal's fields, but no `_tangent_internal`.
+struct LiftedTest_FieldV
+    x::Float64
+end
+mutable struct LiftedTest_MutableFieldV
+    x::Float64
+end
+for (P, W) in
+    ((:LiftedTest_FieldV, :ImmutableDual), (:LiftedTest_MutableFieldV, :MutableDual))
+    @eval Mooncake.tangent_type(::Type{$P}) = $P
+    @eval function Mooncake.dual_type(w::Val, ::Type{$P})
+        return Mooncake.$W{@NamedTuple{x::Mooncake.dual_type(w, Float64)}}
+    end
+end
 struct LiftedTest_FloatInt <: Integer
     x::Float64
 end
@@ -387,13 +401,16 @@ const NDAC_VecC64 = NDualArray{
         @test_throws "must carry" Lifted{Float64,1,Any}(3.0, NoDual())
     end
 
-    @testset "a custom reverse tangent without a `dual_type` is refused" begin
+    @testset "a custom reverse tangent without its forward methods is refused" begin
         # Bespoke: `test_lifted` asserts a coherent V, and this is a refusal, deferred to
         # the call so that the type query and a rule's seed both name the missing method.
         @test_throws "no `dual_type` method" dual_type(Val(2), LiftedTest_CustomTangent)
         @test_throws "no `dual_type` method" zero_lifted(
             Val(2), LiftedTest_CustomTangent(1)
         )
+        for x in (LiftedTest_FieldV(1.0), LiftedTest_MutableFieldV(1.0))
+            @test_throws "needs a `_tangent_internal(" tangent(zero_lifted(Val(1), x), 1)
+        end
     end
 
     @testset "seed factories" begin
@@ -546,12 +563,13 @@ const NDAC_VecC64 = NDualArray{
                 Mooncake._zero_dual_internal(Val(1), mem, d)
             dmem = Mooncake.zero_tangent(mem)
             c = IdDict{Any,Any}()
-            @test Mooncake.lift(mem, dmem, c) === Mooncake.lift(mem, dmem, c)
+            @test Mooncake._lift_internal(mem, dmem, c) ===
+                Mooncake._lift_internal(mem, dmem, c)
             # A `MemoryRef` into it, same requirement.
             r = Core.memoryref(mem, 1)
             dr = Mooncake.zero_tangent(r)
             cr = IdDict{Any,Any}()
-            @test Mooncake.lift(r, dr, cr) === Mooncake.lift(r, dr, cr)
+            @test Mooncake._lift_internal(r, dr, cr) === Mooncake._lift_internal(r, dr, cr)
             # `randn_dual`'s twin shares the shape, so it shares the requirement.
             dr2 = IdDict{Any,Any}()
             @test Mooncake._randn_dual_internal(Val(1), Xoshiro(1), mem, dr2) ===
@@ -583,7 +601,9 @@ const NDAC_VecC64 = NDualArray{
             # The lift path shares the requirement, and its input satisfies it: `zero_tangent`
             # over the aliased pair returns a tangent with the same `Memory` geometry.
             t = (a, a.ref.mem)
-            vl = tangent(Mooncake.lift(t, Mooncake.zero_tangent(t), IdDict{Any,Any}()))
+            vl = tangent(
+                Mooncake._lift_internal(t, Mooncake.zero_tangent(t), IdDict{Any,Any}())
+            )
             Mooncake.Nfwd.tangent_view(vl[1], 1)[2] = 6.0
             @test Mooncake.Nfwd.tangent_view(vl[2], 1)[2] == 6.0
 
@@ -645,9 +665,9 @@ const NDAC_VecC64 = NDualArray{
             mem, ẋmem = Memory{Float64}(undef, 3), Memory{Float64}(undef, 3)
             p, ẋ = Core.memoryref(mem, 1), Core.memoryref(ẋmem, 1)
             for c in (nothing, IdDict())
-                @test typeof(tangent(lift(p, ẋ, c))) ===
+                @test typeof(tangent(Mooncake._lift_internal(p, ẋ, c))) ===
                     dual_type(Val(1), MemoryRef{Float64})
-                @test typeof(tangent(lift(mem, ẋmem, c))) ===
+                @test typeof(tangent(Mooncake._lift_internal(mem, ẋmem, c))) ===
                     dual_type(Val(1), Memory{Float64})
             end
         end
@@ -916,7 +936,7 @@ const NDAC_VecC64 = NDualArray{
 
     @testset "lift refuses seeds that differ over one storage" begin
         a, b, r, s = [1.0, 2.0, 3.0], [(1.0,), (2.0,)], Ref(1.0), LiftedTest_RefF(1.0)
-        e = Any[[1.0]]
+        e, d = Any[[1.0]], IdDict(:a => 1.0)
         cases = Any[
             (a, reshape(a, 3, 1)) => (ones(3), fill(10.0, 3, 1)),
             (a, a) => (ones(3), fill(10.0, 3)),
@@ -924,6 +944,7 @@ const NDAC_VecC64 = NDualArray{
             (b, b) => ([(1.0,), (2.0,)], [(1.0,), (3.0,)]),
             (r, r) => (zero_tangent(r), randn_tangent(StableRNG(1), r)),
             (s, s) => (zero_tangent(s), randn_tangent(StableRNG(1), s)),
+            (d, d) => (IdDict(:a => 1.0), IdDict(:a => 2.0)),
             # Either order: an element seed of another kind or size never agrees.
             (e, e) => (Any[[1.0]], Any[NoTangent()]),
             (e, e) => (Any[NoTangent()], Any[[1.0]]),

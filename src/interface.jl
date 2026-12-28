@@ -263,7 +263,9 @@ end
     # Aliased primals must share one partials buffer, or a mutation through one is missing
     # from the other's derivative.
     c = IdDict{Any,Any}()
-    input_lifteds = tuple_map((x, dx) -> lift(x, dx, c), input_primals, input_tangents)
+    input_lifteds = tuple_map(
+        (x, dx) -> _lift_internal(x, dx, c), input_primals, input_tangents
+    )
     output = __call_rule(rule, input_lifteds)
     return primal(output), last(unlift(output))
 end

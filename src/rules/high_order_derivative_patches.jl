@@ -116,16 +116,14 @@ end
 #
 # _for_rule_cached_dual and _compile_for_rule are shared helpers used by both.
 
-# The structural fallback cannot build this V: its dual-callables come from `_dual_mc`.
+# `fwds_oc` and `pb_oc` share captures, so one cache must span the whole rule.
 for (f, internal) in
     ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
-    @eval @inline $f(w::Val{N}, x::Union{DerivedRule,MistyClosure}) where {N} = $internal(
+    @eval @inline $f(w::Val{N}, x::DerivedRule) where {N} = $internal(
         w, x, IdDict{Any,Any}()
     )
 end
-@inline function randn_dual(
-    w::Val{N}, rng::AbstractRNG, x::Union{DerivedRule,MistyClosure}
-) where {N}
+@inline function randn_dual(w::Val{N}, rng::AbstractRNG, x::DerivedRule) where {N}
     return _randn_dual_internal(w, rng, x, IdDict{Any,Any}())
 end
 
