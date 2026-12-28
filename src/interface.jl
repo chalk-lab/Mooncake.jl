@@ -1519,25 +1519,6 @@ function Base.show(io::IO, ::MIME"text/plain", cache::HVPCache)
     print(io, "\n  output: ", getfield(cache, :output_spec))
 end
 
-@inline function _assert_matching_tangent_shape(primal, tangent, arg_index::Int)
-    # Base's generic `axes(x) = map(oneto, size(x))` makes `applicable(axes, x)` true even
-    # for a struct-shaped `Tangent` with no `size` method, so check `size` instead.
-    if applicable(size, primal) && applicable(size, tangent)
-        axes(primal) == axes(tangent) || throw(
-            ArgumentError(
-                "Tangent direction for argument $arg_index must match the primal axes; got axes $(axes(tangent)) for tangent vs $(axes(primal)) for primal",
-            ),
-        )
-    elseif applicable(length, primal) && applicable(length, tangent)
-        length(primal) == length(tangent) || throw(
-            ArgumentError(
-                "Tangent direction for argument $arg_index must match the primal length; got length $(length(tangent)) for tangent vs $(length(primal)) for primal",
-            ),
-        )
-    end
-    return nothing
-end
-
 """
     prepare_hvp_cache(f, x...; config=Mooncake.Config())
 
@@ -1712,7 +1693,6 @@ true
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     _check_fits_cache(cache.fwd_cache, (cache.grad_f, x1))
-    _assert_matching_tangent_shape(x1, v, 1)
     (f_val, grad), (_, hvp) = value_and_derivative!!(
         cache.fwd_cache, (cache.grad_f, cache.grad_tangent), (x1, v)
     )
@@ -1730,9 +1710,6 @@ end
     _check_fits_cache(cache.fwd_cache, input_primals)
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))
-    for i in eachindex(all_x)
-        _assert_matching_tangent_shape(all_x[i], v[i], i)
-    end
     (f_val, grads), (_, hvps) = value_and_derivative!!(
         cache.fwd_cache, (cache.grad_f, cache.grad_tangent), map(tuple, all_x, v)...
     )

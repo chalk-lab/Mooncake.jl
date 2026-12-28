@@ -1290,13 +1290,13 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x = [1.0, 2.0]
                 y = [3.0]
                 cache1 = prepare_hvp_cache(sum, x)
-                @test_throws ArgumentError value_and_hvp!!(cache1, sum, [1.0], x)
+                @test_throws DimensionMismatch value_and_hvp!!(cache1, sum, [1.0], x)
 
                 cache2 = prepare_hvp_cache(f, x, y)
-                @test_throws ArgumentError value_and_hvp!!(cache2, f, ([1.0], [0.0]), x, y)
+                @test_throws DimensionMismatch value_and_hvp!!(
+                    cache2, f, ([1.0], [0.0]), x, y
+                )
 
-                # A struct-shaped primal has no `size`, so the check must skip it rather
-                # than throw a MethodError from `axes`.
                 g(p::SimplePair) = p.x1^2 + p.x2^2
                 p = SimplePair(3.0, 4.0)
                 v = Mooncake.Tangent((; x1=1.0, x2=0.0))
