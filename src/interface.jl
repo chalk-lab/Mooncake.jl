@@ -862,9 +862,6 @@ struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,GW,S<:Tuple,CR,GS}
     gradient_seed::GS
 end
 
-@inline _dual_primal_type(::Type) = Any
-@inline _dual_primal_type(::Type{Lifted{Y,N,V}}) where {Y,N,V} = Y
-
 @generated function _fcache_gradient_lazy_workspace_ref(::Type{T}) where {T<:Tuple}
     tangent_types = map(P -> :(tangent_type($P)), T.parameters)
     workspace_type = Expr(:curly, :Tuple, tangent_types...)
@@ -1287,7 +1284,7 @@ function value_and_gradient!!(
                     Tuple{typeof(f_slot),map(typeof, arg_seeds)...},
                 )
                 y, g = invoke(value_and_gradient!!, generic, cache, f, xs...)
-                return y::_dual_primal_type(rt), g
+                return y::_lifted_primal_type(rt), g
             end
             copyto!(nda.primal, xs[i])
             block = Nfwd._block_storage(getfield(nda, :partials_block))

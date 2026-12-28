@@ -153,6 +153,8 @@ function verify_args(r::DerivedFRule{sig}, x) where {sig}
 end
 
 @inline _lifted_width(::Lifted{P,N}) where {P,N} = N
+@inline _lifted_primal_type(::Type) = Any
+@inline _lifted_primal_type(::Type{Lifted{P,N,V}}) where {P,N,V} = P
 
 """
     __unflatten_dual_varargs(isva::Bool, args, ::Val{nargs}) where {nargs}
