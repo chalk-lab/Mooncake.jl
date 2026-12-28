@@ -23,14 +23,14 @@ function _hessian_column(f, x::Vector{Float64}, i::Int)
     x_tangent[i] = 1.0
     fill!(x_fdata, 0.0)
 
-    result = frule(
-        Mooncake.zero_lifted(Val(1), _compute_grad),
-        Mooncake.zero_lifted(Val(1), rule),
-        Mooncake.zero_lifted(Val(1), f),
-        Mooncake.lift(x, x_tangent),
-        Mooncake.lift(x_fdata, zeros(length(x))),
+    return value_and_derivative!!(
+        frule,
+        (_compute_grad, NoTangent()),
+        (rule, zero_tangent(rule)),
+        (f, NoTangent()),
+        (x, x_tangent),
+        (x_fdata, zeros(length(x))),
     )
-    return primal(result), last(Mooncake.unlift(result))
 end
 
 function _compute_hessian(f, x::Vector{Float64})

@@ -664,6 +664,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:foreigncall})
             Val{:ccall}(),
         ),
     ]
+    @static if v"1.11-" < VERSION < v"1.12-"
+        args = (Val(Ref{Memory{Float64}}), (Val(Any), Val(Int)), Val(0), Val(:ccall))
+        alloc = (Val(:jl_alloc_genericmemory), args..., Memory{Float64}, 5)
+        push!(test_cases, (true, :stability, (mode=ForwardMode,), _foreigncall_, alloc...))
+    end
     memory = Any[_x, _dx, _a, _da, _b, _db, _c, _d]
     return test_cases, memory
 end

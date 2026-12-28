@@ -146,7 +146,7 @@ end
                 cache, CUDA.ones(Float64, 3), head_sq, x, 3
             )
             @test Array(dx) == [2.0, 4.0, 6.0]
-            @test_throws Mooncake.PreparedCacheSpecError Mooncake.value_and_pullback!!(
+            @test_throws Mooncake.PreparedCacheError Mooncake.value_and_pullback!!(
                 cache, CUDA.ones(Float64, 2), head_sq, x, 2
             )
         end

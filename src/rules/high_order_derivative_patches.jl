@@ -129,22 +129,18 @@ end
     return _randn_dual_internal(w, rng, x, IdDict{Any,Any}())
 end
 
-# Cache-hit helper: given a previously compiled (rule, fwd_dc, rvs_dc), return
-# a `Lifted` rule slot with fresh empty Stacks for this call.
+# Return a `Lifted` slot for a compiled (rule, fwd_dc, rvs_dc). It reuses these
+# forward-optimised callables: `zero_dual(Val(N), rule)` would derive reverse-mode IR.
+# On a cache hit, pass `_copy`s of all three, so that the call gets fresh empty Stacks.
 #
 # Stack aliasing invariant: fwd_oc and rvs_oc share the same comms Stack objects from
 # shared_data (fwd_oc.captures[i] === rvs_oc.captures[i]).  Their tangent Stacks must
 # also be aliased: the fwds tangent pass writes to comms tangent Stacks and the rvs
-# tangent pass reads from the same objects.  `_for_rule_dual` seeds both captures tuples
-# through one IdDict, so aliased primal objects get one tangent Stack.
+# tangent pass reads from the same objects.  One IdDict seeds both captures
+# tuples, so aliased primal objects get one tangent Stack.
 # _copy(Stack{T}) resets each primal Stack to empty; regenerating captures_tangent from
 # the fresh primal keeps tangent Stacks size-consistent.
 function _for_rule_cached_dual(rule, fwd_dc, rvs_dc, ::Val{N}, debug_mode::Bool) where {N}
-    return _for_rule_dual(_copy(rule), _copy(fwd_dc), _copy(rvs_dc), Val(N), debug_mode)
-end
-
-# Reuse forward-optimised callables: `zero_dual(Val(N), rule)` would derive reverse IR.
-function _for_rule_dual(rule, fwd_dc, rvs_dc, ::Val{N}, debug_mode::Bool) where {N}
     inner = debug_mode ? rule.rule : rule
     fwd_caps = inner.fwds_oc.oc.captures
     rvs_caps = inner.pb_oc_ref[].oc.captures
@@ -250,9 +246,9 @@ function (cache::LazyFoRRule{Trule,Tfwd,Trvs})(
             )
         end
         return _for_rule_cached_dual(
-            cache.rule,
-            cache.fwd_dual_callable,
-            cache.rvs_dual_callable,
+            _copy(cache.rule),
+            _copy(cache.fwd_dual_callable),
+            _copy(cache.rvs_dual_callable),
             Val(Nw),
             debug_mode,
         )
@@ -265,7 +261,7 @@ function (cache::LazyFoRRule{Trule,Tfwd,Trvs})(
     cache.rule = rule
     cache.fwd_dual_callable = fwd_dc
     cache.rvs_dual_callable = rvs_dc
-    return _for_rule_dual(rule, fwd_dc, rvs_dc, Val(Nw), debug_mode)
+    return _for_rule_cached_dual(rule, fwd_dc, rvs_dc, Val(Nw), debug_mode)
 end
 
 function (cache::DynamicFoRRule)(
@@ -289,7 +285,7 @@ function (cache::DynamicFoRRule)(
 
     entry = get(cache.cache, dict_key, nothing)
     if entry !== nothing
-        rule, fwd_dc, rvs_dc = entry
+        rule, fwd_dc, rvs_dc = map(_copy, entry)
         return _for_rule_cached_dual(rule, fwd_dc, rvs_dc, Val(Nw), debug_mode)
     end
 
@@ -298,7 +294,7 @@ function (cache::DynamicFoRRule)(
         primal(_interp), primal(_sig_or_mi), primal(_sig), debug_mode; chunk_size=Nw
     )
     cache.cache[dict_key] = (rule, fwd_dc, rvs_dc)
-    return _for_rule_dual(rule, fwd_dc, rvs_dc, Val(Nw), debug_mode)
+    return _for_rule_cached_dual(rule, fwd_dc, rvs_dc, Val(Nw), debug_mode)
 end
 
 function rrule!!(
@@ -331,7 +327,7 @@ function compile_for_rule(f, x...; debug_mode::Bool=false)
         return DerivedFoRRule{Nothing}(nothing)
     end
     rule, fwd_dc, rvs_dc = _compile_for_rule(interp, sig, sig, debug_mode)
-    return DerivedFoRRule(_for_rule_dual(rule, fwd_dc, rvs_dc, Val(1), debug_mode))
+    return DerivedFoRRule(_for_rule_cached_dual(rule, fwd_dc, rvs_dc, Val(1), debug_mode))
 end
 tangent_type(::Type{<:DerivedFoRRule}) = NoTangent
 
@@ -383,6 +379,23 @@ end
     )
         y = zero_fcodual(ccall(:jl_genericmemory_owner, Any, (Any,), primal(a)))
         return y, NoPullback(ntuple(_ -> NoRData(), 7))
+    end
+end
+
+# On 1.11, inlining the `Memory` constructor's `rrule!!` exposes this allocation.
+@static if v"1.11-" < VERSION < v"1.12-"
+    function frule!!(
+        ::Lifted{typeof(_foreigncall_),Nw},
+        ::Lifted{Val{:jl_alloc_genericmemory},Nw},
+        ::Lifted, # return type
+        ::Lifted, # arg types are (Any, Int)
+        ::Lifted, # nreq
+        ::Lifted, # calling convention
+        T::Lifted{Type{Memory{P}},Nw},
+        n::Lifted{Int},
+        args::Vararg{Lifted},
+    ) where {Nw,P}
+        return frule!!(T, zero_lifted(Val(Nw), undef), n)
     end
 end
 

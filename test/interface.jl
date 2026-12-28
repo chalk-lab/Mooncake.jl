@@ -49,8 +49,12 @@ mutable struct MaybeInitBox
     MaybeInitBox(x::Float64) = new(x)
 end
 
-# A width-N slot whose lane k carries the direction `dxs[k]`.
-_lanes(x, dxs) = Mooncake._lift_from_lanes(x, dxs)
+mutable struct AtomicCounter
+    @atomic n::Int
+end
+# Forward mode has no rule for an atomic write.
+increment!(c::AtomicCounter) = (@atomic c.n += 1; nothing)
+Mooncake.@zero_derivative Mooncake.MinimalCtx Tuple{typeof(increment!),AtomicCounter}
 
 const CHUNK_SCALAR_EVAL_COUNT = Ref(0)
 struct CountedChunkScalarCall end
@@ -64,71 +68,6 @@ const PREPARE_COUNTER = Ref(0)
 _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
 
 @testset "interface" begin
-    @testset "forward input restoration" begin
-        @testset "restore pointer ownership" begin
-            n = big(3)^200
-            expected = deepcopy(n)
-            f = (x, arg) -> x[1]^2 + x[2]
-            x = [1.5, 2.0]
-            cache = Mooncake.prepare_derivative_cache(
-                f, x, n; config=Mooncake.Config(; chunk_size=1)
-            )
-            result = value_and_gradient!!(cache, f, x, n)
-            @test result == (4.25, (NoTangent(), [3.0, 1.0], NoTangent()))
-            GC.gc()
-            @test n == expected
-
-            r = Ref((1, [1.0]))
-            g = (x, r) -> (r[]=(2, r[][2]); sum(x))
-            cache = Mooncake.prepare_derivative_cache(g, x, r)
-            @test_throws "immutable component" value_and_gradient!!(cache, g, x, r)
-            @test x == [1.5, 2.0]
-        end
-
-        @testset "restore deleted-key layout" begin
-            d = Dict{Int,Float64}()
-            sizehint!(d, 8)
-            k1, k2 = [
-                k for k in 1:(10 ^ 4) if first(Base.hashindex(k, length(d.slots))) == 1
-            ][1:2]
-            d[k1] = 5.0
-            d[k2] = 7.0
-            delete!(d, k1)
-            @test d.keys[2] == k2
-            slots = copy(d.slots)
-            x = [1.5, 2.0]
-            f = (d, x) -> sum(x) * d[k2]
-            expected = value_and_gradient!!(prepare_gradient_cache(f, d, x), f, d, x)
-            for width in (1, 8)
-                cache = Mooncake.prepare_derivative_cache(
-                    f, d, x; config=Mooncake.Config(; chunk_size=width)
-                )
-                for _ in 1:2
-                    result = value_and_gradient!!(cache, f, d, x)
-                    @test TestUtils.has_equal_data(result, expected)
-                    @test d.slots == slots && d.keys[2] == k2
-                end
-            end
-        end
-
-        @static if VERSION >= v"1.11.0-rc4"
-            @testset "restore MemoryRef storage" begin
-                mem = Memory{Int}(undef, 2)
-                mem[:] = [3, 4]
-                memory_ref = memoryref(mem, 2)
-                f = (x, r) -> (r[] += 1; sum(x) * r[])
-                x = [1.0, 2.0]
-                cache = Mooncake.prepare_derivative_cache(
-                    f, x, memory_ref; config=Mooncake.Config(; chunk_size=1)
-                )
-                y, gradient = Mooncake.value_and_gradient!!(cache, f, x, memory_ref)
-                @test y == 15.0 && gradient[2] == [5.0, 5.0]
-                @test collect(mem) == [3, 4]
-                @test memory_ref.mem === mem && Core.memoryrefoffset(memory_ref) == 2
-            end
-        end
-    end
-
     @testset "$(typeof((f, x...)))" for (ȳ, f, x...) in Any[
         (1.0, (x, y) -> x * y + sin(x) * cos(y), 5.0, 4.0),
         ([1.0, 1.0], x -> [sin(x), sin(2x)], 3.0),
@@ -239,7 +178,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test occursin("friendly_tangents: true", forward_plain)
             @test occursin("chunk_size: 1", forward_plain)
             @test occursin("input_1: Float64 (scalar)", forward_plain)
-            @test occursin("output: Float64 (scalar)", forward_plain)
 
             forward_cache_chunk2 = Mooncake.prepare_derivative_cache(
                 (x, y) -> x * y + sin(x),
@@ -705,7 +643,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         fx_sp = (g, SimplePair(x, y))
         dfx_sp = (Mooncake.zero_tangent(g), SimplePair(dx, dy))
         z_sp = g(SimplePair(x, y))
-        debug_mode = get(kwargs, :debug_mode, false)
 
         @testset "Simple types" begin
             cache = Mooncake.prepare_derivative_cache(
@@ -725,36 +662,21 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test z_and_dz_tup isa Tuple{Float64,Float64}
             @test first(z_and_dz_tup) == z
             @test last(z_and_dz_tup) == dz
-
-            rule2 = Mooncake.build_frule(fx...; chunk_size=2, debug_mode)
-            z_chunk = Mooncake.value_and_derivative!!(
-                rule2,
-                Mooncake.zero_lifted(Val(2), f),
-                _lanes(x, (dx, 0.0)),
-                _lanes(y, (0.0, dy)),
-            )
-            @test Mooncake.primal(z_chunk) == z
-            @test Mooncake.tangent(z_chunk, 1) == dx * y + dx * (-sin(x))
-            @test Mooncake.tangent(z_chunk, 2) == x * dy
         end
 
         @testset "Array inputs" begin
             f_arr = x -> sum(abs2, x)
             x_arr = [x, y]
-            dx_arr_1 = [dx, 0.0]
-            dx_arr_2 = [0.0, dy]
 
             cache_arr = Mooncake.prepare_derivative_cache(
                 f_arr, x_arr; config=Mooncake.Config(; kwargs...)
             )
-            z_arr_chunk = Mooncake.value_and_derivative!!(
-                Mooncake.build_frule(f_arr, x_arr; chunk_size=2, debug_mode),
-                Mooncake.zero_lifted(Val(2), f_arr),
-                _lanes(x_arr, (dx_arr_1, dx_arr_2)),
+            z_and_dz_arr = Mooncake.value_and_derivative!!(
+                cache_arr, (f_arr, Mooncake.zero_tangent(f_arr)), (x_arr, [dx, dy])
             )
-            @test Mooncake.primal(z_arr_chunk) == sum(abs2, x_arr)
-            @test Mooncake.tangent(z_arr_chunk, 1) == 2 * x * dx
-            @test Mooncake.tangent(z_arr_chunk, 2) == 2 * y * dy
+            @test z_and_dz_arr isa Tuple{Float64,Float64}
+            @test first(z_and_dz_arr) == sum(abs2, x_arr)
+            @test last(z_and_dz_arr) ≈ 2 * x * dx + 2 * y * dy
         end
 
         @testset "Non-differentiable outputs" begin
@@ -762,14 +684,9 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             cache_int = Mooncake.prepare_derivative_cache(
                 f_int, x; config=Mooncake.Config(; kwargs...)
             )
-            z_int_chunk = Mooncake.value_and_derivative!!(
-                Mooncake.build_frule(f_int, x; chunk_size=2, debug_mode),
-                Mooncake.zero_lifted(Val(2), f_int),
-                _lanes(x, (dx, dy)),
-            )
-            @test Mooncake.primal(z_int_chunk) == 1
-            @test Mooncake.tangent(z_int_chunk, 1) == Mooncake.NoTangent()
-            @test Mooncake.tangent(z_int_chunk, 2) == Mooncake.NoTangent()
+            @test Mooncake.value_and_derivative!!(
+                cache_int, (f_int, Mooncake.zero_tangent(f_int)), (x, dx)
+            ) == (1, Mooncake.NoTangent())
         end
 
         @testset "Structured types" begin
@@ -800,44 +717,61 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         @testset "Tuple-like inputs" begin
             f_tuple = t -> t[1]^2 + sin(t[2])
             tuple_x = (x, y)
-            z_tuple = Mooncake.value_and_derivative!!(
-                Mooncake.build_frule(f_tuple, tuple_x; chunk_size=2, debug_mode),
-                Mooncake.zero_lifted(Val(2), f_tuple),
-                _lanes(tuple_x, ((dx, 0.0), (0.0, dy))),
+            cache_tuple = Mooncake.prepare_derivative_cache(
+                f_tuple,
+                tuple_x;
+                config=Mooncake.Config(; friendly_tangents=true, kwargs...),
             )
-            @test Mooncake.primal(z_tuple) == x^2 + sin(y)
-            @test Mooncake.tangent(z_tuple, 1) == 2 * x * dx
-            @test Mooncake.tangent(z_tuple, 2) == cos(y) * dy
+            z_and_dz_tuple = Mooncake.value_and_derivative!!(
+                cache_tuple, (f_tuple, Mooncake.zero_tangent(f_tuple)), (tuple_x, (dx, dy))
+            )
+            @test z_and_dz_tuple isa Tuple{Float64,Float64}
+            @test first(z_and_dz_tuple) == x^2 + sin(y)
+            @test last(z_and_dz_tuple) ≈ 2 * x * dx + cos(y) * dy
+
+            f_named = nt -> nt.a * sin(nt.b)
+            named_x = (; a=x, b=y)
+            cache_named = Mooncake.prepare_derivative_cache(
+                f_named,
+                named_x;
+                config=Mooncake.Config(; friendly_tangents=true, kwargs...),
+            )
+            z_and_dz_named = Mooncake.value_and_derivative!!(
+                cache_named,
+                (f_named, Mooncake.zero_tangent(f_named)),
+                (named_x, (; a=dx, b=dy)),
+            )
+            @test z_and_dz_named isa Tuple{Float64,Float64}
+            @test first(z_and_dz_named) == x * sin(y)
+            @test last(z_and_dz_named) ≈ dx * sin(y) + x * cos(y) * dy
         end
 
-        @testset "Prepared forward chunks" begin
-            if debug_mode
+        @testset "Chunk path fast path" begin
+            if get(kwargs, :debug_mode, false)
                 @test true
             else
                 scalar_f = CountedChunkScalarCall()
-                CHUNK_SCALAR_EVAL_COUNT[] = 0
-                z_scalar = Mooncake.value_and_derivative!!(
-                    Mooncake.prepare_derivative_cache(scalar_f, x, y),
-                    Mooncake.zero_lifted(Val(2), scalar_f),
-                    _lanes(x, (dx, 0.0)),
-                    _lanes(y, (0.0, dy)),
+                scalar_cache = Mooncake.prepare_derivative_cache(
+                    scalar_f,
+                    x,
+                    y;
+                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
                 )
-                @test (Mooncake.primal(z_scalar), Mooncake.tangent(z_scalar, 1)) ==
-                    (z, dx * y + dx * (-sin(x)))
-                @test Mooncake.tangent(z_scalar, 2) == x * dy
+                CHUNK_SCALAR_EVAL_COUNT[] = 0
+                @test Mooncake.value_and_gradient!!(scalar_cache, scalar_f, x, y) ==
+                    (z, (Mooncake.NoTangent(), y - sin(x), x))
                 @test CHUNK_SCALAR_EVAL_COUNT[] == 1
 
                 array_f = CountedChunkArrayCall()
                 x_arr = [x, y]
-                CHUNK_ARRAY_EVAL_COUNT[] = 0
-                z_array = Mooncake.value_and_derivative!!(
-                    Mooncake.prepare_derivative_cache(array_f, x_arr),
-                    Mooncake.zero_lifted(Val(2), array_f),
-                    _lanes(x_arr, ([dx, 0.0], [0.0, dy])),
+                array_cache = Mooncake.prepare_derivative_cache(
+                    array_f,
+                    x_arr;
+                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
                 )
-                @test Mooncake.primal(z_array) == sum(abs2, x_arr)
-                @test Mooncake.tangent(z_array, 1) == 2 * x * dx
-                @test Mooncake.tangent(z_array, 2) == 2 * y * dy
+                CHUNK_ARRAY_EVAL_COUNT[] = 0
+                @test Mooncake.value_and_gradient!!(array_cache, array_f, x_arr) ==
+                    (sum(abs2, x_arr), (Mooncake.NoTangent(), 2 .* x_arr))
                 @test CHUNK_ARRAY_EVAL_COUNT[] == 1
             end
         end
@@ -874,6 +808,31 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 @test Mooncake.value_and_gradient!!(shrink_cache, shrink, [x, y])[2][2] ==
                     [2x, 2y]
             end
+
+            # Each chunk sees the original contents of a `Dict`, a `MemoryRef` and an
+            # atomic field.
+            bump = (v, d, r, c) -> (d[1] += 1; r[] += 1; increment!(c); sum(v) * d[1] * r[])
+            bump_args = (
+                [x, y],
+                Dict(1 => 2),
+                VERSION >= v"1.11" ? [3].ref : Ref(3),
+                AtomicCounter(4),
+            )
+            bump_cache = Mooncake.prepare_derivative_cache(
+                bump, bump_args...; config=Mooncake.Config(; chunk_size=1, kwargs...)
+            )
+            bump_grad = Mooncake.value_and_gradient!!(bump_cache, bump, bump_args...)[2]
+            @test bump_grad[2] == [12.0, 12.0]
+            @test bump_args[2] == Dict(1 => 2) && bump_args[3][] == 3
+            @test bump_args[4].n == 4
+
+            # A mutation through one position shows at the other; both report the total.
+            same_f, same = (a, b) -> (a .*= 2; sum(a .* b)), [1.0, 2.0, 3.0]
+            same_cache = Mooncake.prepare_derivative_cache(
+                same_f, same, same; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(same_cache, same_f, same, same) ==
+                (56.0, (Mooncake.NoTangent(), 8 * same, 8 * same))
 
             f_struct = v -> v[1].hi * v[1].lo
             struct_x = [TwoFieldFloat(1.0, 2.0)]
@@ -1094,7 +1053,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ) == (sum(abs2, singleton_x_arr), (array_f, 2 .* singleton_x_arr))
                 @test CHUNK_ARRAY_EVAL_COUNT[] == 1
 
-                # Regression: _validate_prepared_cache_inputs must not allocate.
+                # Regression: _check_fits_cache must not allocate.
                 # length-5 vector: a single chunk.
                 x5 = collect(1.0:5.0)
                 f5 = x -> sum(abs2, x)
@@ -1210,7 +1169,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x_jac;
                 config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
             )
-            @test_throws "value_and_jacobian!! only supports AbstractVector outputs" Mooncake.value_and_jacobian!!(
+            @test_throws "value_and_jacobian!! output" Mooncake.value_and_jacobian!!(
                 scalar_out_fwd_cache, sum, x_jac
             )
 
@@ -1219,7 +1178,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x_jac;
                 config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
             )
-            @test_throws "value_and_jacobian!! only supports AbstractVector outputs" Mooncake.value_and_jacobian!!(
+            @test_throws "value_and_jacobian!! output" Mooncake.value_and_jacobian!!(
                 scalar_out_rev_cache, sum, x_jac
             )
 
@@ -1345,13 +1304,13 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 x = [1.0, 2.0]
                 y = [3.0]
                 cache1 = prepare_hvp_cache(sum, x)
-                @test_throws ArgumentError value_and_hvp!!(cache1, sum, [1.0], x)
+                @test_throws DimensionMismatch value_and_hvp!!(cache1, sum, [1.0], x)
 
                 cache2 = prepare_hvp_cache(f, x, y)
-                @test_throws ArgumentError value_and_hvp!!(cache2, f, ([1.0], [0.0]), x, y)
+                @test_throws DimensionMismatch value_and_hvp!!(
+                    cache2, f, ([1.0], [0.0]), x, y
+                )
 
-                # A struct-shaped primal has no `size`, so the check must skip it rather
-                # than throw a MethodError from `axes`.
                 g(p::SimplePair) = p.x1^2 + p.x2^2
                 p = SimplePair(3.0, 4.0)
                 v = Mooncake.Tangent((; x1=1.0, x2=0.0))
