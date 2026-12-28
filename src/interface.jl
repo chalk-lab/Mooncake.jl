@@ -1292,7 +1292,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
         end
     end
     total_dim = tangent_dim(input_primals)
-    backups = _backup_mutables!(IdDict{Any,Any}(), x)
+    saved = deep_copyto!!(IdDict{Any,Any}(), x)
     W = max(getfield(cache, :gradient_chunk_size), 1)
     local y
     for start in 1:W:max(total_dim, 1)
@@ -1309,7 +1309,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             output = value_and_derivative!!(cache, lifted...)
         finally
             # An in-place `f` must not compound across chunks or leak to the caller.
-            _restore_mutables!(backups)
+            deep_copyto!!(x, saved)
         end
         if start == 1
             y = primal(output)
@@ -1335,28 +1335,42 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
     )
 end
 
-# Not a `deepcopy`, which can reorder `Dict` slots and so misplace gradient entries.
-# Not backed up: RNGs must keep advancing, a restored `BigInt` could point at freed memory,
-# and nothing mutates a compiled closure's cyclic reflection objects.
-function _backup_mutables!(backups::IdDict{Any,Any}, x)
-    isbits(x) && return backups
-    x isa Union{Type,Module,Core.TypeName,Core.OpaqueClosure,MistyClosure} && return backups
-    x isa Union{AbstractRNG,BigInt,BigFloat} && return backups
-    haskey(backups, x) && return backups
+"""
+    deep_copyto!!(saved::IdDict{Any,Any}, x)
+    deep_copyto!!(x::Tuple, saved::IdDict{Any,Any})
+
+Save the contents of the mutable objects reachable from `x` in `saved`, or write them back.
+
+Like `copyto!`, this copies the second argument into the first, but it follows references as
+`deepcopy` does. Unlike `deepcopy`, it makes no second `x`: `saved` maps each object to a
+shallow copy of its contents, and restoring refills the same objects. Identities, aliases and
+`Dict` order survive, even if a field was replaced or an array resized in between.
+
+Not saved: RNGs, `BigInt`s, `BigFloat`s, types, modules, compiled closures and the elements of a
+`Core.SimpleVector`. A field undefined when saved is not cleared again, and restoring a changed
+`@atomic` field throws.
+"""
+function deep_copyto!!(saved::IdDict{Any,Any}, x)
+    isbits(x) && return saved
+    # Not saved: RNGs must keep advancing, a restored `BigInt` could point at freed memory,
+    # and nothing mutates a compiled closure's cyclic reflection objects.
+    x isa Union{Type,Module,Core.TypeName,Core.OpaqueClosure,MistyClosure} && return saved
+    x isa Union{AbstractRNG,BigInt,BigFloat} && return saved
+    haskey(saved, x) && return saved
     if x isa DenseArray && (x isa _BuiltinArrays || isbitstype(eltype(x)))
-        backups[x] = copy(x)
-        isbitstype(eltype(x)) && return backups
-        foreach(i -> isassigned(x, i) && _backup_mutables!(backups, x[i]), eachindex(x))
+        saved[x] = copy(x)
+        isbitstype(eltype(x)) && return saved
+        foreach(i -> isassigned(x, i) && deep_copyto!!(saved, x[i]), eachindex(x))
     else
         fields = Tuple(n => getfield(x, n) for n in 1:nfields(x) if isdefined(x, n))
-        ismutable(x) && (backups[x] = fields)
-        foreach(p -> _backup_mutables!(backups, last(p)), fields)
+        ismutable(x) && (saved[x] = fields)
+        foreach(p -> deep_copyto!!(saved, last(p)), fields)
     end
-    return backups
+    return saved
 end
 
-function _restore_mutables!(backups::IdDict{Any,Any})
-    for (obj, old) in backups
+function deep_copyto!!(x::Tuple, saved::IdDict{Any,Any})
+    for (obj, old) in saved
         if old isa Tuple
             for (n, v) in old
                 getfield(obj, n) === v || setfield!(obj, n, v)
@@ -1366,7 +1380,7 @@ function _restore_mutables!(backups::IdDict{Any,Any})
             copyto!(obj, old)
         end
     end
-    return nothing
+    return x
 end
 
 # Scalar `value_and_gradient!!` fast path: a single width-1 forward evaluation. A
