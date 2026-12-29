@@ -1817,6 +1817,18 @@ end
             @test Mooncake.tangent(d, 1) == real(dot(x, dx)) / norm(x)
         end
 
+        # A complex leaf has two partials per element, both infinite here at zero.
+        root(z) = sqrt(real(z) + imag(z))
+        roots(x) = sum(y -> sum(root.(y)) + sum(root, y), (x, complex.(x)))
+        @testset "zero seeds at an infinite derivative" begin
+            x = CuArray([0.0, 4.0])
+            grad(cache, f) = Array(Mooncake.value_and_gradient!!(cache, f, x)[2][2])
+            fwd = grad(Mooncake.prepare_derivative_cache(roots, x), roots)
+            @test !isfinite(fwd[1]) && fwd[2] == 1
+            zeroed(x) = 0.0 * roots(x)
+            @test iszero(grad(Mooncake.prepare_gradient_cache(zeroed, x), zeroed))
+        end
+
         @testset "unsafe_free! frule!! / rrule!!" begin
             # unsafe_free! releases GPU memory early; pure side-effect, no gradient.
             # Forward frees the primal and partial storage; both modes return canonical

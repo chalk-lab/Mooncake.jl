@@ -4656,22 +4656,22 @@ function _gpu_foreach_jvp_leaf(flat_pargs, flat_tangents, visit!)
     return nothing
 end
 
+# A zero lane or cotangent `d` must give zero even where the partial is Inf or NaN. Test a
+# complex `d` whole: masking each part can turn the NaN of `sqrt` at 0 along `im` into zero.
+@inline function _seeded_partial(d, o, slot)
+    return Nfwd._nfwd_zero_mask(d, Nfwd._nfwd_dual_partial(o, slot))
+end
+
 function _gpu_accumulate_jvp!(dy, flat_pargs, flat_tangents, dual_out)
     _gpu_foreach_jvp_leaf(
         flat_pargs,
         flat_tangents,
         (meta, t_eff) -> begin
             if meta.dof == 1
-                dy .+=
-                    broadcast(o -> Nfwd._nfwd_dual_partial(o, meta.slot1), dual_out) .*
-                    t_eff
+                dy .+= _seeded_partial.(t_eff, dual_out, meta.slot1) .* t_eff
             elseif meta.dof == 2
-                dy .+=
-                    broadcast(o -> Nfwd._nfwd_dual_partial(o, meta.slot1), dual_out) .*
-                    real.(t_eff)
-                dy .+=
-                    broadcast(o -> Nfwd._nfwd_dual_partial(o, meta.slot2), dual_out) .*
-                    imag.(t_eff)
+                dy .+= _seeded_partial.(t_eff, dual_out, meta.slot1) .* real.(t_eff)
+                dy .+= _seeded_partial.(t_eff, dual_out, meta.slot2) .* imag.(t_eff)
             end
         end,
     )
@@ -4682,7 +4682,7 @@ function _gpu_reduced_jvp(out, px, dx, y, dims, offset=0)
     meta = _gpu_leaf_slot_meta(px, offset)
     if meta.dof == 1
         return sum(
-            Base.broadcasted((o, t) -> Nfwd._nfwd_dual_partial(o, meta.slot1) * t, out, dx);
+            Base.broadcasted((o, t) -> _seeded_partial(t, o, meta.slot1) * t, out, dx);
             dims,
             init=zero(eltype(y)),
         )
@@ -4690,8 +4690,8 @@ function _gpu_reduced_jvp(out, px, dx, y, dims, offset=0)
         return sum(
             Base.broadcasted(
                 (o, t) ->
-                    Nfwd._nfwd_dual_partial(o, meta.slot1) * real(t) +
-                    Nfwd._nfwd_dual_partial(o, meta.slot2) * imag(t),
+                    _seeded_partial(t, o, meta.slot1) * real(t) +
+                    _seeded_partial(t, o, meta.slot2) * imag(t),
                 out,
                 dx,
             );
@@ -4725,7 +4725,7 @@ function _gpu_accum_pullback!(
         meta = _gpu_leaf_slot_meta(pa, offset)
         if meta.dof == 1
             contrib = Base.broadcasted(
-                (o, d) -> real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot1)),
+                (o, d) -> real(conj(d) * _seeded_partial(d, o, meta.slot1)),
                 dual_out,
                 dy_out,
             )
@@ -4743,8 +4743,8 @@ function _gpu_accum_pullback!(
         elseif meta.dof == 2
             contrib = Base.broadcasted(
                 (o, d) -> complex(
-                    real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot1)),
-                    real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot2)),
+                    real(conj(d) * _seeded_partial(d, o, meta.slot1)),
+                    real(conj(d) * _seeded_partial(d, o, meta.slot2)),
                 ),
                 dual_out,
                 dy_out,
@@ -4774,14 +4774,14 @@ function _gpu_reduced_pullback!(px, dx, dual_out, dy)
     meta = _gpu_leaf_slot_meta(px, 0)
     if meta.dof == 1
         contrib = broadcast(
-            (o, d) -> real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot1)), dual_out, dy
+            (o, d) -> real(conj(d) * _seeded_partial(d, o, meta.slot1)), dual_out, dy
         )
         dx .+= contrib
     elseif meta.dof == 2
         contrib = broadcast(
             (o, d) -> complex(
-                real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot1)),
-                real(conj(d) * Nfwd._nfwd_dual_partial(o, meta.slot2)),
+                real(conj(d) * _seeded_partial(d, o, meta.slot1)),
+                real(conj(d) * _seeded_partial(d, o, meta.slot2)),
             ),
             dual_out,
             dy,
