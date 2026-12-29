@@ -1196,7 +1196,7 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
         return ForwardCache(
             rule,
             tuple_map(zero_tangent, fx),
-            _copy_output(fx),
+            FriendlyTangentCache{AsPrimal}(_copy_output(fx)),
             gradient_chunk_size,
             gradient_chunk_size_auto,
             input_specs,
@@ -1220,7 +1220,8 @@ end
 function _check_not_owned(fx::Tuple, cache::ForwardCache)
     seed = getfield(cache, :gradient_seed)
     seeded = isnothing(seed) ? () : (last(seed)..., map(s -> tangent(s).primal, seed[2])...)
-    friendly = something(getfield(cache, :friendly_gradients), ())
+    dests = getfield(cache, :friendly_gradients)
+    friendly = isnothing(dests) ? () : dests.buffer
     return _check_not_owned(fx, (friendly..., seeded...))
 end
 
@@ -1277,16 +1278,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
         native_gradients = increment!!(native_gradients, tangent(seed, 1))
     end
 
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, input_primals)
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-    )
+    return y, _friendly_tangents(cache.friendly_gradients, input_primals, native_gradients)
 end
 
 """
@@ -1351,16 +1343,7 @@ end
     y = primal(output)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
     native_gradients = (NoTangent(), last(unlift(output)))
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, x))
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-    )
+    return y, _friendly_tangents(cache.friendly_gradients, (f, x), native_gradients)
 end
 
 # Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
@@ -1427,12 +1410,7 @@ function value_and_gradient!!(
     end
     fits || return _generic_gradient(cache, f_slot, arg_seeds, f, xs)
     native_gradients = (NoTangent(), grad_bufs...)
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, xs...))
-    return y,
-    tangent_to_primal_internal!!(friendly_gradients, native_gradients, IdDict{Any,Any}())
+    return y, _friendly_tangents(cache.friendly_gradients, (f, xs...), native_gradients)
 end
 
 # The generic method cannot infer `y`; the chunk rule's output type keeps it unboxed.
