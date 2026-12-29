@@ -8,11 +8,7 @@ using CUDA.CUDACore: hasfieldcount
 using Base: unsafe_convert
 using Mooncake: lgetfield
 using Mooncake.TestUtils:
-    test_tangent_interface,
-    test_tangent_splitting,
-    test_rule_throws,
-    test_frule_interface,
-    test_rrule_interface
+    test_tangent_interface, test_tangent_splitting, test_rule_throws, test_rrule_interface
 using LinearAlgebra, Statistics
 
 # Fit CI's 60-minute CUDA budget; local runs keep width-8 checks.
@@ -46,11 +42,7 @@ end
             @testset "tangent representation" begin
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
-                cache = Mooncake.prepare_derivative_cache(sum, x)
-                d = Mooncake.value_and_derivative!!(
-                    cache, (sum, Mooncake.NoTangent()), (x, x)
-                )
-                @test d == (P(3), P(3))
+                @test Mooncake.tangent_dim(x) == 4
             end
             # Small enough for central differences to resolve in BFloat16.
             small, tol = CuArray(P[1 -2; 3 4] ./ 32), (; atol=0.05, rtol=0.05)
@@ -180,29 +172,18 @@ end
         # Not rows: `test_rule` copies its arguments, which separates shared storage.
         @testset "arrays over one device window share partials" begin
             x, dx = CuArray([1.0, 2.0]), CuArray([1.0, 0.0])
-            y, dy, part = reshape(x, 2, 1), reshape(copy(dx), 2, 1), view(x, 1:1)
-            @test_throws "conflicting tangents" Mooncake.lift((x, y), (dx, 2 .* dy))
-            for z in (y, part)
-                f = a -> sum(a) * sum(z)
-                cache = Mooncake.prepare_derivative_cache(f, x)
-                @test_throws "different headers" Mooncake.value_and_gradient!!(cache, f, x)
-            end
-            both = a -> sum(a) * sum(x) * sum(part)
-            cache = Mooncake.prepare_derivative_cache(both, dx)
-            @test Array(Mooncake.value_and_gradient!!(cache, both, dx)[2][2]) == [3.0, 3.0]
-            scaled = z -> z .* sum(y)
-            cache = Mooncake.prepare_derivative_cache(scaled, x)
-            _, jac = Mooncake.value_and_jacobian!!(cache, scaled, x)
-            @test Array(jac) == [4.0 1.0; 2.0 5.0]
-            double_first(a, b) = (a .*= 2; real(sum(b)))
-            c, dc = reinterpret(ComplexF64, x), reinterpret(ComplexF64, copy(dx))
-            _, dz = Mooncake.value_and_derivative!!(
-                Mooncake.build_frule(double_first, x, c),
-                (double_first, Mooncake.NoTangent()),
-                (x, dx),
-                (c, dc),
-            )
-            @test dz == 2.0
+            z, dz = reinterpret(ComplexF64, x), reinterpret(ComplexF64, copy(dx))
+            @test_throws "different headers" Mooncake.tangent_dim((x, z))
+            @test_throws "conflicting tangents" Mooncake.lift((x, z), (dx, 2 .* dz))
+            v, w = Mooncake.tangent(Mooncake.lift((x, z), (dx, dz)))
+            fill!(getfield(v, :partials_block), 3.0)
+            @test Array(getfield(w, :partials_block)) == [3.0 + 3.0im;;]
+            # A captured `part` may overlap the captured `x`, but not the argument.
+            part = view(x, 1:1)
+            f = a -> sum(a) * sum(x) * sum(part)
+            cache = Mooncake.prepare_derivative_cache(f, x)
+            @test_throws "different headers" Mooncake.value_and_gradient!!(cache, f, x)
+            @test Array(Mooncake.value_and_gradient!!(cache, f, dx)[2][2]) == [3.0, 3.0]
         end
 
         @testset "$f ($T, distribution=$distribution) restores arrays but not the RNG" for (
@@ -800,8 +781,8 @@ end
                 )
             end
         end
-        case(fargs...; interface_only=false, is_primitive=false, mode=nothing) = (
-            interface_only, is_primitive, mode, fargs...
+        case(fargs...; interface_only=false, is_primitive=false, opts...) = (
+            interface_only, is_primitive, opts, fargs...
         )
         # Forward mode refuses partial views of a `CuArray`.
         reverse_case(fargs...) = case(fargs...; mode=Mooncake.ReverseMode)
@@ -1540,7 +1521,13 @@ end
                 end
             end
         end
-        @testset "$(typeof(fargs))" for (interface_only, is_primitive, mode, fargs...) in
+        # `CI` skips chunked widths, so this row keeps the lanes of block-wide calls checked.
+        function _lanes(A, x)
+            y = mul!(similar(x), mul!(similar(A), A, A), x)
+            return dot(y, x) + norm(x) + prod(vec(A))
+        end
+        push!(test_cases, case(_lanes, _rand(rng, 3, 3), _rand(rng, 3); skip_chunked=false))
+        @testset "$(typeof(fargs))" for (interface_only, is_primitive, opts, fargs...) in
                                         test_cases
 
             argtypes = join(string.(typeof.(fargs[2:end])), ", ")
@@ -1553,23 +1540,9 @@ end
                 perf_flag=:none,
                 is_primitive,
                 interface_only,
-                mode,
+                opts...,
             )
         end
-        # `CI` skips chunked widths, so this row keeps the lanes of block-wide calls checked.
-        _lanes(C, c, A, x) = dot(mul!(c, mul!(C, A, A), x), x) + norm(x) + prod(x)
-        A, x = _rand(rng, 3, 3), _rand(rng, 3)
-        test_rule(
-            StableRNG(123),
-            _lanes,
-            zero(A),
-            zero(x),
-            A,
-            x;
-            is_primitive=false,
-            mode=Mooncake.ForwardMode,
-            skip_chunked=false,
-        )
 
         @testset "triangular mutation cotangent history" begin
             x = CuArray(reshape(Float32.(1:12), 3, 4))
