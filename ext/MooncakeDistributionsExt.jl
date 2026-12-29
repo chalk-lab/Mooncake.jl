@@ -209,14 +209,6 @@ function _check_dims(d::Distributions.ProductDistribution, x::AbstractArray)
     throw(DimensionMismatch(lazy"x has size $(size(x)), expected $(size(d))"))
 end
 
-# A `Fill` mean shares one scalar partial across every element.
-struct _ConstLane{P}
-    value::P
-end
-Base.@propagate_inbounds Base.getindex(c::_ConstLane, ::Int) = c.value
-_mean_lane(μ̇::Nfwd.NDualArray, k::Int) = Nfwd.tangent_view(μ̇, k)
-_mean_lane(μ̇, k::Int) = _ConstLane(μ̇.fields.value.partials[k])
-
 # A `Vector` mean carries its gradient in fdata; a `Fill` mean carries it in rdata, which
 # leaves the distribution with no fdata at all.
 _mean_fdata(::CoDual{<:ScalMvNormal,NoFData}) = NoFData()
@@ -261,7 +253,11 @@ function frule!!(
         total / variance
     end
     dy = ntuple(Val(N)) do k
-        dm = _mean_lane(dd.μ, k)
+        dm = if dp.μ isa Fill
+            Fill(dd.μ.fields.value.partials[k], size(dp.μ))
+        else
+            Nfwd.tangent_view(dd.μ, k)
+        end
         acc = zero(P)
         @inbounds @simd for i in eachindex(px)
             acc += (px[i] - dp.μ[i]) * (dx[k][i] - dm[i])
@@ -323,7 +319,7 @@ function frule!!(
     y = -P(0.5) * (length(px) * log(P(2π)) + y)
     lanes = ntuple(Val(N)) do k
         ẋ = ẋs[k]
-        μ̇ = _mean_lane(ḋ.μ, k)
+        μ̇ = Nfwd.tangent_view(ḋ.μ, k)
         v̇ = Nfwd.tangent_view(ḋ.Σ.fields.diag, k)
         acc = zero(P)
         @inbounds @simd for i in eachindex(px, dp.μ, variance)
@@ -550,7 +546,7 @@ function frule!!(
     blk = getfield(V, :partials_block)
     for k in 1:Nw
         ẋ = ẋs[k]
-        μ̇ = _mean_lane(ḋ.μ, k)
+        μ̇ = Nfwd.tangent_view(ḋ.μ, k)
         v̇ = Nfwd.tangent_view(ḋ.Σ.fields.diag, k)
         lane = view(blk, k, :)
         @inbounds for j in axes(px, 2)
@@ -632,7 +628,7 @@ function frule!!(
     y = -P(0.5) * (length(px) * log(P(2π)) + size(px, 2) * sum(log, variance) + mahalanobis)
     lanes = ntuple(Val(Nw)) do k
         ẋ = ẋs[k]
-        μ̇ = _mean_lane(ḋ.μ, k)
+        μ̇ = Nfwd.tangent_view(ḋ.μ, k)
         v̇ = Nfwd.tangent_view(ḋ.Σ.fields.diag, k)
         acc = zero(P)
         @inbounds for j in axes(px, 2)
@@ -708,7 +704,7 @@ function frule!!(
     blk = getfield(V, :partials_block)
     for k in 1:Nw
         ẋ = ẋs[k]
-        μ̇ = _mean_lane(ḋ.μ, k)
+        μ̇ = Nfwd.tangent_view(ḋ.μ, k)
         v̇ = ḋ.Σ.fields.value.partials[k]
         lane = view(blk, k, :)
         @inbounds for j in axes(px, 2)
@@ -792,7 +788,7 @@ function frule!!(
     y = -P(0.5) * (length(px) * log(P(2π)) + length(px) * log(variance) + mahalanobis)
     lanes = ntuple(Val(Nw)) do k
         ẋ = ẋs[k]
-        μ̇ = _mean_lane(ḋ.μ, k)
+        μ̇ = Nfwd.tangent_view(ḋ.μ, k)
         v̇ = ḋ.Σ.fields.value.partials[k]
         acc = zero(P)
         @inbounds for j in axes(px, 2)
@@ -877,7 +873,7 @@ function frule!!(
         dL = _factor_tangent(
             dp.Σ.chol, Matrix(Nfwd.tangent_view(dd.Σ.fields.chol.fields.factors, k))
         )
-        perturbed = L \ ((dx[k] .- _mean_lane(dd.μ, k)) - dL * standardized)
+        perturbed = L \ ((dx[k] .- Nfwd.tangent_view(dd.μ, k)) - dL * standardized)
         logdet_derivative = _logdet_derivative(L, dL)
         @inbounds for j in axes(px, 2)
             dy[k][j] =
@@ -941,8 +937,10 @@ function frule!!(
             dp.Σ.chol, Matrix(Nfwd.tangent_view(dd.Σ.fields.chol.fields.factors, k))
         )
         -(
-            n * _logdet_derivative(L, dL) +
-            dot(standardized, L \ ((dx[k] .- _mean_lane(dd.μ, k)) - dL * standardized))
+            n * _logdet_derivative(L, dL) + dot(
+                standardized,
+                L \ ((dx[k] .- Nfwd.tangent_view(dd.μ, k)) - dL * standardized),
+            )
         )
     end
     return _lift_from_lanes(y, dy)

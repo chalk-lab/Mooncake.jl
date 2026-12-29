@@ -10,6 +10,9 @@ import Mooncake:
     @is_primitive,
     arrayify,
     frule!!,
+    lane_gather!,
+    lane_scatter!,
+    lane_scratch,
     primal,
     rrule!!,
     zero_rdata
@@ -81,15 +84,6 @@ end
     typeof(Distances._pairwise!),M,StridedMatrix{P},StridedMatrix{P},StridedMatrix{P}
 } where {M<:PairwiseMetric,P<:BlasRealFloat}
 
-# BLAS requires unit row stride; a single lane can use its storage directly when it has it.
-function _dense_lane_scratch(lanes)
-    if length(lanes) == 1 && stride(first(lanes), 1) == 1
-        first(lanes)
-    else
-        similar(first(lanes))
-    end
-end
-
 function frule!!(
     ::Lifted{typeof(Distances._pairwise!),N},
     dist::Lifted{M,N},
@@ -98,16 +92,17 @@ function frule!!(
 ) where {N,M<:PairwiseMetric,P<:BlasRealFloat}
     pdist = primal(dist)
     pr, drs = arrayify(r)
-    pA, dAs = arrayify(A)
+    pA, sA = primal(A), lane_scratch(A)
     Distances._pairwise!(pdist, pr, pA)
-    sA, sr = _dense_lane_scratch(dAs), _dense_lane_scratch(drs)
+    # `syr2k!` needs unit row stride, which even a width-1 lane of a strided `r` may lack.
+    sr = N == 1 && stride(pr, 1) == 1 ? drs[1] : similar(pr)
     for k in 1:N
-        sA === dAs[k] || copyto!(sA, dAs[k])
-        dots = column_dots(pA, sA)
+        dA = lane_gather!(sA, A, k)
+        dots = column_dots(pA, dA)
 
         # `dA' * pA + pA' * dA` is symmetric, so one `syr2k!` over a single triangle does the
         # work of the two `gemm!`s the two-argument form needs.
-        BLAS.syr2k!('U', 'T', one(P), sA, pA, zero(P), sr)
+        BLAS.syr2k!('U', 'T', one(P), dA, pA, zero(P), sr)
 
         # Mirror that triangle into the full matrix. `_pairwise!` zeroes the diagonal of the
         # one-argument form exactly, so its derivative there is zero rather than the
@@ -134,21 +129,16 @@ function frule!!(
     B::Lifted{<:StridedMatrix{P},N},
 ) where {N,M<:PairwiseMetric,P<:BlasRealFloat}
     pdist = primal(dist)
-    pr, drs = arrayify(r)
-    pA, dAs = arrayify(A)
-    pB, dBs = arrayify(B)
+    pr, pA, pB = primal(r), primal(A), primal(B)
     Distances._pairwise!(pdist, pr, pA, pB)
-    sA = _dense_lane_scratch(dAs)
-    sB = _dense_lane_scratch(dBs)
-    sr = _dense_lane_scratch(drs)
+    sr, sA, sB = lane_scratch(r), lane_scratch(A), lane_scratch(B)
     for k in 1:N
-        sA === dAs[k] || copyto!(sA, dAs[k])
-        sB === dBs[k] || copyto!(sB, dBs[k])
-        mul!(sr, transpose(sA), pB)
-        mul!(sr, transpose(pA), sB, one(P), one(P))
-        sr .= 2 .* (column_dots(pA, sA) .+ transpose(column_dots(pB, sB)) .- sr)
-        euclidean_pushforward!(pdist, sr, pr)
-        sr === drs[k] || copyto!(drs[k], sr)
+        dr, dA, dB = lane_gather!(sr, r, k), lane_gather!(sA, A, k), lane_gather!(sB, B, k)
+        mul!(dr, transpose(dA), pB)
+        mul!(dr, transpose(pA), dB, one(P), one(P))
+        dr .= 2 .* (column_dots(pA, dA) .+ transpose(column_dots(pB, dB)) .- dr)
+        euclidean_pushforward!(pdist, dr, pr)
+        lane_scatter!(sr, r, k)
     end
     return r
 end
