@@ -742,6 +742,14 @@ end
     return throw(ArgumentError(msg))
 end
 
+# The array headers a value of type `T` can reach, capped at 2. Fewer than two cannot share
+# storage.
+function _max_array_headers(::Type{T}) where {T}
+    isbitstype(T) && return 0
+    T <: _BuiltinArrays && return isbitstype(eltype(T)) ? 1 : 2
+    isconcretetype(T) && isstructtype(T) && !ismutabletype(T) || return 2
+    return min(2, sum(i -> _max_array_headers(fieldtype(T, i)), 1:fieldcount(T); init=0))
+end
 # Whether no two positions of `y` can share storage. A value that might hold an array
 # elsewhere, such as a `Ref` or a `CuArray`, gives `false`.
 function _separate_storage(y::Tuple)

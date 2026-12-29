@@ -1718,7 +1718,7 @@ function test_lifted(rng::AbstractRNG, p; widths=(1, 8), cache_free::Bool=true)
                 @test_throws "must be concrete" Lifted{S,N}(p, tangent(r))
             end
         end
-        if Mooncake._shares_headers(p)
+        if Mooncake._has_aliased_arrays(p)
             @test_throws ArgumentError Mooncake.tangent_dim(p)
             @test_throws ArgumentError basis_lifted!!(z, ntuple(_ -> 1, N))
         else

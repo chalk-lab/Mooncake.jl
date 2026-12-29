@@ -321,7 +321,7 @@ function _refuse_partial_overlap!(d, x)
     lo, hi = x.offset, x.offset + sizeof(x)
     S = Vector{Tuple{Int,Int}}
     spans = get!(S, d, (x.data.rc, Val(:arg_spans)))::S
-    any(((l, h),) -> l < hi && lo < h, spans) && Mooncake._throw_shared_headers()
+    any(((l, h),) -> l < hi && lo < h, spans) && Mooncake._throw_aliased_arrays()
     d[Val(:in_args)]::Bool && push!(spans, (lo, hi))
     return nothing
 end

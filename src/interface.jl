@@ -1100,7 +1100,7 @@ may share storage with each other and with a header that does. `CuArray`s that o
 in part count separately.
 """
 function tangent_dim(x)
-    _shares_headers(x) && _throw_shared_headers()
+    _has_aliased_arrays(x) && _throw_aliased_arrays()
     return tangent_dim(zero_tangent(x), IdDict{Any,Any}())
 end
 # The two-argument methods count a tangent; custom tangent types extend them.
@@ -1255,7 +1255,7 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
     _check_not_owned(input_primals, cache)
     # Fresh per call: storage shared as the inputs share it now, sized as they are now.
     native_gradients = _zero_tangents(input_primals)
-    _shares_headers(f, x) && _throw_shared_headers()
+    _has_aliased_arrays(f, x) && _throw_aliased_arrays()
     total_dim = tangent_dim(native_gradients, IdDict{Any,Any}())
     # Never scale a basis tangent by a derivative: `Inf * 0` puts NaN in the other entries.
     derivatives = Vector{Float64}(undef, total_dim)
@@ -1676,7 +1676,7 @@ true
     f::F, x::Vararg{Any,N}; config=Config()
 ) where {F,N}
     N == 0 && throw(ArgumentError("prepare_hvp_cache requires at least one x argument"))
-    _shares_headers(f, x) && _throw_shared_headers()
+    _has_aliased_arrays(f, x) && _throw_aliased_arrays()
     # Built even on the derived path, which bypasses `grad_cache.rule`: it validates that
     # `f` returns an `IEEEFloat` and supplies the tangent buffers and `output_spec` below.
     grad_cache = prepare_gradient_cache(f, x...; config)
@@ -1818,7 +1818,7 @@ true
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     _check_fits_cache(cache.fwd_cache.input_specs, (cache.grad_f, x1))
-    _shares_headers(f, (x1,)) && _throw_shared_headers()
+    _has_aliased_arrays(f, (x1,)) && _throw_aliased_arrays()
     _check_fits_cache(cache.grad_cache, (f, x1))
     (f_val, grad), (_, hvp) = _value_and_derivative!!(
         _may_share_storage((f, x1)) ? _hvp_tangents : (_, dxs) -> dxs,
@@ -1837,7 +1837,7 @@ end
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     _check_fits_cache(cache.fwd_cache.input_specs, (cache.grad_f, all_x...))
-    _shares_headers(f, all_x) && _throw_shared_headers()
+    _has_aliased_arrays(f, all_x) && _throw_aliased_arrays()
     _check_fits_cache(cache.grad_cache, (f, all_x...))
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))

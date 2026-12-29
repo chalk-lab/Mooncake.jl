@@ -937,8 +937,8 @@ end
     end
 end
 
-# Records, while `_shares_headers` seeds a value, the first header to reach each storage and
-# every later header over a recorded storage.
+# Records, while `_has_aliased_arrays` seeds a value, the first header to reach each storage
+# and every later header over a recorded storage.
 struct StorageTracker
     owners::IdDict{Any,Any}
     later::Vector{Any}
@@ -2058,14 +2058,16 @@ end
 
 # ── Basis seeds ───────────────────────────────────────────────────────────────
 
+# Whether two distinct arrays in `x` share storage that carries a derivative.
+#
 # Headers over storage with degrees of freedom share one seed, so have no basis positions
 # of their own. A width-1 seed walks what a forward value holds, keyed on primal storage:
 # 1.10's reverse tangents give such headers separate storage.
 #
 # With `args`, `Val(:in_args)` lets an extension throw on arrays that overlap an argument's
 # only in part.
-function _shares_headers(x, args::Tuple=())
-    _max_array_headers(typeof((x, args...))) < 2 && return false
+function _has_aliased_arrays(x, args::Tuple=())
+    _may_share_storage((x, args...)) || return false
     tracker = StorageTracker(IdDict{Any,Any}(), Any[])
     c = IdDict{Any,Any}(Val(:visit_storage) => tracker)
     if !isempty(args)
@@ -2088,15 +2090,7 @@ function _derivative_shared(t::StorageTracker)
         return get!(() -> carries(t.owners[k]) ? t.owners[k] : p, hot, k) !== p
     end
 end
-# The array headers a value of type `T` can reach, capped at 2. Fewer than two cannot share
-# storage, so `_shares_headers` skips building their forward value.
-function _max_array_headers(::Type{T}) where {T}
-    isbitstype(T) && return 0
-    T <: _BuiltinArrays && return isbitstype(eltype(T)) ? 1 : 2
-    isconcretetype(T) && isstructtype(T) && !ismutabletype(T) || return 2
-    return min(2, sum(i -> _max_array_headers(fieldtype(T, i)), 1:fieldcount(T); init=0))
-end
-@noinline _throw_shared_headers() = throw(
+@noinline _throw_aliased_arrays() = throw(
     ArgumentError(
         "Two arguments or fields reach one array's storage through different headers, " *
         "such as an array and its `reshape`, an `Array` and its `Memory`, or a `CuArray` " *
@@ -2120,7 +2114,7 @@ with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of thi
 """
 @inline function basis_lifted!!(seed::Lifted{P,N,V}, slots::NTuple{N}) where {P,N,V}
     # An isbits V has nothing to mutate or share, so it needs neither the check nor a cache.
-    isbitstype(V) || (_shares_headers(primal(seed)) && _throw_shared_headers())
+    isbitstype(V) || (_has_aliased_arrays(primal(seed)) && _throw_aliased_arrays())
     dict = isbitstype(V) ? nothing : IdDict{Any,Any}()
     return Lifted{P,N}(
         primal(seed), _basis_lifted_internal!!(seed.rep, slots, Ref(0), dict)
