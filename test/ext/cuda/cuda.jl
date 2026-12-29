@@ -46,6 +46,11 @@ end
             @testset "tangent representation" begin
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
+                cache = Mooncake.prepare_derivative_cache(sum, x)
+                d = Mooncake.value_and_derivative!!(
+                    cache, (sum, Mooncake.NoTangent()), (x, x)
+                )
+                @test d == (P(3), P(3))
             end
             # Small enough for central differences to resolve in BFloat16.
             small, tol = CuArray(P[1 -2; 3 4] ./ 32), (; atol=0.05, rtol=0.05)
@@ -57,12 +62,17 @@ end
                 ("reshape", reshape, (x, (4,)), (;)),
                 ("view", view, (x, :, 1:1), (; is_primitive=false)),
                 ("getindex", getindex, (x, 1:1, :), (;)),
-                ("sum init", x -> sum(x; dims=1, init=P(2)), (x,), (; is_primitive=false)),
+                (
+                    "sum init",
+                    x -> sum(x; dims=1, init=P(0.125)),
+                    (small,),
+                    (; atol=0.1, rtol=0.1, is_primitive=false),
+                ),
                 (
                     "unsafe_free!",
                     x -> (y=copy(x); s=sum(y; dims=1); unsafe_free!(y); s),
-                    (x,),
-                    (; is_primitive=false),
+                    (small,),
+                    (; atol=0.1, rtol=0.1, is_primitive=false),
                 ),
                 ("copyto!", copyto!, (copy(x), x), (; is_primitive=false)),
                 (
@@ -177,6 +187,9 @@ end
                 cache = Mooncake.prepare_derivative_cache(f, x)
                 @test_throws "different headers" Mooncake.value_and_gradient!!(cache, f, x)
             end
+            both = a -> sum(a) * sum(x) * sum(part)
+            cache = Mooncake.prepare_derivative_cache(both, dx)
+            @test Array(Mooncake.value_and_gradient!!(cache, both, dx)[2][2]) == [3.0, 3.0]
             scaled = z -> z .* sum(y)
             cache = Mooncake.prepare_derivative_cache(scaled, x)
             _, jac = Mooncake.value_and_jacobian!!(cache, scaled, x)

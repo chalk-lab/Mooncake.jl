@@ -330,7 +330,8 @@ end
 function _over_block(::Type{V}, x, v::NDualArray{<:Any,N}) where {V,N}
     return V(x, derive(eltype(x), getfield(v, :partials_block), (size(x)..., N), 0))
 end
-_over_block(::Type, x::CuBFloatArray, v::CuArray) = reshape(v, size(x))
+# `reshape` returns `v` itself at equal sizes, and `unsafe_free!` of one alias frees both.
+_over_block(::Type, x::CuBFloatArray, v::CuArray) = derive(eltype(v), v, size(x), 0)
 for (factory, internal) in
     ((:zero_dual, :_zero_dual_internal), (:uninit_dual, :_uninit_dual_internal))
     @eval function Mooncake.$internal(w::Val, x::_CuDualArray, d::MaybeCache)
@@ -4840,8 +4841,6 @@ end
 
 # Rebuild lane `lane` of a Broadcasted's V as the reverse-shaped tangent the leaf
 # helpers take.
-# No derivative: `_check_gpu_bcast_captures` refuses a leaf whose partials this would drop.
-@inline _bc_tangent(_, _, _) = NoTangent()
 @inline _bc_tangent(v::Nfwd.NDual, _, lane) = v.partials[lane]
 @inline _bc_tangent(v::Nfwd.NDualArray, _, lane) = Nfwd.tangent_view(v, lane)
 @inline function _bc_tangent(v::Complex{Nfwd.NDual{R,N}}, _, lane) where {R,N}
@@ -4858,6 +4857,8 @@ end
     parent_tangent = _bc_tangent(v.fields.parent, parent(p), lane)
     return Tangent((; parent=parent_tangent))
 end
+# No derivative: `_check_gpu_bcast_captures` refuses a leaf whose partials this would drop.
+@inline _bc_tangent(_, _, _) = NoTangent()
 
 function frule!!(
     ::Lifted{typeof(Base.Broadcast.materialize),Nw},
@@ -5770,6 +5771,10 @@ function Mooncake.zero_dual(::Val{N}, x::CuBFloatArray) where {N}
     return v
 end
 Mooncake.uninit_dual(w::Val, x::CuBFloatArray) = Mooncake.zero_dual(w, x)
+# On the device: the generic method iterates over the elements.
+function Mooncake.tangent_dim(t::CuBFloatArray, seen::IdDict{Any,Any})
+    return haskey(seen, t) ? 0 : (seen[t]=nothing; length(t))
+end
 function Mooncake.randn_dual(w::Val{N}, rng::AbstractRNG, x::CuBFloatArray) where {N}
     lanes = ntuple(_ -> randn_tangent_internal(rng, x, IdDict()), Val(N))
     return _wrap_v_lanes(x, lanes)
