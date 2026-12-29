@@ -43,7 +43,7 @@ function tangent_dim(t::IdDict, seen::IdDict{Any,Any})
     seen[t] = nothing
     return sum(v -> tangent_dim(v, seen), values(t); init=0)
 end
-function _basis_lifted_internal!!(v::IdDict, slots::NTuple{N,Int}, cursor, dict) where {N}
+function _basis_lifted_internal!!(v::IdDict, slots::NTuple, cursor, dict)
     haskey(dict, v) && return v
     dict[v] = v
     for k in keys(v)

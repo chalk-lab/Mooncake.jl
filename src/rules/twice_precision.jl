@@ -84,12 +84,10 @@ end
 @inline tangent_dim(::TWP, ::IdDict{Any,Any}) = 1
 # Require a nonempty tuple to bind F (Aqua unbound_args); basis seeds have N >= 1.
 @inline function _basis_lifted_internal!!(
-    ::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N,Int}, cursor, _
+    ::Tuple{TWP{F},Vararg{TWP{F}}}, slots::NTuple{N}, cursor, _
 ) where {N,F}
     c = cursor[] += 1
-    hot = TWP{F}(one(F), zero(F))
-    cold = TWP{F}(zero(F), zero(F))
-    return ntuple(k -> c == slots[k] ? hot : cold, Val(N))
+    return ntuple(k -> TWP{F}(_seed_entry(F, slots[k], c), zero(F)), Val(N))
 end
 
 #

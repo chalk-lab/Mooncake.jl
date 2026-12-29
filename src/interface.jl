@@ -1257,6 +1257,8 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
     native_gradients = _zero_tangents(input_primals)
     _shares_headers(f, x) && _throw_shared_headers()
     total_dim = tangent_dim(native_gradients, IdDict{Any,Any}())
+    # Never scale a basis tangent by a derivative: `Inf * 0` puts NaN in the other entries.
+    derivatives = Vector{Float64}(undef, total_dim)
     saved = deep_copyto!!(IdDict{Any,Any}(), x)
     W = max(getfield(cache, :gradient_chunk_size), 1)
     local y
@@ -1281,11 +1283,13 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
         end
         for k in 1:min(W, total_dim - start + 1)
-            # Not the lanes of `vs`: the rule may have written into those.
-            seed = basis_lifted!!(zero_lifted(Val(1), input_primals), (slots[k],))
-            lane = _scale(Float64(tangent(output, k)), last(unlift(seed)))
-            native_gradients = increment!!(native_gradients, lane)
+            derivatives[slots[k]] = tangent(output, k)
         end
+    end
+    if total_dim > 0
+        seed = basis_lifted!!(zero_lifted(Val(1), input_primals), (derivatives,))
+        # Add, not assign: this throws if `f` shrank an array it captures.
+        native_gradients = increment!!(native_gradients, tangent(seed, 1))
     end
 
     if isnothing(cache.input_tangents)

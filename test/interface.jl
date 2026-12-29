@@ -790,6 +790,14 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test Mooncake.value_and_gradient!!(scalar_cache_grad_fwd, f_scalar, x) ==
                 (f_scalar(x), (Mooncake.NoTangent(), 2 * x + cos(x)))
 
+            # An infinite derivative reaches only its own entry.
+            f_inf = (x, y) -> x^(-0.5) + y
+            inf_cache = Mooncake.prepare_derivative_cache(
+                f_inf, 0.0, 1.0; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(inf_cache, f_inf, 0.0, 1.0) ==
+                (Inf, (Mooncake.NoTangent(), -Inf, 1.0))
+
             # A union eltype has no partials block for the allocation-free sweep to seed.
             f_union = v -> v[1] * v[2]
             union_x = Union{Float32,Float64}[2.0f0, 3.0]

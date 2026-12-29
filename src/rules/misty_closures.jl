@@ -31,9 +31,7 @@ end
 @inline tangent_dim(t::MistyClosureTangent, seen::IdDict{Any,Any}) = tangent_dim(
     t.captures_tangent, seen
 )
-function _basis_lifted_internal!!(
-    v::MistyClosureTangent, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+function _basis_lifted_internal!!(v::MistyClosureTangent, slots::NTuple, cursor, dict)
     return MistyClosureTangent(
         _basis_lifted_internal!!(v.captures_tangent, slots, cursor, dict), v.dual_callable
     )

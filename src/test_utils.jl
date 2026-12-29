@@ -1667,7 +1667,8 @@ type. A `basis_lifted!!` seed must keep the slot's type, each lane reading as th
 seed of its direction. Those directions must be orthonormal, also when one seed is reseeded,
 have a positive inner product with a tangent whose coordinates are all positive, and be
 followed by a zero direction. This pins each lane's norm, orthogonality and sign, but not
-the order of the directions. Shared headers must be refused by `tangent_dim` and
+the order of the directions. A seed given by its entries must hold entry `s` along direction
+`s`. Shared headers must be refused by `tangent_dim` and
 `basis_lifted!!`. A reverse tangent must round-trip through `unlift(lift(p, ẋ))` without
 gaining partial storages: a lift that fails to thread its aliasing cache gives two positions
 over one array independent partials.
@@ -1738,6 +1739,8 @@ function test_lifted(rng::AbstractRNG, p; widths=(1, 8), cache_free::Bool=true)
             past = basis_lifted!!(seed, (d + 1,))
             @test has_equal_data(tangent(past, 1), zlane)
             if d > 0
+                entries = tangent(basis_lifted!!(seed, (collect(1.0:d),)), 1)
+                @test all(s -> _dot(lanes[s], entries) == s, 1:d)
                 slots = ntuple(k -> mod1(k, d), N)
                 b = basis_lifted!!(zero_lifted(Val(N), p), slots)
                 @test typeof(b) === typeof(z)

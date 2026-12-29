@@ -153,10 +153,10 @@ end
 # Count one dimension, not zero fields; nested basis walks need this scalar terminal too.
 @inline Mooncake.tangent_dim(::P, ::IdDict{Any,Any}) = 1
 @inline function Mooncake._basis_lifted_internal!!(
-    ::NTuple{N,P}, slots::NTuple{N,Int}, cursor, _
+    ::NTuple{N,P}, slots::NTuple, cursor, _
 ) where {N}
     c = cursor[] += 1
-    return ntuple(k -> c == slots[k] ? one(P) : zero(P), Val(N))
+    return ntuple(k -> Mooncake._seed_entry(P, slots[k], c), Val(N))
 end
 
 # Conversions

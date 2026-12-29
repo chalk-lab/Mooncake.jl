@@ -419,18 +419,20 @@ end
 
 # One host-to-device copy per lane, as the generic method's scalar stores are refused.
 function Mooncake._basis_lifted_internal!!(
-    v::NDualArray{T,N,D,A}, slots::NTuple{N,Int}, cursor, dict
+    v::NDualArray{T,N,D,A}, slots::NTuple, cursor, dict
 ) where {T<:IEEEFloat,N,D,A<:CuArray}
     haskey(dict, v) && return v
     dict[v] = v
     n = length(v.primal)
-    base = cursor[]
+    entries = cursor[] .+ (1:n)
     onehot = [one(T)]
     block = getfield(v, :partials_block)
     Mooncake._clear_partials_store!(dict, block, zero(T))
     for k in 1:N
-        hot = slots[k] - base
-        1 <= hot <= n && copyto!(block, (k - 1) * n + hot, onehot, 1, 1)
+        s = slots[k]
+        hot, vals = s isa Int ? (intersect(s, entries), onehot) : (entries, T.(s[entries]))
+        isempty(hot) && continue
+        copyto!(block, (k - 1) * n + first(hot) - cursor[], vals, 1, length(hot))
     end
     cursor[] += n
     return v

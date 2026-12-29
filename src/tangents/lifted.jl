@@ -2107,16 +2107,18 @@ end
 )
 
 """
-    basis_lifted!!(seed::Lifted{P,N}, slots::NTuple{N,Int})
+    basis_lifted!!(seed::Lifted{P,N}, slots::NTuple{N})
 
-Seed lane `k` with basis direction `slots[k]` in [`tangent_dim`](@ref) order.
+Seed lane `k` with basis direction `slots[k]` in [`tangent_dim`](@ref) order. A
+`Vector{Float64}` in place of the position gives the direction with those entries, one per
+degree of freedom.
 
 Use the returned slot: mutable partials are changed in place, while immutable values
-are rebuilt. Slots outside the tangent dimension give zero lanes. Repeated objects
+are rebuilt. Positions outside the tangent dimension give zero lanes. Repeated objects
 are seeded once; shared headers refused by `tangent_dim` throw an `ArgumentError`. A type
 with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of this function.
 """
-@inline function basis_lifted!!(seed::Lifted{P,N,V}, slots::NTuple{N,Int}) where {P,N,V}
+@inline function basis_lifted!!(seed::Lifted{P,N,V}, slots::NTuple{N}) where {P,N,V}
     # An isbits V has nothing to mutate or share, so it needs neither the check nor a cache.
     isbitstype(V) || (_shares_headers(primal(seed)) && _throw_shared_headers())
     dict = isbitstype(V) ? nothing : IdDict{Any,Any}()
@@ -2126,14 +2128,14 @@ with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of thi
 end
 
 """
-    _basis_lifted_internal!!(v, slots::NTuple{N,Int}, cursor::Ref{Int}, dict)
+    _basis_lifted_internal!!(v, slots::NTuple, cursor::Ref{Int}, dict)
 
 Seed the forward value `v` (a V, not a slot) with basis directions and return it.
 
 Call [`basis_lifted!!`](@ref), which creates `cursor` and `dict`; define this method for a type
-with its own V. Lane `k` is one at degree of freedom `slots[k]` and zero elsewhere. Advance
-`cursor`, the number counted so far, in [`tangent_dim`](@ref) order: a mismatch silently
-misplaces gradient entries. Pass `cursor` and `dict` on to nested values, and return a mutable
+with its own V. Lane `k` holds `_seed_entry(T, slots[k], c)` at degree of freedom `c`.
+Advance `cursor`, the number counted so far, in [`tangent_dim`](@ref) order: a mismatch
+silently misplaces gradient entries. Pass `cursor` and `dict` on to nested values, and return a mutable
 `v` already in `dict` without counting it again.
 `dict` is an `IdDict`, or `nothing` when the whole V being seeded is isbits; a type with an
 isbits V receives either.
@@ -2141,24 +2143,29 @@ isbits V receives either.
 function _basis_lifted_internal!! end
 # `cursor` is a `Ref`: returning a count would allocate a tuple per child in an `Any` slot.
 
+# Entry `c` of the direction `slot`; a complex value takes entries `c` and `c + 1`.
+@inline _seed_entry(::Type{T}, slot::Int, c) where {T<:Real} = c == slot ? one(T) : zero(T)
+@inline _seed_entry(::Type{T}, slot::Vector{Float64}, c) where {T<:Real} = T(slot[c])
+@inline function _seed_entry(::Type{Complex{R}}, slot, c) where {R}
+    return Complex{R}(_seed_entry(R, slot, c), _seed_entry(R, slot, c + 1))
+end
+
 # A `Ptr` lane has no addressable derivative, so `tangent_dim` counts none.
 @inline _basis_lifted_internal!!(v::Union{NoDual,PointerDual}, ::NTuple, _, _) = v
 @inline function _basis_lifted_internal!!(
-    v::NDual{T,N}, slots::NTuple{N,Int}, cursor, _
+    v::NDual{T,N}, slots::NTuple, cursor, _
 ) where {T,N}
     c = cursor[] += 1
-    return NDual{T,N}(v.value, ntuple(k -> c == slots[k] ? one(T) : zero(T), Val(N)))
+    return NDual{T,N}(v.value, ntuple(k -> _seed_entry(T, slots[k], c), Val(N)))
 end
 @inline function _basis_lifted_internal!!(
-    v::Complex{NDual{T,N}}, slots::NTuple{N,Int}, cursor, dict
+    v::Complex{NDual{T,N}}, slots::NTuple, cursor, dict
 ) where {T,N}
     re = _basis_lifted_internal!!(real(v), slots, cursor, dict)
     return Complex(re, _basis_lifted_internal!!(imag(v), slots, cursor, dict))
 end
 # A `MistyClosure`'s V holds its captures in a `Lifted` slot.
-function _basis_lifted_internal!!(
-    x::Lifted{P,N}, slots::NTuple{N,Int}, cursor, dict
-) where {P,N}
+function _basis_lifted_internal!!(x::Lifted{P,N}, slots::NTuple, cursor, dict) where {P,N}
     return Lifted{P,N}(primal(x), _basis_lifted_internal!!(tangent(x), slots, cursor, dict))
 end
 # The allocation two windows share: on 1.11+ the `Memory` under a window's `Array` header.
@@ -2188,13 +2195,8 @@ end
     end
 end
 
-# An element's unit in a lane hot `j` steps past its cursor: a real element spans one step,
-# a complex one two, real then imaginary.
-@inline _unit_lane(::Type{T}, j::Int) where {T<:IEEEFloat} = T(j == 1)
-@inline _unit_lane(::Type{Complex{R}}, j::Int) where {R} = Complex{R}(j == 1, j == 2)
-
 function _basis_lifted_internal!!(
-    v::NDualArray{T,N}, slots::NTuple{N,Int}, cursor, dict
+    v::NDualArray{T,N}, slots::NTuple, cursor, dict
 ) where {T<:FloatOrComplex,N}
     haskey(dict, v) && return v
     dict[v] = v
@@ -2203,10 +2205,11 @@ function _basis_lifted_internal!!(
     parts = tangent(v)
     d = T <: Complex ? 2 : 1
     @inbounds for idx in eachindex(v.primal)
-        c = cursor[]
-        cursor[] = c + d
+        c = cursor[] + 1
+        cursor[] += d
         for k in 1:N
-            0 < slots[k] - c <= d && (parts[k][idx] = _unit_lane(T, slots[k] - c))
+            entry = _seed_entry(T, slots[k], c)
+            iszero(entry) || (parts[k][idx] = entry)
         end
     end
     return v
@@ -2214,8 +2217,8 @@ end
 # Element-wise V (an `Array` or `Memory` of inner duals, e.g. an abstract-element array):
 # rebuild each element in place.
 function _basis_lifted_internal!!(
-    v::Union{_STRUCTURAL_CONTAINERS...}, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+    v::Union{_STRUCTURAL_CONTAINERS...}, slots::NTuple, cursor, dict
+)
     haskey(dict, v) && return v
     dict[v] = v
     @inbounds for i in eachindex(v)
@@ -2224,17 +2227,15 @@ function _basis_lifted_internal!!(
     return v
 end
 @static if VERSION >= v"1.11-rc4"
-    function _basis_lifted_internal!!(
-        v::MemoryRef, slots::NTuple{N,Int}, cursor, dict
-    ) where {N}
+    function _basis_lifted_internal!!(v::MemoryRef, slots::NTuple, cursor, dict)
         _basis_lifted_internal!!(v.mem, slots, cursor, dict)
         return v
     end
 end
 # Unrolled: `map` allocates for 32 or more elements, and recursion defeats inference when nested.
 @generated function _basis_lifted_internal!!(
-    v::Union{Tuple,NamedTuple}, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+    v::Union{Tuple,NamedTuple}, slots::NTuple, cursor, dict
+)
     seeds = [
         :(_basis_lifted_internal!!(v[$i], slots, cursor, dict)) for i in 1:fieldcount(v)
     ]
@@ -2243,30 +2244,24 @@ end
     return Expr(:block, Expr(:meta, :inline), out)
 end
 @inline function _basis_lifted_internal!!(
-    v::PossiblyUninitTangent, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+    v::PossiblyUninitTangent, slots::NTuple, cursor, dict
+)
     is_init(v) || return v
     return typeof(v)(_basis_lifted_internal!!(val(v), slots, cursor, dict))
 end
 # Register in `dict`, so an aliased `Ref` seeds once, like `NDualArray` and `MutableDual`.
-function _basis_lifted_internal!!(
-    v::NDualRef{T,N}, slots::NTuple{N,Int}, cursor, dict
-) where {T,N}
+function _basis_lifted_internal!!(v::NDualRef{T,N}, slots::NTuple, cursor, dict) where {T,N}
     haskey(dict, v) && return v
     dict[v] = v
-    c = cursor[]
-    cursor[] = c + (T <: Complex ? 2 : 1)
-    v.partials[] = ntuple(k -> _unit_lane(T, slots[k] - c), Val(N))
+    c = cursor[] + 1
+    cursor[] += T <: Complex ? 2 : 1
+    v.partials[] = ntuple(k -> _seed_entry(T, slots[k], c), Val(N))
     return v
 end
-@inline function _basis_lifted_internal!!(
-    v::ImmutableDual, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+@inline function _basis_lifted_internal!!(v::ImmutableDual, slots::NTuple, cursor, dict)
     return ImmutableDual(_basis_lifted_internal!!(v.fields, slots, cursor, dict))
 end
-function _basis_lifted_internal!!(
-    v::MutableDual, slots::NTuple{N,Int}, cursor, dict
-) where {N}
+function _basis_lifted_internal!!(v::MutableDual, slots::NTuple, cursor, dict)
     haskey(dict, v) && return v
     dict[v] = v
     v.fields = _basis_lifted_internal!!(v.fields, slots, cursor, dict)
@@ -2275,7 +2270,7 @@ end
 # A seed's `NDualMemoryRef` covers its whole `Memory`, which `tangent_dim` walks.
 @static if VERSION >= v"1.11-rc4"
     function _basis_lifted_internal!!(
-        v::NDualMemoryRef{T,N}, slots::NTuple{N,Int}, cursor, dict
+        v::NDualMemoryRef{T,N}, slots::NTuple, cursor, dict
     ) where {T,N}
         mem = v.primal.mem
         haskey(dict, mem) && return v
