@@ -739,9 +739,10 @@ function test_rrule_correctness(
 
     # Run rule on copies of `f` and `x`. We use randomly generated tangents so that we
     # can later verify that non-zero values do not get propagated by the rule.
-    x̄_zero = map(zero_tangent, x)
+    x_rule = map(_deepcopy, x)
+    x̄_zero = map(zero_tangent, x_rule)
     x̄_fwds = map(Mooncake.fdata, x̄_zero)
-    x_x̄_rule = map((x, x̄_f) -> fcodual_type(_typeof(x))(_deepcopy(x), x̄_f), x, x̄_fwds)
+    x_x̄_rule = map((x, x̄_f) -> fcodual_type(_typeof(x))(x, x̄_f), x_rule, x̄_fwds)
     inputs_address_map = populate_address_map(
         map(primal, x_x̄_rule), map(tangent, x_x̄_rule)
     )
@@ -832,18 +833,11 @@ end
 function test_rrule_reuse(rng::AbstractRNG, x_x̄...; rrule, output_tangent=nothing)
     @nospecialize rng x_x̄
     x = map(primal, x_x̄)
-    x̄_zero_a = map(zero_tangent, x)
-    x_x̄_a = map(
-        (x, x̄_f) -> fcodual_type(_typeof(x))(_deepcopy(x), x̄_f),
-        x,
-        map(Mooncake.fdata, x̄_zero_a),
-    )
-    x̄_zero_b = map(zero_tangent, x)
-    x_x̄_b = map(
-        (x, x̄_f) -> fcodual_type(_typeof(x))(_deepcopy(x), x̄_f),
-        x,
-        map(Mooncake.fdata, x̄_zero_b),
-    )
+    # Build each tangent from its own copy: a `FunctionWrapper`'s is bound to its callable.
+    x_a, x_b = map(_deepcopy, x), map(_deepcopy, x)
+    x̄_zero_a, x̄_zero_b = map(zero_tangent, x_a), map(zero_tangent, x_b)
+    codual(x, t) = fcodual_type(_typeof(x))(x, Mooncake.fdata(t))
+    x_x̄_a, x_x̄_b = map(codual, x_a, x̄_zero_a), map(codual, x_b, x̄_zero_b)
 
     # Snapshot every observable at the same point in each cycle: post-forward for
     # output primal/fdata, post-pullback for inputs and pullback returns. Without

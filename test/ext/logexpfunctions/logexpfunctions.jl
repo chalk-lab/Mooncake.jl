@@ -131,9 +131,11 @@ end
             @test pb(zero(T))[2] == zero(T)
             for dx in (one(T), -one(T), zero(T))
                 expected = iszero(dx) ? zero(T) : d * dx
-                result = Mooncake.frule!!(Mooncake.zero_dual(xlogx), Mooncake.Dual(x, dx))
+                result = Mooncake.frule!!(
+                    Mooncake.zero_lifted(Val(1), xlogx), Mooncake.lift(x, dx)
+                )
                 @test isequal(Mooncake.primal(result), xlogx(x))
-                @test Mooncake.tangent(result) == expected
+                @test Mooncake.tangent(result, 1) == expected
                 for N in (1, 8)
                     result = xlogx(NDual(x, ntuple(k -> isodd(k) ? dx : zero(T), N)))
                     @test isequal(result.value, xlogx(x))
@@ -163,10 +165,12 @@ end
                 dx, dy = T(dx), T(dy)
                 expected = (iszero(dx) ? zero(T) : a) + (iszero(dy) ? zero(T) : b)
                 result = Mooncake.frule!!(
-                    Mooncake.zero_dual(f), Mooncake.Dual(x, dx), Mooncake.Dual(y, dy)
+                    Mooncake.zero_lifted(Val(1), f),
+                    Mooncake.lift(x, dx),
+                    Mooncake.lift(y, dy),
                 )
                 @test isequal(Mooncake.primal(result), f(x, y))
-                @test Mooncake.tangent(result) == expected
+                @test Mooncake.tangent(result, 1) == expected
                 for N in (1, 8)
                     result = f(
                         NDual(x, ntuple(k -> isodd(k) ? dx : zero(T), N)),

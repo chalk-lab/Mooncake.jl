@@ -65,14 +65,14 @@ const LKJ_CHOLESKY_SAMPLE_LMAT = Matrix(rand(StableRNG(123456), LKJCholesky(5, 1
 
         rng = StableRNG(123)
         out = Mooncake.frule!!(
-            Mooncake.zero_dual(Distributions.rand!),
-            Mooncake.zero_dual(rng),
-            Mooncake.zero_dual(sampler),
-            Mooncake.Dual(x, dx),
+            Mooncake.zero_lifted(Val(1), Distributions.rand!),
+            Mooncake.zero_lifted(Val(1), rng),
+            Mooncake.zero_lifted(Val(1), sampler),
+            Mooncake.lift(x, dx),
         )
         @test Mooncake.primal(out) === x
         @test x == expected_x
-        @test all(iszero, dx)
+        @test all(iszero, Mooncake.tangent(out, 1))
         @test rand(rng) == expected_next
 
         test_rule(
@@ -564,9 +564,9 @@ const LKJ_CHOLESKY_SAMPLE_LMAT = Matrix(rand(StableRNG(123456), LKJCholesky(5, 1
                 Mooncake.zero_fcodual(copy(x)),
             )
             dual = Mooncake.frule!!(
-                Mooncake.zero_dual(logpdf),
-                Mooncake.zero_dual(d),
-                Mooncake.zero_dual(copy(x)),
+                Mooncake.zero_lifted(Val(1), logpdf),
+                Mooncake.zero_lifted(Val(1), d),
+                Mooncake.zero_lifted(Val(1), copy(x)),
             )
             @test Mooncake.primal(rule) == logpdf(d, x)
             @test Mooncake.primal(dual) == logpdf(d, x)
@@ -581,12 +581,12 @@ const LKJ_CHOLESKY_SAMPLE_LMAT = Matrix(rand(StableRNG(123456), LKJCholesky(5, 1
             rates.fields.v[i] = Mooncake.Tangent((λ=1.0,))
         end
         dual = Mooncake.frule!!(
-            Mooncake.zero_dual(logpdf),
-            Mooncake.Dual(d_counting, rates),
-            Mooncake.zero_dual([1, -1]),
+            Mooncake.zero_lifted(Val(1), logpdf),
+            Mooncake.lift(d_counting, rates),
+            Mooncake.zero_lifted(Val(1), [1, -1]),
         )
         @test Mooncake.primal(dual) == -Inf
-        @test Mooncake.tangent(dual) ≈ 1 / 1.5 - 1
+        @test Mooncake.tangent(dual, 1) ≈ 1 / 1.5 - 1
 
         # Both modes count rows before touching the data. The broadcast would throw a
         # `DimensionMismatch` regardless, so the message is what these assert.
@@ -598,9 +598,9 @@ const LKJ_CHOLESKY_SAMPLE_LMAT = Matrix(rand(StableRNG(123456), LKJCholesky(5, 1
             Mooncake.zero_fcodual(X_wrong),
         )
         @test_throws "x has 3 rows, expected 2" Mooncake.frule!!(
-            Mooncake.zero_dual(loglikelihood),
-            Mooncake.zero_dual(d_dense),
-            Mooncake.zero_dual(X_wrong),
+            Mooncake.zero_lifted(Val(1), loglikelihood),
+            Mooncake.zero_lifted(Val(1), d_dense),
+            Mooncake.zero_lifted(Val(1), X_wrong),
         )
 
         # The primal reaches this check by broadcasting `x .- d.μ`; the rule does not.

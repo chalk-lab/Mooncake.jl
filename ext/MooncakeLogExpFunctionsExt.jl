@@ -8,7 +8,7 @@ import Mooncake:
     @from_chainrules,
     frule!!,
     rrule!!,
-    Dual,
+    Lifted,
     CoDual,
     primal,
     tangent,
@@ -17,9 +17,9 @@ import Mooncake:
     increment_densified_tangent!!,
     zero_fcodual,
     NoRData,
-    extract,
     nan_tangent_guard,
-    arrayify
+    arrayify,
+    _lift_from_lanes
 using Mooncake.Nfwd: NDual, _promote_matching_nduals
 
 # ── NDual performance fixes ───────────────────────────────────────────────────
@@ -118,9 +118,9 @@ end
 end
 
 @is_primitive DefaultCtx Tuple{typeof(xlogx),IEEEFloat}
-function frule!!(::Dual{typeof(xlogx)}, x::Dual{<:IEEEFloat})
-    z, d = xlogx_value_and_partial(primal(x))
-    return Dual(z, scale_partial(d, tangent(x)))
+function frule!!(::Lifted{typeof(xlogx),N}, x::Lifted{<:IEEEFloat,N}) where {N}
+    dz = xlogx(tangent(x))
+    return Lifted{typeof(dz.value),N}(dz.value, dz)
 end
 function rrule!!(::CoDual{typeof(xlogx)}, x::CoDual{<:IEEEFloat})
     z, d = xlogx_value_and_partial(primal(x))
@@ -148,14 +148,10 @@ for f in (:xlogy, :xlog1py, :xexpy)
     @eval begin
         @is_primitive DefaultCtx Tuple{typeof($f),IEEEFloat,Union{IEEEFloat,Integer}}
         function frule!!(
-            ::Dual{typeof($f)}, _x::Dual{T}, _y::Dual{S}
-        ) where {T<:IEEEFloat,S<:Union{IEEEFloat,Integer}}
-            x, dx = extract(_x)
-            y, dy = extract(_y)
-            z = $f(x, y)
-            a, b = $partials(x, y, z)
-            dz = scale_partial(a, dx) + (S <: Integer ? zero(z) : scale_partial(b, dy))
-            return Dual(z, typeof(z)(dz))
+            ::Lifted{typeof($f),N}, _x::Lifted{T,N}, _y::Lifted{S,N}
+        ) where {N,T<:IEEEFloat,S<:Union{IEEEFloat,Integer}}
+            dz = $f(tangent(_x), S <: Integer ? primal(_y) : tangent(_y))
+            return Lifted{typeof(dz.value),N}(dz.value, dz)
         end
         function rrule!!(
             ::CoDual{typeof($f)}, _x::CoDual{T}, _y::CoDual{S}
@@ -201,27 +197,30 @@ end
     typeof(Core.kwcall),NamedTuple,typeof(logsumexp),AbstractArray{<:IEEEFloat}
 }
 function frule!!(
-    ::Dual{typeof(Core.kwcall)},
-    kwargs::Dual{<:NamedTuple},
-    ::Dual{typeof(logsumexp)},
-    x::Dual{<:AbstractArray{P}},
-) where {P<:IEEEFloat}
-    _x, _dx = arrayify(x)
+    ::Lifted{typeof(Core.kwcall),N},
+    kwargs::Lifted{<:NamedTuple,N},
+    ::Lifted{typeof(logsumexp),N},
+    x::Lifted{<:AbstractArray{P},N},
+) where {N,P<:IEEEFloat}
+    _x, _dxs = arrayify(x)
     y = logsumexp(_x; primal(kwargs)...)
-    dy = sum(_dx .* (exp.(_x .- y)); primal(kwargs)...)
-    return Dual(y, dy)
+    w = exp.(_x .- y)
+    return _lift_from_lanes(y, map(_dx -> sum(_dx .* w; primal(kwargs)...), _dxs))
 end
 function frule!!(
-    ::Dual{typeof(logsumexp)}, x::Dual{<:AbstractArray{P}}
-) where {P<:IEEEFloat}
-    _x, _dx = arrayify(x)
+    ::Lifted{typeof(logsumexp),N}, x::Lifted{<:AbstractArray{P},N}
+) where {N,P<:IEEEFloat}
+    _x, _dxs = arrayify(x)
     y = logsumexp(_x)
-    dy = zero(P)
-    # same as dy = dot(_dx, exp.(_x .- y)) but manually looped over to avoid allocations
-    for i in eachindex(_dx)
-        @inbounds dy += _dx[i] * exp(_x[i] - y)
+    dys = map(_dxs) do _dx
+        dy = zero(P)
+        # same as dy = dot(_dx, exp.(_x .- y)) but manually looped over to avoid allocations
+        for i in eachindex(_dx)
+            @inbounds dy += _dx[i] * exp(_x[i] - y)
+        end
+        return dy
     end
-    return Dual(y, dy)
+    return _lift_from_lanes(y, dys)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -275,12 +274,16 @@ end
     typeof(logsumexp!),AbstractArray{P},AbstractArray{P}
 } where {P<:IEEEFloat}
 function frule!!(
-    ::Dual{typeof(logsumexp!)}, out::Dual{<:AbstractArray{P}}, x::Dual{<:AbstractArray{P}}
-) where {P<:IEEEFloat}
-    _x, _dx = arrayify(x)
-    y, _dy = arrayify(out)
+    ::Lifted{typeof(logsumexp!),N},
+    out::Lifted{<:AbstractArray{P},N},
+    x::Lifted{<:AbstractArray{P},N},
+) where {N,P<:IEEEFloat}
+    _x, _dxs = arrayify(x)
+    y, _dys = arrayify(out)
     logsumexp!(y, _x)
-    sum!(_dy, _dx .* exp.(_x .- y))
+    w = exp.(_x .- y)
+    s = similar(w)
+    foreach((_dy, _dx) -> sum!(_dy, broadcast!(*, s, _dx, w)), _dys, _dxs)
     return out
 end
 function rrule!!(

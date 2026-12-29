@@ -267,7 +267,9 @@ end
 end
 _dense_leaf(s::DenseArray) = s
 _dense_leaf(s) = _dense_leaf(parent(s))
-_dual_leaf(x::DenseArray, V::NDualArray) = (x, V)
+# Lanes go through `_arrayify_lane`, not `tangent_view`: an element-wise V, as for BFloat16,
+# has no `tangent_view`.
+_dual_leaf(x::DenseArray, V::Union{NDualArray,DenseArray}) = (x, V)
 _dual_leaf(x::Diagonal, V::ImmutableDual) = _dual_leaf(x.diag, V.fields.diag)
 function _dual_leaf(
     x::Union{Symmetric,Hermitian,LinearAlgebra.AbstractTriangular}, V::ImmutableDual
