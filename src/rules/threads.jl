@@ -29,7 +29,6 @@ for name in [
     :jl_enter_threaded_region,
     :jl_exit_threaded_region,
     :jl_in_threaded_region,
-    :jl_new_task,
     :jl_set_task_tid,
     :jl_set_task_threadpoolid,
     :jl_get_task_tid,
@@ -46,6 +45,18 @@ for name in [
     )
 
     @eval rrule!!(::CoDual{typeof(_foreigncall_)}, ::CoDual{Val{$(QuoteNode(name))}}, args...) = _threading_foreigncall_rrule()
+end
+
+# Must refuse: the task would run the undifferentiated closure. A forward rule for it would
+# also need `schedule` to reject other tasks and `@sync`'s `Channel` to carry derivatives.
+for (f, D) in ((:frule!!, :Dual), (:rrule!!, :CoDual))
+    @eval function $f(::$D{typeof(_foreigncall_)}, ::$D{Val{:jl_new_task}}, args...)
+        return error(
+            "Differentiating code that creates a `Task` (`Threads.@spawn`, `@async`, " *
+            "`Channel(f)`) is unsupported. `Threads.@threads` works in forward mode, " *
+            "except with `:greedy`.",
+        )
+    end
 end
 
 @is_primitive MinimalCtx ForwardMode Tuple{

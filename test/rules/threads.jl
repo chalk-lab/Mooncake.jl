@@ -24,6 +24,7 @@ end
     for (f, x, mode, msg) in (
         (lock, ReentrantLock(), ReverseMode, "does not support `lock`"),
         (unlock, ReentrantLock(), ReverseMode, "does not support `lock`"),
+        (x -> fetch(Threads.@spawn sin(x)), 0.7, nothing, "creates a `Task`"),
     )
         TestUtils.test_rule_throws(StableRNG(123), f, x; mode, msg)
     end
