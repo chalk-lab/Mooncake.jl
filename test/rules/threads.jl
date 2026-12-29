@@ -12,6 +12,7 @@ function locked_update!(x)
     Base.assert_havelock(gate)
     x[1] = sin(x[1])
     unlock(gate)
+    @assert !islocked(gate)
     return sum(x)
 end
 
