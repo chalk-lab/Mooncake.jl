@@ -11,6 +11,18 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:fastmath})
                 (false, :stability_and_allocs, nothing, Base.FastMath.exp2_fast, P(0.5)),
                 (false, :stability_and_allocs, nothing, Base.FastMath.exp_fast, P(5.0)),
                 (false, :stability_and_allocs, nothing, Base.FastMath.sincos, P(3.0)),
+                # An inactive lane stays zero where the derivative is infinite.
+                (
+                    false,
+                    :none,
+                    (
+                        mode=ForwardMode,
+                        oracle=(_, args...) -> iszero(tangent(frule!!(args...), 2)),
+                    ),
+                    zero_lifted(Val(2), Base.FastMath.pow_fast),
+                    Lifted{P,2}(zero(P), NDual{P,2}(zero(P), (one(P), zero(P)))),
+                    zero_lifted(Val(2), -2),
+                ),
             ]
         end,
     )

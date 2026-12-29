@@ -994,8 +994,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 return collect(V * Diagonal(λs) * V')
             end
             Ss = map(A -> Symmetric(A, Symbol(uplo)), As)
+            # Float32 central differences resolve this large determinant only to 2e-3.
+            det_opts = (N, uplo, P) == (4, 'U', Float32) ? (; rtol=2e-3) : nothing
             return vcat(
-                map(S -> (false, :none, nothing, det, S), Ss),
+                map(S -> (false, :none, det_opts, det, S), Ss),
                 map(S -> (false, :none, nothing, logabsdet, S), Ss),
             )
         end...,

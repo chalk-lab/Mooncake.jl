@@ -218,7 +218,14 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
 
     @testset "gamma_inc" begin
         for T in (Float32, Float64),
-            (a, x) in ((0.1, 0.1), (3, 2), (1, 2), (3, 50), (1000, 1000))
+            # Float32 central differences cannot resolve the derivative at 1000.
+            (a, x) in (
+                (0.1, 0.1),
+                (3, 2),
+                (1, 2),
+                (3, 50),
+                T === Float32 ? (100, 100) : (1000, 1000),
+            )
 
             test_rule(
                 StableRNG(123), gamma_inc, T(a), T(x), 0; perf_flag=:stability_and_allocs
