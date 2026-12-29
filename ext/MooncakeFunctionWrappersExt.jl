@@ -1,9 +1,16 @@
 module MooncakeFunctionWrappersExt
 
 using Random
+using Mooncake: Mooncake
 using FunctionWrappers: FunctionWrapper
 import Mooncake:
     TestUtils,
+    _basis_lifted_internal!!,
+    _lift_internal,
+    _randn_dual_internal,
+    _tangent_internal,
+    _uninit_dual_internal,
+    _zero_dual_internal,
     _add_to_primal_internal,
     tangent_to_primal_internal!!,
     primal_to_tangent_internal!!,
@@ -24,6 +31,7 @@ import Mooncake:
     frule!!,
     get_interpreter,
     increment_rdata!!,
+    lifted_type,
     primal,
     pullback_type,
     rdata_type,
@@ -36,9 +44,9 @@ import Mooncake:
     @foldable,
     @is_primitive,
     CoDual,
-    Dual,
     ForwardMode,
     IncCache,
+    Lifted,
     MaybeCache,
     MinimalCtx,
     NoRData,
@@ -48,12 +56,28 @@ import Mooncake:
 # Tangent type for FunctionWrapper. Also serves as fdata since FunctionWrapper is mutable.
 # Fields:
 # - fwds_wrapper: reverse-mode forward pass (OpaqueClosure capturing rrule)
-# - frule_wrapper: forward-mode rule (OpaqueClosure capturing frule)
 # - dobj_ref: tangent of the wrapped callable
-mutable struct FunctionWrapperTangent{Tfwds_oc,Tfrule_oc}
+mutable struct FunctionWrapperTangent{Tfwds_oc}
     fwds_wrapper::Tfwds_oc
+    dobj_ref::Ref
+end
+
+# Forward value: `frule_wrapper` captures `dobj_ref`, which holds the callable's `Lifted`.
+mutable struct FunctionWrapperDual{N,Tfrule_oc}
     frule_wrapper::Tfrule_oc
     dobj_ref::Ref
+end
+
+# Derivative storage belongs to the callable it was built for.
+@inline function _check_callable(fw, obj::P) where {P}
+    ref = fw.obj
+    ref isa Base.RefValue{P} && ref[] === obj && return nothing
+    throw(
+        ArgumentError(
+            "cannot rebind FunctionWrapper storage to a different callable; " *
+            "use lift, or prepare a new cache, with the new primal",
+        ),
+    )
 end
 
 function _construct_rrule_types(R, A)
@@ -67,26 +91,64 @@ function _construct_rrule_types(R, A)
     rvs_oc_type = Core.OpaqueClosure{rvs_sig,pb_ret_type}
 
     # Signature and OpaqueClosure type for forwards pass.
-    fwd_sig = Tuple{map(fcodual_type, primal_arg_types)...}
+    fwd_sig = Tuple{FunctionWrapper{R,A},map(fcodual_type, primal_arg_types)...}
     fwd_oc_type = Core.OpaqueClosure{fwd_sig,Tuple{fcodual_type(R),rvs_oc_type}}
     return fwd_oc_type, rvs_oc_type, fwd_sig, rvs_sig
 end
 
-function _construct_frule_types(R, A)
+function _construct_frule_types(R, A, ::Val{N}) where {N}
     # Convert signature into a tuple of types.
     primal_arg_types = (A.parameters...,)
 
     # Signature and OpaqueClosure type for forward pass.
-    fwd_sig = Tuple{map(dual_type, primal_arg_types)...}
-    fwd_ret_type = dual_type(R)
+    fwd_sig = Tuple{
+        FunctionWrapper{R,A},map(P -> lifted_type(Val(N), P), primal_arg_types)...
+    }
+    fwd_ret_type = lifted_type(Val(N), R)
     fwd_oc_type = Core.OpaqueClosure{fwd_sig,fwd_ret_type}
     return fwd_oc_type, fwd_sig, fwd_ret_type
 end
 
 @foldable function tangent_type(::Type{FunctionWrapper{R,A}}) where {R,A<:Tuple}
     rrule_oc_type = _construct_rrule_types(R, A)[1]
-    frule_oc_type = _construct_frule_types(R, A)[1]
-    return FunctionWrapperTangent{rrule_oc_type,frule_oc_type}
+    return FunctionWrapperTangent{rrule_oc_type}
+end
+@foldable function dual_type(::Val{N}, ::Type{FunctionWrapper{R,A}}) where {N,R,A<:Tuple}
+    return FunctionWrapperDual{N,_construct_frule_types(R, A, Val(N))[1]}
+end
+
+function Mooncake.tangent_dim(t::FunctionWrapperTangent, seen::IdDict{Any,Any})
+    haskey(seen, t) && return 0
+    seen[t] = nothing
+    return Mooncake.tangent_dim(t.dobj_ref[], seen)
+end
+function _basis_lifted_internal!!(v::FunctionWrapperDual, slots::NTuple, cursor, dict)
+    haskey(dict, v) && return v
+    dict[v] = v
+    v.dobj_ref[] = _basis_lifted_internal!!(v.dobj_ref[], slots, cursor, dict)
+    return v
+end
+function _lift_internal(
+    x::FunctionWrapper{R,A}, ẋ::FunctionWrapperTangent, d::IdDict
+) where {R,A}
+    Mooncake._check_seed!(d, x, 0, ẋ)
+    haskey(d, x) && return d[x]::lifted_type(Val(1), typeof(x))
+    v = _function_wrapper_dual(R, A, _lift_internal(x.obj[], ẋ.dobj_ref[], d))
+    return d[x] = Lifted{typeof(x),1}(x, v)
+end
+function _tangent_internal(
+    x::Lifted{FunctionWrapper{R,A},N}, lane::Integer, cache::IdDict
+) where {R,A,N}
+    haskey(cache, primal(x)) && return cache[primal(x)]
+    slot = tangent(x).dobj_ref[]
+    t, _ = _function_wrapper_tangent(
+        R, primal(slot), A, _tangent_internal(slot, lane, cache)
+    )
+    return cache[primal(x)] = t
+end
+# The compiled closures hold no derivatives, so tangents agree when their callables' do.
+function Mooncake._seed_eq(a::FunctionWrapperTangent, b::FunctionWrapperTangent, seen)
+    return Mooncake._seed_eq(a.dobj_ref[], b.dobj_ref[], seen)
 end
 
 import .TestUtils: has_equal_data_internal
@@ -108,16 +170,11 @@ function _function_wrapper_tangent(R, obj::Tobj, A, obj_tangent) where {Tobj}
     (fwd_sig, fwd_ret) = rrule_fwd_oc_type.parameters
     (rvs_sig, rvs_ret) = rvs_oc_type.parameters
 
-    # Analyse types for frule.
-    frule_oc_type, frule_sig, frule_ret = _construct_frule_types(R, A)
-
     # Construct reference to obj_tangent that we can read / write-to.
     obj_tangent_ref = Ref{tangent_type(Tobj)}(obj_tangent)
 
-    # Construct rules for `obj`, applied to its declared argument types.
-    sig = Tuple{Tobj,A.parameters...}
-    rrule = build_rrule(sig)
-    frule = build_frule(get_interpreter(ForwardMode), sig)
+    # Construct a rule for `obj`, applied to its declared argument types.
+    rrule = build_rrule(Tuple{Tobj,A.parameters...})
 
     # Construct stack which can hold pullbacks generated by `rrule`. The forwards-pass will
     # run `rrule` and push the pullback to `pb_stack`. The reverse-pass will pop and run it.
@@ -140,32 +197,48 @@ function _function_wrapper_tangent(R, obj::Tobj, A, obj_tangent) where {Tobj}
 
     # Construct fowards-pass for rrule. Note: this closes over the reverse-pass and `pb_stack`.
     @static if VERSION ≥ v"1.12-"
-        run_fwds_pass = Base.Experimental.@opaque fwd_sig -> fwd_ret (x...) -> begin
+        run_fwds_pass = Base.Experimental.@opaque fwd_sig -> fwd_ret (fw, x...) -> begin
+            _check_callable(fw, obj)
             y, pb = rrule(CoDual(obj, fdata(obj_tangent_ref[])), x...)
             push!(pb_stack, pb)
             return y, run_rvs_pass
         end
     else
-        run_fwds_pass = Base.Experimental.@opaque fwd_sig (x...) -> begin
+        run_fwds_pass = Base.Experimental.@opaque fwd_sig (fw, x...) -> begin
+            _check_callable(fw, obj)
             y, pb = rrule(CoDual(obj, fdata(obj_tangent_ref[])), x...)
             push!(pb_stack, pb)
             return y, run_rvs_pass
         end
     end
 
-    # Construct forward-pass wrapper for frule. Note: this closes over `frule` and `obj_tangent_ref`.
+    return FunctionWrapperTangent(run_fwds_pass, obj_tangent_ref), obj_tangent_ref
+end
+
+@inline function _call_frule(frule, ref, ::Val{Y}, fw, x...) where {Y}
+    slot = ref[]
+    _check_callable(fw, primal(slot))
+    # Never taken, but keeps the inferred return type at `Y` when `frule` returns a subtype or
+    # throws: before Julia 1.12 that inferred type becomes the opaque closure's own.
+    Base.compilerbarrier(:const, false) && return Base.compilerbarrier(:type, nothing)::Y
+    return frule(slot, x...)::Y
+end
+
+function _function_wrapper_dual(
+    ::Type{R}, ::Type{A}, obj::Lifted{Tobj,N}
+) where {R,A,Tobj,N}
+    _, frule_sig, frule_ret = _construct_frule_types(R, A, Val(N))
+    sig = Tuple{Tobj,A.parameters...}
+    frule = build_frule(get_interpreter(ForwardMode), sig; chunk_size=N)
+    ref, ret_type = Ref(obj), Val(frule_ret)
     @static if VERSION ≥ v"1.12-"
-        run_frule = Base.Experimental.@opaque frule_sig -> frule_ret (x...) -> begin
-            return frule(Dual(obj, obj_tangent_ref[]), x...)
-        end
+        run_frule = Base.Experimental.@opaque frule_sig -> frule_ret (fw, x...) ->
+            _call_frule(frule, ref, ret_type, fw, x...)
     else
-        run_frule = Base.Experimental.@opaque frule_sig (x...) -> begin
-            return frule(Dual(obj, obj_tangent_ref[]), x...)
-        end
+        run_frule = Base.Experimental.@opaque frule_sig (fw, x...) ->
+            _call_frule(frule, ref, ret_type, fw, x...)
     end
-
-    t = FunctionWrapperTangent(run_fwds_pass, run_frule, obj_tangent_ref)
-    return t, obj_tangent_ref
+    return dual_type(Val(N), FunctionWrapper{R,A})(run_frule, ref)
 end
 
 function zero_tangent_internal(p::FunctionWrapper{R,A}, dict::MaybeCache) where {R,A}
@@ -194,7 +267,25 @@ function randn_tangent_internal(
     return t
 end
 
+# Thread the seed cache through: a fresh one would split aliases with the rest of the seed.
+for (internal, rng, args) in (
+    (:_zero_dual_internal, (), ()),
+    (:_uninit_dual_internal, (), ()),
+    (:_randn_dual_internal, (:(rng::AbstractRNG),), (:rng,)),
+)
+    @eval function $internal(
+        ::Val{N}, $(rng...), p::FunctionWrapper{R,A}, d::MaybeCache
+    ) where {N,R,A}
+        haskey(d, p) && return d[p]::dual_type(Val(N), typeof(p))
+        obj = p.obj[]
+        v = $internal(Val(N), $(args...), obj, d)
+        return d[p] = _function_wrapper_dual(R, A, Lifted{typeof(obj),N}(obj, v))
+    end
+end
+
 function increment_internal!!(c::IncCache, t::T, s::T) where {T<:FunctionWrapperTangent}
+    (t === s || haskey(c, t)) && return t
+    c[t] = true
     t.dobj_ref[] = increment_internal!!(c, t.dobj_ref[], s.dobj_ref[])
     return t
 end
@@ -232,11 +323,13 @@ function _dot_internal(c::MaybeCache, t::T, s::T) where {T<:FunctionWrapperTange
 end
 
 function _scale_internal(c::MaybeCache, a::Float64, t::T) where {T<:FunctionWrapperTangent}
-    return T(t.fwds_wrapper, t.frule_wrapper, Ref(_scale_internal(c, a, t.dobj_ref[])))
+    return T(t.fwds_wrapper, Ref(_scale_internal(c, a, t.dobj_ref[])))
 end
 
 function TestUtils.populate_address_map_internal(
-    m::TestUtils.AddressMap, p::FunctionWrapper, t::FunctionWrapperTangent
+    m::TestUtils.AddressMap,
+    p::FunctionWrapper,
+    t::Union{FunctionWrapperTangent,FunctionWrapperDual},
 )
     k = pointer_from_objref(p)
     v = pointer_from_objref(t)
@@ -269,21 +362,20 @@ function rrule!!(::CoDual{Type{FunctionWrapper{R,A}}}, obj::CoDual{P}) where {R,
     return CoDual(FunctionWrapper{R,A}(obj.x), t), function_wrapper_pb
 end
 
-function frule!!(::Dual{Type{FunctionWrapper{R,A}}}, obj::Dual{P}) where {R,A,P}
-    t, _ = _function_wrapper_tangent(R, primal(obj), A, tangent(obj))
-    return Dual(FunctionWrapper{R,A}(primal(obj)), t)
+function frule!!(::Lifted{Type{FunctionWrapper{R,A}},N}, obj::Lifted{P,N}) where {R,A,P,N}
+    y = FunctionWrapper{R,A}(primal(obj))
+    return Lifted{typeof(y),N}(y, _function_wrapper_dual(R, A, obj))
 end
 
 @is_primitive MinimalCtx Tuple{<:FunctionWrapper,Vararg}
 function rrule!!(f::CoDual{<:FunctionWrapper}, x::Vararg{CoDual})
-    y, pb = f.dx.fwds_wrapper(x...)
+    y, pb = f.dx.fwds_wrapper(primal(f), x...)
     function_wrapper_eval_pb(dy) = pb(dy)
     return y, function_wrapper_eval_pb
 end
 
-function frule!!(f::Dual{FunctionWrapper{R,A}}, x::Vararg{Dual}) where {R,A}
-    _tangent = tangent(f)
-    return _tangent.frule_wrapper(x...)
+function frule!!(f::Lifted{<:FunctionWrapper}, x::Vararg{Lifted})
+    return tangent(f).frule_wrapper(primal(f), x...)
 end
 
 end
