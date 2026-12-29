@@ -13,12 +13,6 @@
 # public `rrule!!` / `frule!!` examples and rule-to-rule forwarding paths such
 # as `getfield -> lgetfield` and `setfield! -> lsetfield!`.
 #
-# Warning: avoid using `Rule` / `RRule` as hidden cached state for primitive rules.
-# Those wrapper types own mutable workspace and are safe to reuse only when the caller
-# explicitly owns the instance. Primitive rules are entered through ordinary dispatch, so
-# caching a wrapper here would hide shared mutable state behind a plain rule method and
-# make thread-safety hazards much less obvious.
-#
 # Each pullback scales the cotangent through `nan_tangent_guard`, so a zero cotangent
 # stays zero at a nonfinite derivative, and its forward rule keeps the cotangent's
 # perturbation alive under forward-over-reverse.
@@ -200,11 +194,8 @@ end
 function frule!!(
     ::Lifted{typeof(Base.FastMath.pow_fast),N}, x::Lifted{P,N}, n::Lifted{I,N}
 ) where {P<:IEEEFloat,I<:Integer,N}
-    _x, _n = primal(x), primal(n)
-    y = Base.FastMath.pow_fast(_x, _n)
-    g = Nfwd._nfwd_pow_grad_x(_x, P(_n), float(y))
-    # A zero lane stays zero where `g` is infinite (x == 0, n < 0).
-    return Lifted{P,N}(y, NDual{P,N}(y, Nfwd._pt_guarded_scale(tangent(x).partials, g)))
+    dy = Base.FastMath.pow_fast(tangent(x), primal(n))
+    return Lifted{P,N}(dy.value, dy)
 end
 function rrule!!(
     ::CoDual{typeof(Base.FastMath.pow_fast)}, x::CoDual{P}, n::CoDual{I}
