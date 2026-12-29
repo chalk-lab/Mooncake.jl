@@ -1,3 +1,6 @@
+@zero_derivative MinimalCtx Tuple{typeof(lock),ReentrantLock} ForwardMode
+@zero_derivative MinimalCtx Tuple{typeof(unlock),ReentrantLock} ForwardMode
+
 @inline function _threading_foreigncall_frule(name::Val, args...)
     return zero_dual(_foreigncall_(name, tuple_map(primal, args)...))
 end

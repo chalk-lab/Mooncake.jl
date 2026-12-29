@@ -1192,7 +1192,12 @@ function frule!!(
         return uninit_dual(getfield(primal(x), _name, _inbounds))
     else
         y = getfield(primal(x), _name, _inbounds)
-        dy = _get_tangent_field(tangent(x), _name, _inbounds)
+        # The primal field can be atomic, but the tangent fields are stored in a tuple.
+        dy = if _inbounds isa Symbol
+            _get_tangent_field(tangent(x), _name)
+        else
+            _get_tangent_field(tangent(x), _name, _inbounds)
+        end
         return Dual(y, dy)
     end
 end

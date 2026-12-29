@@ -1,3 +1,12 @@
+mutable struct AtomicBox
+    @atomic x::Float64
+end
+
+function atomic_box_square(x, field)
+    box = AtomicBox(x)
+    return getfield(box, field, :acquire)^2
+end
+
 foo_throws(e) = throw(e)
 
 @testset "builtins" begin
@@ -27,6 +36,16 @@ foo_throws(e) = throw(e)
         x = Tuple(randn(1000))
         @test @inferred Mooncake.is_homogeneous_and_immutable(x)
         @test TestUtils.count_allocs(Mooncake.is_homogeneous_and_immutable, x) == 0
+    end
+
+    @testset "Forward ordered getfield" begin
+        cache = Mooncake.prepare_derivative_cache(atomic_box_square, 3.0, :x)
+        @test Mooncake.value_and_derivative!!(
+            cache,
+            (atomic_box_square, Mooncake.NoTangent()),
+            (3.0, 1.0),
+            (:x, Mooncake.NoTangent()),
+        ) == (9.0, 6.0)
     end
 
     TestUtils.run_rule_test_cases(StableRNG, Val(:builtins))
