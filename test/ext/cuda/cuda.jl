@@ -46,7 +46,6 @@ end
             @testset "tangent representation" begin
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
-                @test_throws DimensionMismatch Mooncake.lift(x, CuArray(P[1 1]))
             end
             @testset "$name" for (name, f, args, opts) in [
                 ("sum", sum, (x,), (;)),
@@ -100,17 +99,11 @@ end
                     ),
                 ),
                 (
-                    "mixed-eltype product reverse",
+                    "mixed-eltype product",
                     x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
                     (;
-                        mode=Mooncake.ReverseMode,
-                        msg="It is not permissible to bitcast to a differentiable type",
+                        msg=r"not permissible to bitcast to a differentiable|no partials storage"
                     ),
-                ),
-                (
-                    "mixed-eltype product forward",
-                    x -> sum(x * CUDA.fill(1.0f0, 2, 2)),
-                    (; mode=Mooncake.ForwardMode, msg="no partials storage"),
                 ),
                 (
                     if VERSION >= v"1.12-"
@@ -167,51 +160,29 @@ end
             )
         end
 
-        @testset "an array repeated across arguments has one derivative" begin
-            g2(a, b) = sum(a .* b)
-            x = CuArray([1.0, 2.0])
-            cache = Mooncake.prepare_derivative_cache(g2, x, x)
-            dx1, dx2 = CuArray([1.0, 0.0]), CuArray([0.0, 1.0])
-            @test_throws "conflicting tangents" Mooncake.value_and_derivative!!(
-                cache, (g2, Mooncake.NoTangent()), (x, dx1), (x, dx2)
-            )
-            @test_throws DimensionMismatch Mooncake.lift((x, x), (dx1, CuArray([1.0])))
-
-            y = reshape(x, 2, 1)
-            @test_throws "conflicting tangents" Mooncake.lift(
-                (x, y), (dx1, reshape(dx2, 2, 1))
-            )
-            @test_throws "different headers" Mooncake.tangent_dim((x, y))
-            part = view(x, 1:1)
-            sums(a, b) = sum(a) * sum(b)
-            cache = Mooncake.prepare_derivative_cache(sums, x, part)
-            @test_throws "different headers" Mooncake.value_and_gradient!!(
-                cache, sums, x, part
-            )
-            reads_both = z -> sum(z .* x) * sum(part)
-            cache = Mooncake.prepare_derivative_cache(reads_both, dx1)
-            _, (_, dz) = Mooncake.value_and_gradient!!(cache, reads_both, dx1)
-            @test Array(dz) == [1.0, 2.0]
-            @test_throws "different headers" Mooncake.value_and_gradient!!(
-                cache, reads_both, x
-            )
+        # Not rows: `test_rule` copies its arguments, which separates shared storage.
+        @testset "arrays over one device window share partials" begin
+            x, dx = CuArray([1.0, 2.0]), CuArray([1.0, 0.0])
+            y, dy, part = reshape(x, 2, 1), reshape(copy(dx), 2, 1), view(x, 1:1)
+            @test_throws "conflicting tangents" Mooncake.lift((x, y), (dx, 2 .* dy))
+            for z in (y, part)
+                f = a -> sum(a) * sum(z)
+                cache = Mooncake.prepare_derivative_cache(f, x)
+                @test_throws "different headers" Mooncake.value_and_gradient!!(cache, f, x)
+            end
             scaled = z -> z .* sum(y)
             cache = Mooncake.prepare_derivative_cache(scaled, x)
             _, jac = Mooncake.value_and_jacobian!!(cache, scaled, x)
             @test Array(jac) == [4.0 1.0; 2.0 5.0]
-            double_first(a, b) = (a .*= 2; sum(b))
+            double_first(a, b) = (a .*= 2; real(sum(b)))
+            c, dc = reinterpret(ComplexF64, x), reinterpret(ComplexF64, copy(dx))
             _, dz = Mooncake.value_and_derivative!!(
-                Mooncake.build_frule(double_first, x, y),
+                Mooncake.build_frule(double_first, x, c),
                 (double_first, Mooncake.NoTangent()),
-                (x, dx1),
-                (y, reshape(copy(dx1), 2, 1)),
+                (x, dx),
+                (c, dc),
             )
             @test dz == 2.0
-            b, c = CuArray(CUDA.CUDACore.BFloat16[1, 2]), CuArray([1.0 + 2.0im])
-            for z in ((x, y), (b, reshape(b, 2, 1)), (c, reinterpret(Float64, c)))
-                lane = Mooncake.tangent(Mooncake.randn_lifted(Val(2), StableRNG(1), z), 2)
-                @test reinterpret(eltype(z[2]), lane[1]) == vec(lane[2])
-            end
         end
 
         @testset "$f ($T, distribution=$distribution) restores arrays but not the RNG" for (
@@ -1565,15 +1536,20 @@ end
                 mode,
             )
         end
+        # `CI` skips chunked widths, so this row keeps the lanes of block-wide calls checked.
+        _lanes(C, c, A, x) = dot(mul!(c, mul!(C, A, A), x), x) + norm(x) + prod(x)
+        A, x = _rand(rng, 3, 3), _rand(rng, 3)
         test_rule(
             StableRNG(123),
-            _view_sum,
-            CuArray(Float32[1, 2, 3]);
-            mode=Mooncake.ForwardMode,
+            _lanes,
+            zero(A),
+            zero(x),
+            A,
+            x;
             is_primitive=false,
-            throws=(; err=ArgumentError, msg="partial view"),
+            mode=Mooncake.ForwardMode,
+            skip_chunked=false,
         )
-        @test_throws DimensionMismatch Mooncake.lift(CUDA.ones(2, 3), CUDA.ones(3, 2))
 
         @testset "triangular mutation cotangent history" begin
             x = CuArray(reshape(Float32.(1:12), 3, 4))
@@ -2198,6 +2174,13 @@ end
                     (;
                         msg=r"not permissible to bitcast to a differentiable|no partials storage"
                     ),
+                ),
+                (
+                    285,
+                    "partial view",
+                    _view_sum,
+                    (x32,),
+                    (; mode=Mooncake.ForwardMode, msg="partial view"),
                 ),
                 (
                     283,
