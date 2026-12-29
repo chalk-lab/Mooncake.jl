@@ -250,50 +250,6 @@ function rrule!!(
     return y, getindex_pb!!
 end
 
-@zero_derivative MinimalCtx Tuple{typeof(length),IdDict} ForwardMode
-
-@is_primitive MinimalCtx ForwardMode Tuple{typeof(get!),Base.Callable,IdDict,Any}
-
-function _iddict_default(::Type{V}, default) where {V}
-    value = default()
-    return value isa V ? value : convert(V, value)::V
-end
-
-function frule!!(
-    ::Dual{typeof(get!)}, default::Dual{F}, d::Dual{IdDict{K,V}}, key::Dual
-) where {F,K,V}
-    if haskey(primal(d), primal(key))
-        return frule!!(zero_dual(getindex), d, key)
-    end
-    rule = build_frule(
-        get_interpreter(ForwardMode), Tuple{typeof(_iddict_default),Type{V},F}
-    )
-    value = rule(zero_dual(_iddict_default), zero_dual(V), default)
-    frule!!(zero_dual(setindex!), d, value, key)
-    return value
-end
-
-@is_primitive MinimalCtx ForwardMode Tuple{typeof(iterate),IdDict}
-@is_primitive MinimalCtx ForwardMode Tuple{typeof(iterate),IdDict,Int}
-
-function frule!!(
-    ::Dual{typeof(iterate)}, d::Dual{<:IdDict}, state::Vararg{Dual{Int},N}
-) where {N}
-    result = iterate(primal(d), map(primal, state)...)
-    result === nothing && return zero_dual(nothing)
-    pair, next = result
-    # IdDict's tangent stores only value tangents.
-    tangent_type(typeof(pair.first)) === NoTangent || throw(
-        ArgumentError(
-            "Mooncake cannot differentiate iteration over IdDict with differentiable keys",
-        ),
-    )
-    key = zero_dual(pair.first)
-    value = frule!!(zero_dual(getindex), d, key)
-    pair_dual = frule!!(zero_dual(_new_), zero_dual(typeof(pair)), key, value)
-    return frule!!(zero_dual(tuple), pair_dual, zero_dual(next))
-end
-
 for name in
     [:(:jl_idtable_rehash), :(:jl_eqtable_put), :(:jl_eqtable_get), :(:jl_eqtable_nextind)]
     @eval function frule!!(::Dual{typeof(_foreigncall_)}, ::Dual{Val{$name}}, args...)
