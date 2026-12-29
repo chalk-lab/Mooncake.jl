@@ -1,5 +1,16 @@
-@zero_derivative MinimalCtx Tuple{typeof(lock),ReentrantLock} ForwardMode
-@zero_derivative MinimalCtx Tuple{typeof(unlock),ReentrantLock} ForwardMode
+# `lock` sets `locked_by`, so a tangent built from the fields would go stale.
+tangent_type(::Type{ReentrantLock}) = NoTangent
+@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},ReentrantLock}
+function frule!!(f::Dual{<:Union{typeof(lock),typeof(unlock)}}, l::Dual{ReentrantLock})
+    return zero_derivative(f, l)
+end
+function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{ReentrantLock})
+    return error(
+        "Reverse mode does not support `lock` or `unlock` of a `ReentrantLock`: the " *
+        "pullback would use the protected data after the lock is released. " *
+        "Use forward mode.",
+    )
+end
 
 @inline function _threading_foreigncall_frule(name::Val, args...)
     return zero_dual(_foreigncall_(name, tuple_map(primal, args)...))
