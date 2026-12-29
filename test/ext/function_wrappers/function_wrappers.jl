@@ -124,6 +124,7 @@ end
         test_rule(rng, fargs...; perf_flag, interface_only, opts...)
     end
 
+    # Not a row: `test_rule` seeds random directions, so it never runs the basis seeding.
     @testset "forward gradient" begin
         f(t) = t[1](t[3][1]) + t[2](1.0)
         b = 2.0
@@ -135,11 +136,9 @@ end
         @test g[2][3] == [7.0]
     end
 
-    @testset "reverse cache refuses another callable" begin
-        call(w, x) = w(x)
-        cache = Mooncake.prepare_gradient_cache(call, FW(Gain(3.0)), 2.0)
-        @test_throws "different callable" Mooncake.value_and_gradient!!(
-            cache, call, FW(Gain(7.0)), 2.0
-        )
-    end
+    # Not a row: `test_rule` drops a `CoDual`'s tangent when it expects a throw.
+    @test_throws "different callable" Mooncake.rrule!!(
+        Mooncake.CoDual(FW(Gain(7.0)), Mooncake.zero_tangent(FW(Gain(3.0)))),
+        Mooncake.zero_fcodual(2.0),
+    )
 end
