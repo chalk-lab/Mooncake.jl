@@ -2,7 +2,7 @@
 
 ## Breaking changes
 
-- Forward rules take `Lifted{P,N}` slots carrying `N` tangent lanes instead of `Dual`, which is removed: `frule!!(::Dual{typeof(f)}, x::Dual)` becomes `frule!!(::Lifted{typeof(f),N}, x::Lifted{P,N}) where {N}` and returns a `Lifted`. `lift` and `unlift` convert between a `(primal, tangent)` pair and a width-one slot. `value_and_derivative!!` keeps its `(primal, tangent)` form; its slot form takes and returns `Lifted`.
+- Forward rules take `Lifted{P,N}` slots carrying `N` tangent lanes instead of `Dual`, which is removed: `frule!!(::Dual{typeof(f)}, x::Dual)` becomes `frule!!(::Lifted{typeof(f),N}, x::Lifted{P,N}) where {N}` and returns a `Lifted`. `value_and_derivative!!` keeps its `(primal, tangent)` form; its slot form takes and returns `Lifted`.
 - Remove `NTangent`; pass width-`N` `Lifted` slots for several tangent lanes.
 - Replace `dual_type(P)` with `dual_type(Val(N), P)`, and `zero_dual(x)`, `uninit_dual(x)` and `randn_dual(rng, x)` with `zero_dual(Val(N), x)`, `uninit_dual(Val(N), x)` and `randn_dual(Val(N), rng, x)`, which return the inner forward representation; `zero_lifted`, `uninit_lifted` and `randn_lifted` take the same arguments and return a slot.
 - Remove the `nfwd` forward path. Forward caches always use `frule!!`, with `Config(chunk_size=...)` setting their width. `Config` drops its `enable_nfwd` field, so the positional constructor takes five arguments, and the `enable_nfwd` keyword raises an `ArgumentError`.
