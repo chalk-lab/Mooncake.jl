@@ -47,11 +47,13 @@ end
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
             end
+            # Small enough for central differences to resolve in BFloat16.
+            small, tol = CuArray(P[1 -2; 3 4] ./ 32), (; atol=0.05, rtol=0.05)
             @testset "$name" for (name, f, args, opts) in [
-                ("sum", sum, (x,), (;)),
+                ("sum", sum, (small,), (; atol=0.1, rtol=0.1)),
                 ("sum dims", x -> sum(x; dims=1), (x,), (; is_primitive=false)),
                 ("matmul", *, (x, copy(x)), (;)),
-                ("matvec", *, (x, CuArray(P[-3, 0] ./ 2)), (;)),
+                ("matvec", *, (small, CuArray(P[-3, 0] ./ 32)), tol),
                 ("reshape", reshape, (x, (4,)), (;)),
                 ("view", view, (x, :, 1:1), (; is_primitive=false)),
                 ("getindex", getindex, (x, 1:1, :), (;)),
@@ -63,7 +65,12 @@ end
                     (; is_primitive=false),
                 ),
                 ("copyto!", copyto!, (copy(x), x), (; is_primitive=false)),
-                ("host-to-device copy", unsafe_copyto!, (copy(x), 1, Array(x), 1, 4), (;)),
+                (
+                    "host-to-device copy",
+                    unsafe_copyto!,
+                    (copy(small), 1, Array(small), 1, 4),
+                    tol,
+                ),
                 (
                     "vector-index getindex forward",
                     getindex,
