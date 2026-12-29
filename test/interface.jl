@@ -1333,6 +1333,28 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 @test hvp.fields.fields == (; x1=2.0, x2=0.0)
             end
 
+            @testset "friendly tangents" begin
+                config = Mooncake.Config(; friendly_tangents=true)
+                g(p, d) = p.x1^2 * p.x2 * d[1]
+                cases = (
+                    (prod, ((3.0, 4.0),), ((1.0, 0.0),), (12.0, (4.0, 3.0), (0.0, 1.0))),
+                    (
+                        g,
+                        (SimplePair(3.0, 4.0), Dict(1 => 2.0)),
+                        (SimplePair(1.0, 0.0), Dict(1 => 1.0)),
+                        (
+                            72.0,
+                            ((; x1=48.0, x2=18.0), Dict(1 => 36.0)),
+                            ((; x1=40.0, x2=21.0), Dict(1 => 24.0)),
+                        ),
+                    ),
+                )
+                for (f, xs, v, expected) in cases
+                    cache = prepare_hvp_cache(f, xs...; config)
+                    @test value_and_hvp!!(cache, f, v, xs...) == expected
+                end
+            end
+
             @testset "HVP cache mismatch errors" begin
                 f(x) = sum(x .* x)
                 x = [1.0, 2.0]

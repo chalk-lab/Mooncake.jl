@@ -536,8 +536,8 @@ _copy_output(x::Module) = x
 
 # Compiled callables hold reflection objects with cyclic references (Method.specializations
 # <-> MethodInstance.def), so field-by-field descent never terminates. They are never
-# differentiable, so return them as-is: `prepare_hvp_cache` copies gradient closures that
-# capture a compiled rule, and would otherwise overflow.
+# differentiable, so return them as-is: with friendly tangents, `prepare_derivative_cache`
+# copies `f`, which may capture a compiled rule, and would otherwise overflow.
 _copy_output(x::Core.OpaqueClosure) = x
 _copy_output(x::MistyClosure) = x
 
@@ -1693,49 +1693,26 @@ true
     # the rule's forward-mode-compiled dual callables; letting `zero_tangent` re-derive
     # them leaks reverse-mode primitives (e.g. inlined `IdDict()`) into the forward IR.
     # `DerivedFoRRule{Nothing}` instead means `f` is itself a reverse-mode primitive: no
-    # derived rule to carry, so those branches below use `grad_cache.rule` directly.
+    # derived rule to carry, so `grad_f` uses `grad_cache.rule` directly.
     for_rule = compile_for_rule(f, x...; debug_mode=config.debug_mode)
 
-    # The derived branches capture only these buffers: capturing `grad_cache` would make
+    # `grad_f` captures only the rule and these buffers: capturing `grad_cache` would make
     # `zero_tangent(grad_f)` build dual callables over MistyClosure IR it never runs.
+    rule = for_rule isa DerivedFoRRule{Nothing} ? grad_cache.rule : for_rule
     tangents = grad_cache.tangents
-    grad_f = if N == 1
-        if for_rule isa DerivedFoRRule{Nothing}
-            y -> begin
-                val_and_grad = value_and_gradient!!(grad_cache, f, y)
-                (val_and_grad[1], val_and_grad[2][2])
-            end
-        else
-            y -> begin
-                inner_rule = get_inner_rrule(for_rule)
-                t_f, t_y = tangents
-                t_f = set_to_zero!!(t_f)
-                t_y = set_to_zero!!(t_y)
-                val, grad = __value_and_gradient!!(
-                    inner_rule, CoDual(f, t_f), CoDual(y, t_y)
-                )
-                (val, grad[2])
-            end
+    grad_f =
+        (ys...) -> begin
+            inner_rule = rule isa DerivedFoRRule ? get_inner_rrule(rule) : rule
+            zeroed = tuple_map(set_to_zero!!, tangents)
+            coduals = tuple_map(CoDual, (f, ys...), zeroed)
+            val, grad = __value_and_gradient!!(inner_rule, coduals...)
+            # Drop the gradient w.r.t. f itself (always index 1).
+            (val, N == 1 ? grad[2] : Base.tail(grad))
         end
-    else
-        if for_rule isa DerivedFoRRule{Nothing}
-            (ys...) -> begin
-                val_and_grad = value_and_gradient!!(grad_cache, f, ys...)
-                # Drop the gradient w.r.t. f itself (always index 1).
-                (val_and_grad[1], Base.tail(val_and_grad[2]))
-            end
-        else
-            (ys...) -> begin
-                inner_rule = get_inner_rrule(for_rule)
-                zeroed = tuple_map(set_to_zero!!, tangents)
-                coduals = tuple_map(CoDual, (f, ys...), zeroed)
-                val, grad = __value_and_gradient!!(inner_rule, coduals...)
-                # Drop the gradient w.r.t. f itself (always index 1).
-                (val, Base.tail(grad))
-            end
-        end
-    end
-    fwd_cache = prepare_derivative_cache(grad_f, x...; config)
+    # Always native: `value_and_hvp!!` converts friendly tangents outside the derivative.
+    (; debug_mode, silence_debug_messages, chunk_size) = config
+    native = Config(; debug_mode, silence_debug_messages, chunk_size)
+    fwd_cache = prepare_derivative_cache(grad_f, x...; config=native)
     return HVPCache(
         f,
         grad_cache,
@@ -1789,12 +1766,17 @@ end
 Given a cache prepared by [`prepare_hvp_cache`](@ref), compute the gradient of `f` at
 `x...` and the Hessian-vector product `H v`.
 
-**Single argument:** `v` is the tangent direction; returns `(f(x), ∇f(x), H(x)v)`. For
-`f: Rⁿ → R` with `x::Vector{Float64}`, the gradient and HVP are `Vector{Float64}`.
+**Single argument:** `v` is the tangent direction, passed as `(v,)` if it is itself a tuple;
+returns `(f(x), ∇f(x), H(x)v)`. For `f: Rⁿ → R` with `x::Vector{Float64}`, the gradient and
+HVP are `Vector{Float64}`.
 
 **Multiple arguments:** `v` must be a tuple of tangent directions (one per argument);
 returns `(f(x...), (∇f_x1, ∇f_x2, ...), (h1, h2, ...))` where
 `hk = ∑_j (∂²f/∂xk∂xj) v[j]` is the joint Hessian-vector product for argument `xk`.
+
+If the cache was prepared with `config.friendly_tangents=true`, each direction has the type
+of its argument, and gradients and HVPs are returned as [`value_and_gradient!!`](@ref) does.
+Friendly tangents are matched by storage, not by key or index: see [`Config`](@ref).
 
 !!! warning
     `cache` must be the output of [`prepare_hvp_cache`](@ref), and `f` must be the same
@@ -1822,19 +1804,7 @@ true
 ```
 """
 @inline function value_and_hvp!!(cache::HVPCache, f::F, v, x1::T1) where {F,T1}
-    cache.f === f || throw(
-        ArgumentError("`f` must be the same function object used to construct `cache`")
-    )
-    _check_fits_cache(cache.fwd_cache.input_specs, (cache.grad_f, x1))
-    _has_aliased_arrays(f, (x1,)) && _throw_aliased_arrays()
-    _check_fits_cache(cache.grad_cache, (f, x1))
-    (f_val, grad), (_, hvp) = _value_and_derivative!!(
-        _may_share_storage((f, x1)) ? _hvp_tangents : (_, dxs) -> dxs,
-        cache.fwd_cache,
-        (cache.grad_f, cache.grad_tangent),
-        (x1, v),
-    )
-    return f_val, grad, hvp
+    return value_and_hvp!!(cache, f, (v,), x1)
 end
 
 @inline function value_and_hvp!!(
@@ -1849,13 +1819,19 @@ end
     _check_fits_cache(cache.grad_cache, (f, all_x...))
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))
+    friendly = !isnothing(cache.grad_cache.dests)
+    dxs = friendly ? tuple_map(dx -> primal_to_tangent!!(zero_tangent(dx), dx), v) : v
     (f_val, grads), (_, hvps) = _value_and_derivative!!(
         _may_share_storage((f, all_x...)) ? _hvp_tangents : (_, dxs) -> dxs,
         cache.fwd_cache,
         (cache.grad_f, cache.grad_tangent),
-        map(tuple, all_x, v)...,
+        map(tuple, all_x, dxs)...,
     )
-    return f_val, grads, hvps
+    friendly || return f_val, grads, hvps
+    # The HVP is a tangent of the native gradient, so give it the gradient's type first.
+    hvps = tangent_to_primal_internal!!(_copy_output(grads), hvps, IdDict{Any,Any}())
+    xs = N == 0 ? x1 : all_x  # results for a single argument are not in a tuple
+    return f_val, tangent_to_friendly!!(xs, grads), tangent_to_friendly!!(xs, hvps)
 end
 
 # Captures aliased with an argument receive its direction; other captures stay fixed.
