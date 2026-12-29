@@ -1,3 +1,14 @@
+# 0.6.0
+
+## Breaking changes
+
+- Forward rules take `Lifted{P,N}` slots carrying `N` tangent lanes instead of `Dual`, which is removed: `frule!!(::Dual{typeof(f)}, x::Dual)` becomes `frule!!(::Lifted{typeof(f),N}, x::Lifted{P,N}) where {N}` and returns a `Lifted`. `value_and_derivative!!` keeps its `(primal, tangent)` form; its slot form takes and returns `Lifted`.
+- Remove `NTangent`; pass width-`N` `Lifted` slots for several tangent lanes.
+- Replace `dual_type(P)` with `dual_type(Val(N), P)`, and `zero_dual(x)`, `uninit_dual(x)` and `randn_dual(rng, x)` with `zero_dual(Val(N), x)`, `uninit_dual(Val(N), x)` and `randn_dual(Val(N), rng, x)`, which return the inner forward representation; `zero_lifted`, `uninit_lifted` and `randn_lifted` take the same arguments and return a slot.
+- Remove the `nfwd` forward path. Forward caches always use `frule!!`, with `Config(chunk_size=...)` setting their width. `Config` drops its `enable_nfwd` field, so the positional constructor takes five arguments, and the `enable_nfwd` keyword raises an `ArgumentError`.
+- Forward mode raises an `ArgumentError` when a raw pointer into a differentiated array is dereferenced at a chunk width above one, when a pointer that does not address partials of its element type would load or store derivatives, and for `pointer_from_objref` of a value whose forward tangent is immutable, such as a `Ref{Float64}`.
+- Forward `value_and_gradient!!` and `value_and_jacobian!!` restore arguments that `f` mutates before each chunk and on return, except storage reached only through a raw pointer.
+
 # 0.5.70
 
 - Friendly tangents of structs with custom tangent types (`Complex`, `Base.TwicePrecision`) no longer throw, and a non-differentiable struct's friendly tangent changes from `(n = NoTangent(),)` to `NoTangent()`.

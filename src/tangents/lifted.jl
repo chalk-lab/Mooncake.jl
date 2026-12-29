@@ -186,6 +186,7 @@ primal(d::Lifted) = d.primal
 tangent(d::Lifted) = d.rep
 
 # Extract the primal condition from a transformed branch.
+_primal(x) = x
 _primal(x::Lifted) = primal(x)
 
 extract(d::Lifted) = (primal(d), tangent(d))
@@ -1679,6 +1680,8 @@ end
 # unboxed `Lifted` return would put a GC frame on every read's fast path.
 @inline function _read_lifted(::Val{N}, p::P, v, x::Lifted, key, rest...) where {N,P}
     isbitstype(typeof(primal(x))) && return Lifted{P,N}(p, v)
+    # An `_ArrayV` holds its primal, so `v` is never stale; a rebuild branch can allocate.
+    tangent(x) isa _ArrayV && return Lifted{P,N}(p, v)
     out = _read_lifted(Val(N), p, v)
     out === nothing || return out
     return _rebuild_lifted!(Val(N), x, key, rest...)::lifted_type(Val(N), P)

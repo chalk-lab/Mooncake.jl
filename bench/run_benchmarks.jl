@@ -332,7 +332,7 @@ function combine_results(result, tag, _range, default_range)
         ReverseDiff=rd_time / primal_time,
         enzyme_time=ez_time,
         Enzyme=ez_time / primal_time,
-        range=_range === nothing ? default_range : _range,
+        range=_range === nothing ? default_range : merge(default_range, _range),
     )
 end
 
@@ -350,6 +350,10 @@ function benchmark_hand_written_rrules!!(rng_ctor)
         :new,
     ]) do s
         test_cases, memory = hand_written_rule_test_cases(rng_ctor, Val(s))
+        # Rows limited to one mode or expected to throw cannot be timed in both modes.
+        test_cases = filter(test_cases) do (_, _, opts)
+            opts === nothing || !(haskey(opts, :mode) || haskey(opts, :throws))
+        end
         ranges = map(x -> x[3], test_cases)
         tags = fill(nothing, length(test_cases))
         return map(x -> x[4:end], test_cases), memory, ranges, tags

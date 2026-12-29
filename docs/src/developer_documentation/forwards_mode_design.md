@@ -192,18 +192,23 @@ end
 Recall that for ``Z = X Y`` we have that ``\dot{Z} = X \dot{Y} + \dot{X} Y``.
 So the `frule!!` for signature `Tuple{typeof(mul!), Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}` is:
 ```julia
+@is_primitive MinimalCtx ForwardMode Tuple{typeof(mul!),P,P,P} where {P<:Matrix{Float64}}
 function frule!!(
-    ::Dual{typeof(LinearAlgebra.mul!)}, Z::Dual{P}, X::Dual{P}, Y::Dual{P}
-) where {P<:Matrix{Float64}}
+    ::Lifted{typeof(mul!),N}, Z::Lifted{P,N}, X::Lifted{P,N}, Y::Lifted{P,N}
+) where {P<:Matrix{Float64},N}
 
     # Primal computation.
-    mul!(Z.primal, X.primal, Y.primal)
+    mul!(primal(Z), primal(X), primal(Y))
 
-    # Overwrite tangent of `z` to contain propagated tangent.
-    mul!(Z.tangent, X.primal, Y.tangent)
+    for k in 1:N
+        dZ, dX, dY = tangent_view(Z, k), tangent_view(X, k), tangent_view(Y, k)
 
-    # Add the result of x.tangent * y.primal to `z.tangent`.
-    mul!(Z.tangent, X.tangent, Y.primal, 0.0, 1.0) 
+        # Overwrite lane `k` of `Z` to contain propagated tangent.
+        mul!(dZ, primal(X), dY)
+
+        # Add the result of `dX * primal(Y)` to `dZ`.
+        mul!(dZ, dX, primal(Y), 1.0, 1.0)
+    end
     return Z
 end
 ```
