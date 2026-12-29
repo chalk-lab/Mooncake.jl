@@ -23,6 +23,8 @@ Configuration struct accepted by Mooncake's `prepare_*_cache` functions.
     The tangent is converted from/to the friendly representation at the interface level,
     so all Mooncake internal computations and rule implementations always use the
     [`tangent_type`](@ref) representation.
+    A tangent you pass is matched to its value by storage: `Dict` slots (kept by `copy`),
+    view indices and a `Symmetric`'s `uplo` must agree, or results can be silently wrong.
 - `chunk_size::Union{Nothing,Int}=nothing`: optional chunk width for the public
     `prepare_derivative_cache` / `value_and_gradient!!` forward-mode path. `nothing` uses
     Mooncake's default chunking heuristic. This does not affect reverse-mode caches.

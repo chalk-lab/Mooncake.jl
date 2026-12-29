@@ -133,6 +133,7 @@ end
 Compute the value and pullback of `f(x...)`. If `friendly_tangents=false`,
 `ȳ` must be a valid tangent for the primal return by `f(x...)`.
 If `friendly_tangents=true`, `ȳ` must be of the same type as the primal returned by `f(x...)`.
+It is matched by storage, not by key or index: see [`Config`](@ref).
 
 `rule` should be constructed using `build_rrule`.
 
@@ -709,6 +710,7 @@ There are no restrictions on what `y = f(x...)` is permitted to return. However,
 an acceptable tangent for `y`. If the cache was prepared with `config.friendly_tangents=false`,
 this means that, for example, it must be true that `tangent_type(typeof(y)) == typeof(ȳ)`.
 If the cache was prepared with `config.friendly_tangents=true`, then `typeof(y) == typeof(ȳ)`.
+It is matched by storage, not by key or index: see [`Config`](@ref).
 
 As with all functionality in Mooncake, if `f` modifes itself or `x`, `value_and_gradient!!`
 will return both to their original state as part of the process of computing the gradient.
@@ -1521,6 +1523,8 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable components of values returned by it will be mutated if you run this function again with different arguments. Therefore, if you need to keep the values returned by this function around over multiple calls to this function with the same `cache`, you should take a copy (using `copy` or `deepcopy`) of them before calling again.
+
+Friendly tangents are matched by storage, not by key or index: see [`Config`](@ref).
 """
 @inline function value_and_derivative!!(
     cache::ForwardCache, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
