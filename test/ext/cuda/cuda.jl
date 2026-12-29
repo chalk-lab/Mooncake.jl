@@ -43,6 +43,7 @@ end
                 test_tangent_interface(StableRNG(123), x)
                 test_tangent_splitting(StableRNG(123), x)
                 @test Mooncake.tangent_dim(x) == 4
+                @test Array(Mooncake.tangent(Mooncake.lift(x, x), 1)) == Array(x)
             end
             # Small enough for central differences to resolve in BFloat16.
             small, tol = CuArray(P[1 -2; 3 4] ./ 32), (; atol=0.05, rtol=0.05)
