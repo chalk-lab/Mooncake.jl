@@ -29,6 +29,9 @@ _copy(x::P) where {P<:PossiblyUninitTangent} = is_init(x) ? P(_copy(x.tangent)) 
 @inline is_init(t::PossiblyUninitTangent) = isdefined(t, :tangent)
 is_init(t) = true
 
+# `is_init` holds for any `NoTangent`, even if the primal field is undefined.
+@inline has_derivative(t) = is_init(t) && val(t) !== NoTangent()
+
 @unstable @inline val(x::PossiblyUninitTangent) =
     (!is_init(x) && error("Uninitialised"); x.tangent)
 @inline val(x) = x
@@ -1443,8 +1446,6 @@ live in `src/rules/linear_algebra.jl`.
                 :(friendly_tangent_cache(getfield(x, $i)))
             else
                 # Field may be undefined: guard with isdefined to avoid UndefRefError.
-                # The AsRaw non-composite mode with a nothing buffer is safe because tangent_to_friendly!!
-                # returns dest[$i] as-is when both the primal and tangent fields are undefined.
                 :(
                     if isdefined(x, $i)
                         friendly_tangent_cache(getfield(x, $i))
@@ -1670,7 +1671,7 @@ end
                     c,
                 )
             else
-                dest[$i]
+                NoTangent()
             end
         )
     end
@@ -1683,7 +1684,7 @@ end
         # Immutable struct tangents are Tangent wrappers with .fields.
         field_exprs = map(1:n) do i
             quote
-                if is_init(tangent.fields[$i])
+                if isdefined(primal, $i) && is_init(tangent.fields[$i])
                     tangent_to_friendly!!(
                         dest[$i], getfield(primal, $i), val(tangent.fields[$i]), c
                     )
@@ -1691,8 +1692,7 @@ end
                     # PossiblyUninitTangent with isInit=false: field had zero contribution.
                     # If the primal field is defined, convert a canonical zero tangent so the
                     # return type is consistent with the initialised path.  If the primal
-                    # field is also undefined, fall back to returning the cache entry as-is
-                    # (the field cannot be meaningfully represented as a friendly value).
+                    # field is undefined, return NoTangent().
                     $(zero_field_exprs[i])
                 end
             end
@@ -1898,7 +1898,7 @@ end
         # Mutable type: set fields one by one if initialized
         ttp_exprs = map(1:fieldcount(P)) do n
             return quote
-                if is_init(tx.fields[$n])
+                if has_derivative(tx.fields[$n])
                     isdefined(x, $n) || error(
                         "The field #$($n) of a tangent of type $(typeof(tx)) is initialized " *
                         "but the corresponding primal field is not.",
@@ -1940,7 +1940,11 @@ end
         ninit = CC.datatype_min_ninitialized(P)
         ex = :(return $(Expr(:new, P, ttp_exprs[1:fieldcount(P)]...)))
         for n in (fieldcount(P) - 1):-1:ninit
-            cond = :(is_init(tx.fields[$(n + 1)]))
+            # `is_init` holds for an undefined field that has no derivative. Leave it
+            # undefined, unless a later field has a derivative.
+            rest = [:(has_derivative(tx.fields[$m])) for m in (n + 1):fieldcount(P)]
+            keep = Expr(:||, :(isdefined(x, $(n + 1))), rest...)
+            cond = :(is_init(tx.fields[$(n + 1)]) && $keep)
             expr = :(return $(Expr(:new, P, ttp_exprs[1:n]...)))
             ex = Expr(:if, cond, ex, expr)
         end
@@ -1977,7 +1981,7 @@ end
                         ),
                     )
                 else
-                    is_init(tx.fields[$n]) && error(
+                    has_derivative(tx.fields[$n]) && error(
                         "The field #$($n) of an object of type $(typeof(x)) is " *
                         "not initialized but the corresponding tangent field is.",
                     )
