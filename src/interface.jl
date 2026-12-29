@@ -153,10 +153,6 @@ use-case, consider pre-allocating the `CoDual`s and calling the other method of 
 function. The `CoDual`s should be primal-tangent pairs (as opposed to primal-fdata pairs).
 There are lots of ways to get this wrong though, so we generally advise against doing this.
 """
-# Returns NoCache when all primals are bits types (no mutable aliasing possible).
-# Otherwise returns IdDict to handle aliased mutable buffers across the tuple of tangents.
-_friendly_cache(fx::Tuple) = all(isbitstype ∘ typeof, fx) ? NoCache() : IdDict{Any,Any}()
-
 # @inline forces specialisation on Vararg with function-valued arguments, avoiding severe
 # perf regressions. See https://github.com/chalk-lab/Mooncake.jl/issues/1020.
 @inline function value_and_pullback!!(
@@ -165,12 +161,7 @@ _friendly_cache(fx::Tuple) = all(isbitstype ∘ typeof, fx) ? NoCache() : IdDict
     if friendly_tangents
         ȳ_tangent = primal_to_tangent!!(zero_tangent(ȳ), ȳ)
         value, pb = __value_and_pullback!!(rule, ȳ_tangent, __create_coduals(fx)...)
-        dests = map(friendly_tangent_cache, fx)
-        c = _friendly_cache(fx)
-        friendly_pb = tuple_map(
-            (d, p, t) -> tangent_to_friendly!!(d, p, t, c), dests, fx, pb
-        )
-        return value, friendly_pb
+        return value, tangent_to_friendly!!(fx, pb)
     end
     return __value_and_pullback!!(rule, ȳ, __create_coduals(fx)...)
 end
@@ -203,12 +194,7 @@ value_and_gradient!!(rule, f, x, y)
 ) where {R,N}
     if friendly_tangents
         value, gradient = __value_and_gradient!!(rule, __create_coduals(fx)...)
-        dests = map(friendly_tangent_cache, fx)
-        c = _friendly_cache(fx)
-        friendly_gradient = tuple_map(
-            (d, p, t) -> tangent_to_friendly!!(d, p, t, c), dests, fx, gradient
-        )
-        return value, friendly_gradient
+        return value, tangent_to_friendly!!(fx, gradient)
     end
     return __value_and_gradient!!(rule, __create_coduals(fx)...)
 end
@@ -247,6 +233,13 @@ function _refuse_pointer_args(fx::Tuple)
         "arguments: a pointer has no storage for its derivative. Pass the array it " *
         "points into instead."
     throw(ArgumentError(msg))
+end
+
+# Convert the tangents of `fx` into `dests`, which is `nothing` without friendly tangents.
+@inline function _friendly_tangents(dests, fx::Tuple, tangents::Tuple)
+    isnothing(dests) && return tangents
+    c = isbitstype(typeof(fx)) ? NoCache() : IdDict{Any,Any}()
+    return tangent_to_friendly!!(dests, fx, tangents, c)
 end
 
 # `false` only for bits values and bits-element arrays over distinct storage.
@@ -771,11 +764,7 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
     value, pb = __value_and_pullback!!(
         cache.rule, ȳ_tangent, coduals...; y_cache=cache.y_cache
     )
-    c = _friendly_cache(fx)
-    friendly_pb = tuple_map(
-        (d, p, t) -> tangent_to_friendly!!(d, p, t, c), getfield(cache, :dests), fx, pb
-    )
-    return value, friendly_pb
+    return value, _friendly_tangents(cache.dests, fx, pb)
 end
 
 """
@@ -868,18 +857,8 @@ value_and_gradient!!(cache, f, x, y)
     _check_fits_cache(cache, fx)
     tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
-    if isnothing(cache.dests)
-        return __value_and_gradient!!(cache.rule, coduals...)
-    end
     value, gradient = __value_and_gradient!!(cache.rule, coduals...)
-    c = _friendly_cache(fx)
-    friendly_gradient = tuple_map(
-        (d, p, t) -> tangent_to_friendly!!(d, p, t, c),
-        getfield(cache, :dests),
-        fx,
-        gradient,
-    )
-    return value, friendly_gradient
+    return value, _friendly_tangents(cache.dests, fx, gradient)
 end
 
 struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,S<:Tuple,CR,GS}
@@ -1550,13 +1529,7 @@ end
         cache.rule,
         tuple_map(tuple, input_primals, adjust(input_primals, input_tangents))...,
     )
-    output_friendly_tangent = tangent_to_friendly!!(
-        friendly_tangent_cache(output_primal),
-        output_primal,
-        output_tangent,
-        _friendly_cache((output_primal,)),
-    )
-    return output_primal, output_friendly_tangent
+    return output_primal, tangent_to_friendly!!(output_primal, output_tangent)
 end
 
 @inline function _value_and_derivative!!(
