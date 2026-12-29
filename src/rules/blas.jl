@@ -77,27 +77,20 @@ function arrayify(
     dx isa Ptr && _check_tangent_ptr(dx)
     return x, dx
 end
-function arrayify(
-    x::Diagonal{P,<:AbstractVector{P}}, dx::TangentOrFData
-) where {P<:BlasFloat}
+# The wrapper methods accept any element type: the method for the innermost array decides.
+function arrayify(x::Diagonal, dx::TangentOrFData)
     _, _dx = arrayify(x.diag, _fields(dx).diag)
     return x, Diagonal(_dx)
 end
-function arrayify(
-    x::SubArray{P,B,C,D,E}, dx::TangentOrFData
-) where {P<:Union{BlasFloat,HalfFloatOrComplex},B,C,D,E}
+function arrayify(x::SubArray{P,B,C,D,E}, dx::TangentOrFData) where {P,B,C,D,E}
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, SubArray{P,B,typeof(_dx),D,E}(_dx, x.indices, x.offset1, x.stride1)
 end
-function arrayify(
-    x::ReshapedArray{P,B,C,D}, dx::TangentOrFData
-) where {P<:Union{BlasFloat,HalfFloatOrComplex},B,C,D}
+function arrayify(x::ReshapedArray{P,B,C,D}, dx::TangentOrFData) where {P,B,C,D}
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, ReshapedArray{P,B,typeof(_dx),D}(_dx, x.dims, x.mi)
 end
-function arrayify(
-    x::Base.ReinterpretArray{T,N,S,A,R}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloatOrComplex},N,S,A,R}
+function arrayify(x::Base.ReinterpretArray{T,N,S,A,R}, dx::TangentOrFData) where {T,N,S,A,R}
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, R ? reinterpret(reshape, T, _dx) : reinterpret(T, _dx)
 end
@@ -135,36 +128,29 @@ Base.@propagate_inbounds function Base.setindex!(
     return a
 end
 
-function arrayify(
-    x::Tx, dx::TangentOrFData
-) where {T<:IEEEFloat,Tx<:LinearAlgebra.AbstractTriangular{T}}
+function arrayify(x::Tx, dx::TangentOrFData) where {Tx<:LinearAlgebra.AbstractTriangular}
     _, _dx = arrayify(x.data, _fields(dx).data)
     x isa UnitUpperTriangular && return x, StrictTriangle(_dx, Val(true))
     x isa UnitLowerTriangular && return x, StrictTriangle(_dx, Val(false))
     # Not `Tx(_dx)`: a unit-triangular `x.data` has a `StrictTriangle` tangent.
     return x, Base.typename(Tx).wrapper(_dx)
 end
-function arrayify(
-    x::Symmetric{T,<:StridedMatrix{T}}, dx::TangentOrFData
-) where {T<:Union{IEEEFloat,BlasFloat}}
+function arrayify(x::Symmetric, dx::TangentOrFData)
     _, _dx = arrayify(x.data, _fields(dx).data)
     return x, Symmetric(_dx, Symbol(x.uplo))
 end
-function arrayify(
-    x::Hermitian{T,<:StridedMatrix{T}}, dx::TangentOrFData
-) where {T<:IEEEFloat}
+function arrayify(x::Hermitian{T}, dx::TangentOrFData) where {T}
+    # Pullbacks fold a cotangent into the stored triangle without the conjugation that a
+    # complex `T` needs.
+    T <: Real || return invoke(arrayify, Tuple{Any,Any}, x, dx)
     _, _dx = arrayify(x.data, _fields(dx).data)
     return x, Hermitian(_dx, Symbol(x.uplo))
 end
-function arrayify(
-    x::Adjoint{T,<:AbstractArray{T}}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloat}}
+function arrayify(x::Adjoint, dx::TangentOrFData)
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, adjoint(_dx)
 end
-function arrayify(
-    x::Transpose{T,<:AbstractArray{T}}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloat}}
+function arrayify(x::Transpose, dx::TangentOrFData)
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, transpose(_dx)
 end

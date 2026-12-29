@@ -52,24 +52,6 @@ Mooncake._verify_rdata_value(::P, ::P) = nothing
 Mooncake.arrayify(x::CoDual{<:AbstractArray{P}}) =
     Mooncake.arrayify(primal(x), tangent(x))
 Mooncake.arrayify(x::A, dx::A) where {A<:Array{P}} = (x, dx)
-function Mooncake.arrayify(x::SubArray{P,B,C,D,E}, dx::Mooncake.TangentOrFData) where {B,C,D,E}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, SubArray{P,B,typeof(dt),D,E}(dt, x.indices, x.offset1, x.stride1)
-end
-function Mooncake.arrayify(x::Base.ReshapedArray{P,B,C,D}, dx::Mooncake.TangentOrFData) where {B,C,D}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, Base.ReshapedArray{P,B,typeof(dt),D}(dt, x.dims, x.mi)
-end
-function Mooncake.arrayify(x::Base.ReinterpretArray{P,N,S,A,R}, dx::Mooncake.TangentOrFData) where {N,S,A,R}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, R ? reinterpret(reshape, P, dt) : reinterpret(P, dt)
-end
-for (Wrapper, wrap) in ((LinearAlgebra.Adjoint, adjoint), (LinearAlgebra.Transpose, transpose))
-    @eval function Mooncake.arrayify(x::$Wrapper{P,<:AbstractArray{P}}, dx::Mooncake.TangentOrFData)
-        _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-        return x, $wrap(dt)
-    end
-end
 
 Mooncake._is_ieee_or_bfloat(::Type{P}) = true
 
