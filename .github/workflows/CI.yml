@@ -3,14 +3,13 @@ on:
   push:
     branches:
       - main
-    tags: ['*']
   pull_request:
   schedule:
     - cron:  '28 0,6,12,18 * * *'
 concurrency:
   # Skip intermediate builds: always.
   # Cancel intermediate builds: only if it is a pull request build.
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
   
 permissions:
