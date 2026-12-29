@@ -539,6 +539,13 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             end
         end
 
+        @testset "_copy_to_output!! undefined fields: $T" for T in (StructFoo, MutableFoo)
+            full, partial = T(1.0, [5.0]), T(2.0)
+            reused = Mooncake._copy_to_output!!(Mooncake._copy_output(full), partial)
+            @test reused.a == 2.0 && !isdefined(reused, :b)
+            @test Mooncake._copy_to_output!!(Mooncake._copy_output(partial), full) == full
+        end
+
         # `_copy_output` needs to be able handle `Type`, `Core.TypeName`,
         # and `Module` values. See #1024.
         @testset "_copy_output non-deep-copyable types" begin

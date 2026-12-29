@@ -433,6 +433,10 @@ function _copy_to_output!!(dst::P, src::P) where {P}
     # Overload _copy_to_output!! to customise.
     nf == 0 && return src
 
+    # A field cannot be read while undefined, nor made undefined once set.
+    same = ntuple(i -> isdefined(dst, i) == isdefined(src, i), Val(fieldcount(P)))
+    all(same) || return _copy_output(src)
+
     if ismutable(src)
         for src_sub in 1:nf
             if isdefined(src, src_sub)

@@ -1898,7 +1898,10 @@ end
         # Mutable type: set fields one by one if initialized
         ttp_exprs = map(1:fieldcount(P)) do n
             return quote
-                if has_derivative(tx.fields[$n])
+                t = tx.fields[$n]
+                # A reused cache can hold a zero derivative for a field that is now
+                # undefined.
+                if has_derivative(t) && (isdefined(x, $n) || !iszero(_dot(t, t)))
                     isdefined(x, $n) || error(
                         "The field #$($n) of a tangent of type $(typeof(tx)) is initialized " *
                         "but the corresponding primal field is not.",

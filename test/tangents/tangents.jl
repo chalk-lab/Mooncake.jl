@@ -321,6 +321,11 @@ using DispatchDoctor: allow_unstable
             @test Mooncake.tangent_to_primal_internal!!(p, t, IdDict()) === p
             @test Mooncake.primal_to_tangent_internal!!(t, p, IdDict()) === t
         end
+        p = TestResources.TypeStableMutableStruct{Vector{Float64}}(3.0)
+        t = zero_tangent(TestResources.TypeStableMutableStruct{Vector{Float64}}(0.0, [5.0]))
+        @test !isdefined(Mooncake.tangent_to_primal_internal!!(p, t, IdDict()), :b)
+        t.fields.b.tangent[1] = 1.0
+        @test_throws ErrorException Mooncake.tangent_to_primal_internal!!(p, t, IdDict())
         # Dropping `b` would lose the derivative of `c`.
         p = UndefFields{Float64}(3.0)
         @test_throws UndefRefError Mooncake.tangent_to_primal_internal!!(
