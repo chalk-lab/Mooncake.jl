@@ -2058,10 +2058,19 @@ end
 # Headers over storage with degrees of freedom share one seed, so have no basis positions
 # of their own. A width-1 seed walks what a forward value holds, keyed on primal storage:
 # 1.10's reverse tangents give such headers separate storage.
-function _shares_headers(x)
-    _max_array_headers(typeof(x)) < 2 && return false
+#
+# With `args`, `Val(:in_args)` lets an extension throw on arrays that overlap an argument's
+# only in part.
+function _shares_headers(x, args::Tuple=())
+    _max_array_headers(typeof((x, args...))) < 2 && return false
     tracker = StorageTracker(IdDict{Any,Any}(), Any[])
-    _zero_dual_internal(Val(1), x, IdDict{Any,Any}(Val(:visit_storage) => tracker))
+    c = IdDict{Any,Any}(Val(:visit_storage) => tracker)
+    if !isempty(args)
+        c[Val(:in_args)] = true
+        _zero_dual_internal(Val(1), args, c)
+        c[Val(:in_args)] = false
+    end
+    _zero_dual_internal(Val(1), x, c)
     return _derivative_shared(tracker)
 end
 # Refuse when two distinct headers over one storage carry a derivative; `hot` maps it to
@@ -2087,9 +2096,10 @@ end
 @noinline _throw_shared_headers() = throw(
     ArgumentError(
         "Two arguments or fields reach one array's storage through different headers, " *
-        "such as an array and its `reshape`, or an `Array` and its `Memory`. " *
-        "Forward-mode gradients cannot separate their entries. Pass the array once, " *
-        "`copy` one of them, or use reverse mode.",
+        "such as an array and its `reshape`, an `Array` and its `Memory`, or a `CuArray` " *
+        "and a view of part of it. This differentiation entry point does not support " *
+        "that. Pass the array once and index or `reshape` it inside the function, or " *
+        "`copy` one of the two if neither is an argument.",
     ),
 )
 
