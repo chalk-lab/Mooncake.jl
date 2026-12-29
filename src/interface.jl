@@ -674,16 +674,11 @@ The API guarantees that tangents are initialized at zero before the first autodi
 
     # Run reverse-pass in order to reset stacks + state.
     rvs!!(zero_rdata(primal(y)))
+    dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
+    ȳ_cache = config.friendly_tangents ? zero_tangent(y_cache) : nothing
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(y_cache)
-    if config.friendly_tangents
-        dests = map(friendly_tangent_cache, fx)
-        return Cache(
-            rule, y_cache, tangents, dests, zero_tangent(y_cache), input_specs, output_spec
-        )
-    else
-        return Cache(rule, y_cache, tangents, nothing, nothing, input_specs, output_spec)
-    end
+    return Cache(rule, y_cache, tangents, dests, ȳ_cache, input_specs, output_spec)
 end
 
 """
@@ -785,14 +780,10 @@ The API guarantees that tangents are initialized at zero before the first autodi
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
     primal(y) isa IEEEFloat || throw_val_and_grad_ret_type_error(primal(y))
     rvs!!(zero_tangent(primal(y))) # run reverse-pass to reset stacks + state
+    dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(primal(y))
-    if config.friendly_tangents
-        dests = tuple(map(friendly_tangent_cache, fx)...)
-        return Cache(rule, nothing, tangents, dests, nothing, input_specs, output_spec)
-    else
-        return Cache(rule, nothing, tangents, nothing, nothing, input_specs, output_spec)
-    end
+    return Cache(rule, nothing, tangents, dests, nothing, input_specs, output_spec)
 end
 
 """
@@ -1192,22 +1183,11 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
         else
             nothing
         end
-    if config.friendly_tangents
-        return ForwardCache(
-            rule,
-            tuple_map(zero_tangent, fx),
-            FriendlyTangentCache{AsPrimal}(_copy_output(fx)),
-            gradient_chunk_size,
-            gradient_chunk_size_auto,
-            input_specs,
-            chunk_rule,
-            gradient_seed,
-        )
-    end
+    friendly = config.friendly_tangents
     return ForwardCache(
         rule,
-        nothing,
-        nothing,
+        friendly ? tuple_map(zero_tangent, fx) : nothing,
+        friendly ? FriendlyTangentCache{AsPrimal}(_copy_output(fx)) : nothing,
         gradient_chunk_size,
         gradient_chunk_size_auto,
         input_specs,
