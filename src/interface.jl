@@ -1911,21 +1911,14 @@ end
     return y, J
 end
 
-@unstable function value_and_jacobian!!(cache::Union{Cache,ForwardCache}, f::F, x) where {F}
-    _check_float_vectors("value_and_jacobian!! input", x)
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports dense vector inputs; got $(typeof(x))"
-        ),
-    )
-end
-
 @unstable function value_and_jacobian!!(cache, f::F, x) where {F}
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports cache types Cache and ForwardCache"
-        ),
-    )
+    supported = if cache isa Union{Cache,ForwardCache}
+        _check_float_vectors("value_and_jacobian!! input", x)
+        "dense vector inputs; got $(typeof(x))"
+    else
+        "cache types Cache and ForwardCache"
+    end
+    throw(ArgumentError("value_and_jacobian!! only supports $supported"))
 end
 
 """
