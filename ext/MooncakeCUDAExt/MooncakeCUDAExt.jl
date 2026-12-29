@@ -1978,15 +1978,13 @@ end
 # See also `src/rules/performance_patches`.
 @is_primitive(DefaultCtx, Tuple{typeof(sum),Union{CuMaybeComplexArray,CuBFloatArray}})
 function frule!!(
-    ::Lifted{typeof(sum),Nw}, x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray}
+    ::Lifted{typeof(sum),Nw}, x::Lifted{<:Union{CuMaybeComplexArray,CuBFloatArray},Nw}
 ) where {Nw}
-    px = primal(x)
+    px, dxs = arrayify(x)
     y = sum(px)
     # Reduce each lane on its own: `sum(_; dims=1)` over the block orders a column's sum by
     # the lane count, so its lanes would round differently from a width-1 run.
-    x_partials = Nfwd._lane_views(tangent(x))
-    dy_lanes = ntuple(k -> sum(x_partials[k]), Val(Nw))
-    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
+    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, map(sum, dxs)))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{<:Union{CuMaybeComplexArray,CuBFloatArray},<:CuArray}
@@ -2497,17 +2495,10 @@ end
 # reverse pass through `view` on released memory.  Reverse therefore gives up the saving
 # entirely; it is a memory hint, and doing nothing is the only sound reading of it here.
 @is_primitive MinimalCtx Tuple{typeof(unsafe_free!),CuArray}
-function frule!!(
-    ::Lifted{typeof(unsafe_free!),Nw}, x::Lifted{<:CuArray,Nw,<:NDualArray}
-) where {Nw}
+function frule!!(::Lifted{typeof(unsafe_free!),Nw}, x::Lifted{<:CuArray,Nw}) where {Nw}
     unsafe_free!(primal(x))
-    unsafe_free!(getfield(tangent(x), :partials_block))
-    return Lifted{Nothing,Nw}(nothing, NoDual())
-end
-function frule!!(
-    ::Lifted{typeof(unsafe_free!),Nw}, x::Lifted{<:CuArray,Nw,NoDual}
-) where {Nw}
-    unsafe_free!(primal(x))
+    v = tangent(x)
+    v isa NoDual || unsafe_free!(v isa NDualArray ? getfield(v, :partials_block) : v)
     return Lifted{Nothing,Nw}(nothing, NoDual())
 end
 function rrule!!(::CoDual{typeof(unsafe_free!)}, ::CoDual{<:CuArray})
@@ -3158,7 +3149,7 @@ function frule!!(
     ::Lifted{typeof(Core.kwcall),Nw},
     kw::Lifted{<:NamedTuple},
     ::Lifted{typeof(sum),Nw},
-    x::Lifted{<:CuMaybeComplexArray,Nw},
+    x::Lifted{<:Union{CuMaybeComplexArray,CuBFloatArray},Nw},
 ) where {Nw}
     pkw = primal(kw)
     _check_reduction_identity(sum, pkw)
@@ -5993,25 +5984,6 @@ function frule!!(
     all(k -> k isa Integer, I) && _throw_gpu_argument_error(_SCALAR_IDX_MSG)
     y = primal(x)[I...]
     return Lifted{typeof(y),N}(y, tangent(x)[I...])
-end
-function frule!!(::Lifted{typeof(sum),N}, x::Lifted{<:CuBFloatArray,N}) where {N}
-    p, ds = arrayify(x)
-    y = sum(p)
-    return Lifted{typeof(y),N}(y, _wrap_scalar_v_lanes(y, map(sum, ds)))
-end
-function frule!!(
-    ::Lifted{typeof(Core.kwcall),N},
-    kw::Lifted{<:NamedTuple},
-    ::Lifted{typeof(sum),N},
-    x::Lifted{<:CuBFloatArray,N},
-) where {N}
-    pkw = primal(kw)
-    _check_reduction_identity(sum, pkw)
-    foreach(k -> _check_reduction_init(tangent(kw, k)), 1:N)
-    p, ds = arrayify(x)
-    y = sum(p; pkw...)
-    dy = map(d -> sum(d; pkw...), ds)
-    return Lifted{typeof(y),N}(y, _wrap_v_lanes(y, dy))
 end
 for BDim in (1, 2)
     @eval function frule!!(

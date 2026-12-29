@@ -56,6 +56,13 @@ end
                 ("reshape", reshape, (x, (4,)), (;)),
                 ("view", view, (x, :, 1:1), (; is_primitive=false)),
                 ("getindex", getindex, (x, 1:1, :), (;)),
+                ("sum init", x -> sum(x; dims=1, init=P(2)), (x,), (; is_primitive=false)),
+                (
+                    "unsafe_free!",
+                    x -> (y=copy(x); s=sum(y; dims=1); unsafe_free!(y); s),
+                    (x,),
+                    (; is_primitive=false),
+                ),
                 ("copyto!", copyto!, (copy(x), x), (; is_primitive=false)),
                 ("host-to-device copy", unsafe_copyto!, (copy(x), 1, Array(x), 1, 4), (;)),
                 (
