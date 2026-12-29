@@ -880,8 +880,8 @@ function frule!!(
     d, o = primal(dims), primal(offset)
     y = derive(T, pa, d, o)
     isempty(y) && return zero_lifted(Val(Nw), y)
-    # A partial view is strided across the block's lanes, and a copy would go stale when
-    # either alias is written.
+    # Refuse a partial view or `reinterpret`: its partials are strided across the parent's
+    # block, and a copy would go stale when either alias is written.
     o == 0 && sizeof(y) == sizeof(pa) || throw(
         ArgumentError(
             "Forward mode cannot take a partial view of a `CuArray`: the view's per-lane " *
