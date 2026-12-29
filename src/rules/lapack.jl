@@ -683,7 +683,7 @@ The factor of 2 for off-diagonal entries arises because `A[i,j]` represents both
 
 This accumulator is shared by the `logdet`, `det`, and `logabsdet` rules:
 - `logdet`:     calls with scalar `ȳ`
-- `det`:        calls with scalar `ȳ * det(S)`  (chain rule through `exp ∘ logdet`)
+- `det`:        calls with scalar `ȳ` and the adjugate of `S` in place of `Sinv`
 - `logabsdet`:  calls with scalar `ȳ[1]`        (sign component has zero derivative)
 
 When `ddata` is a `Symmetric` matrix, `uplo` and the backing store are extracted
@@ -757,43 +757,44 @@ end
 
 Primitive rule for `det` of a real symmetric matrix.
 
-Given `S = Symmetric(A, uplo)`, the Fréchet derivative follows from `det = exp ∘ logdet`:
+Given `S = Symmetric(A, uplo)`, the Fréchet derivative is:
 
-    d/dt det(S + t·dS)|_{t=0} = det(S) · dot(S⁻¹, Symmetric(dA, uplo))
+    d/dt det(S + t·dS)|_{t=0} = dot(adj(S), Symmetric(dA, uplo))
 
-The reverse-mode cotangent is accumulated via [`_accum_sym_logdet!`](@ref) with scalar
-`ȳ · det(S)`.
+where the adjugate `adj(S)` is `det(S) · S⁻¹` if `S` is invertible, and is nonzero at rank
+`n - 1`. The reverse-mode cotangent is accumulated via [`_accum_sym_logdet!`](@ref).
 """
 @is_primitive(
     MinimalCtx, Tuple{typeof(det),Symmetric{P,<:StridedMatrix{P}}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Lifted{typeof(det),N}, _S::Lifted{<:Symmetric{P,<:StridedMatrix{P}}}
-) where {P<:BlasRealFloat,N}
+    ::Lifted{typeof(det)}, _S::Lifted{<:Symmetric{P,<:StridedMatrix{P}}}
+) where {P<:BlasRealFloat}
     S, d_datas = arrayify(_S)
-    F = bunchkaufman(S; check=false)
-    d = det(F)
-    # Zero tangent for singular S. Strictly correct only for rank ≤ n-2; at rank n-1
-    # the true derivative is the adjugate (nonzero), but exact floating-point zeros are
-    # measure-zero in practice.
-    iszero(d) && return zero_lifted(Val(N), d)
-    Sinv = inv(F)
-    return _lift_from_lanes(d, map(d_data -> d * dot(Sinv, d_data), d_datas))
+    d, G = _det_and_grad(S)
+    return _lift_from_lanes(d, map(d_data -> dot(G, d_data), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
 ) where {P<:BlasRealFloat}
     S, ddata = arrayify(_S)
-    F = bunchkaufman(S; check=false)
-    d = det(F)
-    Sinv = iszero(d) ? nothing : inv(F)
+    d, G = _det_and_grad(S)
     function det_sym_pb!!(ȳ::P)
-        # Zero gradient for singular S (approximate; see frule!! for details).
-        isnothing(Sinv) && return NoRData(), NoRData()
-        _accum_sym_logdet!(ddata, Sinv, ȳ * d)
+        _accum_sym_logdet!(ddata, G, ȳ)
         return NoRData(), NoRData()
     end
     return CoDual(d, NoFData()), det_sym_pb!!
+end
+
+# The value comes from Bunch-Kaufman, which LinearAlgebra uses unless `S` is diagonal. The
+# dense method supplies the adjugate where `det(S) * inv(S)` is undefined or inaccurate.
+function _det_and_grad(S::Symmetric{P}) where {P}
+    F = bunchkaufman(S; check=false)
+    d = det(F)
+    if floatmin(P) <= abs(d) <= floatmax(P) || !all(isfinite, S)
+        return d, iszero(d) ? zeros(P, size(S)) : rmul!(inv(F), d)
+    end
+    return d, last(_det_and_grad(Matrix(S)))
 end
 
 """
@@ -983,6 +984,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 map(S -> (false, :none, nothing, logabsdet, S), Ss),
             )
         end...,
+
+        # At rank n - 1 the gradient of det is the adjugate. The unread triangle differs.
+        (false, :none, nothing, det, Symmetric([1.0 2.0; 9.0 4.0], :U)),
 
         # Singular inputs: logabsdet returns (-Inf, 0.0) without throwing.
         # FD is not meaningful at a singular point, so interface_only = true.
