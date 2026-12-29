@@ -808,7 +808,8 @@ to that of `logdet`:
     d/dt log|det(S + t·dS)||_{t=0} = dot(S⁻¹, Symmetric(dA, uplo))
 
 The sign component has zero derivative w.r.t. `A`. In reverse mode only `ȳ[1]` (the
-cotangent of the log-magnitude) contributes; `ȳ[2]` is ignored.
+cotangent of the log-magnitude) contributes; `ȳ[2]` is ignored. At a singular `S`, where the
+derivative is unbounded, the rules throw if one is needed.
 """
 @is_primitive(
     MinimalCtx,
@@ -820,6 +821,7 @@ function frule!!(
     S, d_datas = arrayify(_S)
     F = bunchkaufman(S; check=false)
     ld, s = logabsdet(F)
+    foreach(d_data -> _check_logabsdet(s, d_data), d_datas)
     iszero(s) && return zero_lifted(Val(N), (ld, s))
     Sinv = inv(F)
     return _lift_from_lanes((ld, s), map(d_data -> (dot(Sinv, d_data), zero(s)), d_datas))
@@ -830,9 +832,9 @@ function rrule!!(
     S, ddata = arrayify(_S)
     F = bunchkaufman(S; check=false)
     ld, s = logabsdet(F)
-    Sinv = iszero(s) ? nothing : inv(F)
+    Sinv = iszero(s) ? zeros(P, size(S)) : inv(F)
     function logabsdet_sym_pb!!(ȳ::Tuple{P,P})
-        isnothing(Sinv) && return NoRData(), NoRData()
+        _check_logabsdet(s, ȳ[1])
         _accum_sym_logdet!(ddata, Sinv, ȳ[1])
         return NoRData(), NoRData()
     end
@@ -987,17 +989,6 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
 
         # At rank n - 1 the gradient of det is the adjugate. The unread triangle differs.
         (false, :none, nothing, det, Symmetric([1.0 2.0; 9.0 4.0], :U)),
-
-        # Singular inputs: logabsdet returns (-Inf, 0.0) without throwing.
-        # FD is not meaningful at a singular point, so interface_only = true.
-        # The gradient is zero (iszero(s) guard), which is also not FD-verifiable.
-        map_prod([2, 3], ['U', 'L'], Ps) do (N, uplo, P)
-            # rank-1 outer-product: v*v' is symmetric and singular for N ≥ 2
-            v = ones(P, N)
-            A = v * v'
-            S = Symmetric(A, Symbol(uplo))
-            return [(true, :none, nothing, logabsdet, S)]
-        end...,
     )
     @static if VERSION > v"1.11-"
         test_cases = vcat(
@@ -1052,6 +1043,16 @@ function derived_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, real ∘ logdet ∘ complex, A)
             end
         end...,
+
+        # At a singular matrix, reverse mode refuses only the log-magnitude's derivative.
+        (
+            false,
+            :none,
+            (throws=(; err=ArgumentError, msg="singular matrix"),),
+            first ∘ logabsdet,
+            Symmetric(ones(2, 2)),
+        ),
+        (true, :none, (; mode=ReverseMode), last ∘ logabsdet, Symmetric(ones(2, 2))),
     )
     memory = Any[]
     return test_cases, memory
