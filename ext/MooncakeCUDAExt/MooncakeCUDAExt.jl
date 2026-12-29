@@ -92,7 +92,6 @@ import Mooncake:
     dual_type,
     Nfwd,
     ImmutableDual,
-    MutableDual,
     zero_lifted,
     _typeof
 
@@ -237,16 +236,10 @@ end
 @foldable tangent_type(
     ::Type{P}, ::Type{NoRData}
 ) where {P<:Union{CuMaybeComplexArray,CuBFloatArray}} = P
-# Lifted and NDualArray are invariant in the block type, so spell it out.
 @foldable @inline function dual_type(
-    ::Val{N}, ::Type{P}
-) where {N,T<:IEEEFloat,D,P<:CuArray{T,D}}
-    return NDualArray{T,N,D,P,NDual{T,N},Nfwd._block_type(P)}
-end
-@foldable @inline function dual_type(
-    ::Val{N}, ::Type{P}
-) where {N,R<:IEEEFloat,D,P<:CuArray{Complex{R},D}}
-    return NDualArray{Complex{R},N,D,P,Complex{NDual{R,N}},Nfwd._block_type(P)}
+    w::Val, ::Type{P}
+) where {T<:CuFloatOrComplex,D,P<:CuArray{T,D}}
+    return Nfwd._ndual_array_V(P, w)
 end
 
 # Lane-major (dims..., N) blocks keep each lane contiguous, as cuBLAS and
@@ -269,7 +262,7 @@ end
 # `gemm_strided_batched!` operand of `n` slices shaped like `p`.
 _gemm_slices(a, p, n) = reshape(a, size(p, 1), size(p, 2), n)
 # The generic packer's scalar stores are refused on the device; copy whole lanes.
-@inline function _cu_pack_lane_major(p::CuArray, ts, Nw::Int)
+function Nfwd._pack_block(p::CuArray{T}, ts::NTuple{Nw,<:AbstractArray{T}}) where {T,Nw}
     Nfwd._check_seed_axes(p, ts)
     block = Nfwd._block_type(typeof(p))(undef, Nfwd._block_dims(Nw, p)...)
     colons = ntuple(_ -> Colon(), Val(ndims(p)))
@@ -277,12 +270,6 @@ _gemm_slices(a, p, n) = reshape(a, size(p, 1), size(p, 2), n)
         copyto!(view(block, colons..., k), ts[k])
     end
     return block
-end
-function Nfwd._pack_block(p::A, ts::NTuple{Nw,A}) where {T,Nw,A<:CuArray{T}}
-    _cu_pack_lane_major(p, ts, Nw)
-end
-function Nfwd._pack_block(p::CuArray, ts::NTuple{Nw,<:AbstractArray}) where {Nw}
-    _cu_pack_lane_major(p, ts, Nw)
 end
 
 @inline Nfwd._lane_index(
@@ -332,21 +319,16 @@ function _cu_shared_dual(build::F, w::Val{N}, x::A, d) where {F,N,A<:_CuDualArra
     d[x] = v
     return v::V
 end
-# The arguments' spans are sorted and disjoint, so only the neighbours of `x` can overlap it.
 function _refuse_partial_overlap!(d, x)
     lo, hi = x.offset, x.offset + sizeof(x)
     S = Vector{Tuple{Int,Int}}
     spans = get!(S, d, (x.data.rc, Val(:arg_spans)))::S
-    i = searchsortedfirst(spans, (lo, hi))
-    if (i > 1 && spans[i - 1][2] > lo) || (i <= length(spans) && spans[i][1] < hi)
-        Mooncake._throw_shared_headers()
-    end
-    d[Val(:in_args)]::Bool && insert!(spans, i, (lo, hi))
+    any(((l, h),) -> l < hi && lo < h, spans) && Mooncake._throw_shared_headers()
+    d[Val(:in_args)]::Bool && push!(spans, (lo, hi))
     return nothing
 end
 function _over_block(::Type{V}, x, v::NDualArray{<:Any,N}) where {V,N}
-    block = reinterpret(eltype(x), vec(getfield(v, :partials_block)))
-    return V(x, reshape(block, size(x)..., N))
+    return V(x, derive(eltype(x), getfield(v, :partials_block), (size(x)..., N), 0))
 end
 _over_block(::Type, x::CuBFloatArray, v::CuArray) = reshape(v, size(x))
 for (factory, internal) in
@@ -840,20 +822,13 @@ end
     Tuple{typeof(reshape),Union{CuMaybeComplexArray,CuBFloatArray},NTuple{N,Int}} where {N},
 )
 function frule!!(
-    ::Lifted{typeof(reshape),Nw},
-    x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
-    dims::Lifted{<:NTuple},
+    ::Lifted{typeof(reshape),Nw}, x::Lifted{<:_CuDualArray,Nw}, dims::Lifted{<:NTuple}
 ) where {Nw}
-    _dims = primal(dims)
-    y = reshape(primal(x), _dims)
+    y = reshape(primal(x), primal(dims))
+    y === primal(x) && return x
     # Share the block: a write through the reshape must reach the input's partials.
-    blk = reshape(getfield(tangent(x), :partials_block), (_dims..., Nw))
-    Y = typeof(y)
-    Element = eltype(y)
-    V = NDualArray{Element,Nw,ndims(y),Y,Nfwd._wrapped_eltype(Element, Val(Nw)),typeof(blk)}(
-        y, blk
-    )
-    return Lifted{Y,Nw}(y, V)
+    V = dual_type(Val(Nw), typeof(y))
+    return Lifted{typeof(y),Nw}(y, _over_block(V, y, tangent(x)))
 end
 function rrule!!(
     ::CoDual{typeof(reshape)},
@@ -903,23 +878,19 @@ function frule!!(
     _check_derive_eltype(T, pa)
     d, o = primal(dims), primal(offset)
     y = derive(T, pa, d, o)
-    Y = typeof(y)
-    # A result covering the whole parent shares its block, reinterpreted per lane as the
-    # primal is; a copy would detach the result's partials from the parent's.
-    if o == 0 && length(y) * sizeof(T) == length(pa) * sizeof(eltype(pa))
-        pblk = getfield(tangent(a), :partials_block)
-        blk = reshape(reinterpret(T, pblk), (size(y)..., Nw))
-        V = NDualArray{T,Nw,ndims(y),Y,Nfwd._wrapped_eltype(T, Val(Nw)),typeof(blk)}(y, blk)
-        return Lifted{Y,Nw}(y, V)
-    end
-    throw(
+    isempty(y) && return zero_lifted(Val(Nw), y)
+    # A partial view is strided across the block's lanes, and a copy would go stale when
+    # either alias is written.
+    o == 0 && sizeof(y) == sizeof(pa) || throw(
         ArgumentError(
-            "Forward mode cannot derive a partial or element-retyped `CuArray` (offset $o, " *
-            "eltype $T from $(eltype(pa))): the result's per-lane partials cannot share the " *
-            "parent's block, so its derivative would silently detach. Materialise the result " *
-            "instead of viewing/reinterpreting in place.",
+            "Forward mode cannot take a partial view of a `CuArray`: the view's per-lane " *
+            "partials cannot share the parent's block, so its derivative would silently " *
+            "detach. Materialise the slice instead (`y = x[inds]`), or take a view " *
+            "spanning the whole array.",
         ),
     )
+    V = dual_type(Val(Nw), typeof(y))
+    return Lifted{typeof(y),Nw}(y, _over_block(V, y, tangent(a)))
 end
 function rrule!!(
     ::CoDual{typeof(derive)},
@@ -934,51 +905,7 @@ function rrule!!(
     return CoDual(derive(T, pa, d, o), derive(T, da, d, o)), _nopb(Val(5))
 end
 
-# A partial contiguous view cannot share the lane-major block, and a copy goes stale
-# when either alias is written, so forward mode refuses it.
-@is_primitive(
-    MinimalCtx, Mooncake.ForwardMode, Tuple{typeof(view),CuMaybeComplexArray,Vararg}
-)
-function frule!!(
-    ::Lifted{typeof(view),Nw},
-    x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
-    inds::Vararg{Lifted,M},
-) where {Nw,M}
-    _inds = map(primal, inds)
-    y = view(primal(x), _inds...)
-    x_partials = Nfwd._lane_views(tangent(x))
-    if y isa CuMaybeComplexArray
-        Y = typeof(y)
-        if length(y) == length(primal(x)) && y.offset == primal(x).offset
-            blk = reshape(getfield(tangent(x), :partials_block), (size(y)..., Nw))
-            V = NDualArray{
-                eltype(y),Nw,ndims(y),Y,Nfwd._wrapped_eltype(eltype(y), Val(Nw)),typeof(blk)
-            }(
-                y, blk
-            )
-            return Lifted{Y,Nw}(y, V)
-        end
-        if !isempty(y)
-            throw(
-                ArgumentError(
-                    "Forward mode cannot take a partial view of a `CuArray`: the view's per-lane " *
-                    "partials cannot share the parent's block (a sub-range is strided across " *
-                    "lanes), so its derivative would silently detach. Materialise the " *
-                    "slice instead (`y = x[inds]`), or take a view spanning the whole array.",
-                ),
-            )
-        end
-        y_partials = ntuple(k -> view(x_partials[k], _inds...), Val(Nw))
-        return Lifted{Y,Nw}(y, NDualArray{eltype(y),Nw,ndims(y),Y}(y, y_partials))
-    end
-    # A non-contiguous view is a SubArray over this slot's V.
-    V = ImmutableDual((
-        parent=tangent(x), indices=NoDual(), offset1=NoDual(), stride1=NoDual()
-    ))
-    return Lifted{typeof(y),Nw}(y, V)
-end
-
-# Reverse only: forward mode intercepts `view` and `derive` above.
+# Reverse only: forward mode intercepts `derive` above.
 function rrule!!(
     ::CoDual{typeof(_new_)},
     ::CoDual{Type{P}},
@@ -1449,13 +1376,13 @@ for (_fn, _find, _beat) in ((:maximum, :findmax, :<), (:minimum, :findmin, :>))
         if isempty(px)
             y_e = $_fn(px)
             zs = ntuple(_ -> zero(eltype(px)), Val(Nw))
-            return Lifted{typeof(y_e),Nw}(y_e, _wrap_scalar_v_lanes(y_e, zs))
+            return Mooncake._lift_from_lanes(y_e, zs)
         end
         y, ind = $_find(px)
         dy_lanes = ntuple(
             k -> sum(x_partials[k] .* (CartesianIndices(px) .== _winner(ind))), Val(Nw)
         )
-        return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
+        return Mooncake._lift_from_lanes(y, dy_lanes)
     end
     @eval function rrule!!(::CoDual{typeof($_fn)}, x::CoDual{<:CuFloatArray})
         px, dx = arrayify(x)
@@ -1627,7 +1554,7 @@ function frule!!(
     dxs = _lane_columns(x)
     dy = Nw == 1 ? (sum(vec(dxs) .* vec(excl)),) : Array(transpose(dxs) * vec(excl))
     dy_lanes = ntuple(k -> dy[k], Val(Nw))
-    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
+    return Mooncake._lift_from_lanes(y, dy_lanes)
 end
 function rrule!!(::CoDual{typeof(prod)}, x::CoDual{<:CuMaybeComplexArray})
     px, dx = arrayify(x)
@@ -1984,7 +1911,7 @@ function frule!!(
     y = sum(px)
     # Reduce each lane on its own: `sum(_; dims=1)` over the block orders a column's sum by
     # the lane count, so its lanes would round differently from a width-1 run.
-    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, map(sum, dxs)))
+    return Mooncake._lift_from_lanes(y, map(sum, dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{<:Union{CuMaybeComplexArray,CuBFloatArray},<:CuArray}
@@ -2609,7 +2536,7 @@ function frule!!(
     y = sum(primal(x))
     parent_partials = Nfwd._lane_views(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> sum(parent_partials[k]), Val(Nw))
-    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
+    return Mooncake._lift_from_lanes(y, dy_lanes)
 end
 function frule!!(
     ::Lifted{typeof(sum),Nw},
@@ -2618,7 +2545,7 @@ function frule!!(
     y = sum(primal(x))
     parent_partials = Nfwd._lane_views(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> conj(sum(parent_partials[k])), Val(Nw))
-    return Lifted{typeof(y),Nw}(y, _wrap_scalar_v_lanes(y, dy_lanes))
+    return Mooncake._lift_from_lanes(y, dy_lanes)
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{<:Transpose{<:CuFloatOrComplex,<:CuMaybeComplexArray}}
@@ -2734,31 +2661,12 @@ _gpu_sum_abs2_jvp(px, dx) = 2 * real(dot(px, dx)::eltype(px))
 
 # `abs2` has a simple analytic derivative, so avoid the generic NDual reduction's temporary
 # arrays and partial-extraction kernels. This is the loss reduction used by Flux's model tests.
-# One method per V shape: a method spanning both is ambiguous with the `sum(f, x)` pair.
-@inline function _gpu_sum_abs2_lifted(::Val{Nw}, x) where {Nw}
-    px, dx = arrayify(x)
-    y = sum(abs2, px)
-    return Lifted{typeof(y),Nw}(
-        y, _wrap_scalar_v_lanes(y, ntuple(k -> _gpu_sum_abs2_jvp(px, dx[k]), Val(Nw)))
-    )
-end
 function frule!!(
-    ::Lifted{typeof(sum),Nw},
-    ::Lifted{typeof(abs2),Nw},
-    x::Lifted{<:CuMaybeComplexArray,Nw,<:Nfwd.NDualArray},
+    ::Lifted{typeof(sum),Nw}, ::Lifted{typeof(abs2),Nw}, x::Lifted{<:CuGpuSumFArray,Nw}
 ) where {Nw}
-    return _gpu_sum_abs2_lifted(Val(Nw), x)
-end
-function frule!!(
-    ::Lifted{typeof(sum),Nw},
-    ::Lifted{typeof(abs2),Nw},
-    x::Lifted{
-        <:Union{Adjoint{<:IEEEFloat,<:CuFloatArray},Transpose{<:IEEEFloat,<:CuFloatArray}},
-        Nw,
-        <:ImmutableDual,
-    },
-) where {Nw}
-    return _gpu_sum_abs2_lifted(Val(Nw), x)
+    px, dxs = arrayify(x)
+    dys = map(dx -> _gpu_sum_abs2_jvp(px, dx), dxs)
+    return Mooncake._lift_from_lanes(sum(abs2, px), dys)
 end
 function rrule!!(::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:CuGpuSumFArray})
     px, dx = arrayify(x)
@@ -2798,40 +2706,18 @@ end
 end
 
 function frule!!(
-    ::Lifted{typeof(sum),Nw}, f::Lifted, x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray}
+    ::Lifted{typeof(sum),Nw}, f::Lifted, x::Lifted{<:CuGpuSumFArray,Nw}
 ) where {Nw}
-    return _gpu_sum_f_lifted(Val(Nw), primal(f), primal(x), Nfwd._lane_views(tangent(x)))
+    px, dxs = arrayify(x)
+    return _gpu_sum_f_lifted(Val(Nw), primal(f), parent(px), map(parent, dxs))
 end
 
 # Canonical V of a result `y` from its per-lane partials.
-@inline function _wrap_scalar_v_lanes(y::T, dy_lanes::NTuple{N,T}) where {T<:IEEEFloat,N}
-    return NDual{T,N}(y, dy_lanes)
-end
-@inline function _wrap_scalar_v_lanes(
-    y::Complex{R}, dy_lanes::NTuple{N,Complex{R}}
-) where {R<:IEEEFloat,N}
-    re = NDual{R,N}(real(y), ntuple(k -> real(dy_lanes[k]), Val(N)))
-    im = NDual{R,N}(imag(y), ntuple(k -> imag(dy_lanes[k]), Val(N)))
-    return Complex(re, im)
-end
-@inline _wrap_v_lanes(y::Number, dy_lanes) = _wrap_scalar_v_lanes(y, dy_lanes)
+@inline _wrap_v_lanes(y::Number, dy_lanes) = tangent(Mooncake._lift_from_lanes(y, dy_lanes))
 @inline function _wrap_v_lanes(y::AbstractArray, dy_lanes::NTuple{N,Any}) where {N}
     return NDualArray{eltype(y),N,ndims(y),typeof(y)}(y, dy_lanes)
 end
 
-function frule!!(
-    ::Lifted{typeof(sum),Nw},
-    f::Lifted,
-    x::Lifted{
-        <:Union{Adjoint{<:IEEEFloat,<:CuFloatArray},Transpose{<:IEEEFloat,<:CuFloatArray}},
-        Nw,
-        <:ImmutableDual,
-    },
-) where {Nw}
-    return _gpu_sum_f_lifted(
-        Val(Nw), primal(f), parent(primal(x)), Nfwd._lane_views(tangent(x).fields.parent)
-    )
-end
 function rrule!!(::CoDual{typeof(sum)}, f::CoDual, x::CoDual{<:CuGpuSumFArray})
     return _gpu_sum_f_rrule(primal(f), x)
 end
@@ -2860,7 +2746,11 @@ for (reduction, op, target, mapped) in (
         mapper_args = mapped ? (:(f::$wrapper),) : ()
         args = (
             (keywords ? (:kc, :kw) : ())...,
-            rule === :frule!! ? :(zero_lifted(Val(Nw), $target)) : :(zero_fcodual($target)),
+            if rule === :frule!!
+                :(zero_lifted(Val(Mooncake._lifted_width(x)), $target))
+            else
+                :(zero_fcodual($target))
+            end,
             (mapped ? (:f,) : ())...,
             :x,
         )
@@ -2884,20 +2774,15 @@ for (reduction, op, target, mapped) in (
                 return y, reduction_pb!!
             end
         end
-        x_type = if rule === :frule!!
-            :(Lifted{<:CuMaybeComplexArray,Nw})
-        else
-            :(CoDual{<:CuMaybeComplexArray})
-        end
-        sig = :($rule(
+        @eval function $rule(
             $(prefix_args...),
             ::$wrapper{typeof($reduction)},
             $(mapper_args...),
             ::$wrapper{typeof($op)},
-            x::$x_type,
-        ))
-        rule === :frule!! && (sig = Expr(:where, sig, :Nw))
-        @eval $(Expr(:function, sig, body))
+            x::$wrapper{<:CuMaybeComplexArray},
+        )
+            $body
+        end
     end
 end
 
@@ -4955,8 +4840,8 @@ end
 
 # Rebuild lane `lane` of a Broadcasted's V as the reverse-shaped tangent the leaf
 # helpers take.
-@inline _bc_tangent(::Union{Mooncake.NoDual,Mooncake.NoTangent}, _, _) = NoTangent()
-@inline _bc_tangent(::Tuple{<:Union{Mooncake.NoDual,Mooncake.NoTangent}}, _, _) = NoTangent()
+# No derivative: `_check_gpu_bcast_captures` refuses a leaf whose partials this would drop.
+@inline _bc_tangent(_, _, _) = NoTangent()
 @inline _bc_tangent(v::Nfwd.NDual, _, lane) = v.partials[lane]
 @inline _bc_tangent(v::Nfwd.NDualArray, _, lane) = Nfwd.tangent_view(v, lane)
 @inline function _bc_tangent(v::Complex{Nfwd.NDual{R,N}}, _, lane) where {R,N}
@@ -4969,42 +4854,16 @@ end
     end
     return Tangent((; style=NoTangent(), f=NoTangent(), args=targs, axes=NoTangent()))
 end
-@inline function _bc_tangent(v::ImmutableDual, p::Union{Transpose,Adjoint}, lane)
+@inline function _bc_tangent(v::ImmutableDual, p::Union{Transpose,Adjoint,SubArray}, lane)
     parent_tangent = _bc_tangent(v.fields.parent, parent(p), lane)
     return Tangent((; parent=parent_tangent))
 end
-# `arrayify(::SubArray, …)` needs a `CuArray` parent, not a lane view.
-@inline function _bc_tangent(v::ImmutableDual, p::SubArray, lane)
-    parent_tangent = copy(_bc_tangent(v.fields.parent, parent(p), lane))
-    return Tangent((; parent=parent_tangent))
-end
-# A struct V with differentiable fields has no lane extraction; refuse it rather than
-# drop its derivative.
-@inline function _bc_tangent(v::Union{ImmutableDual,MutableDual}, p, _)
-    _bc_tangent_free(v) || throw(
-        ArgumentError(
-            "broadcast argument of type $(typeof(p)) carries a struct V with " *
-            "differentiable fields ($(typeof(v))); per-lane extraction is not " *
-            "implemented for this shape, so its derivative would be silently dropped.",
-        ),
-    )
-    return NoTangent()
-end
-_bc_tangent_free(::Mooncake.NoDual) = true
-_bc_tangent_free(v::Union{ImmutableDual,MutableDual}) = all(_bc_tangent_free, v.fields)
-_bc_tangent_free(v::Union{Tuple,NamedTuple}) = all(_bc_tangent_free, v)
-function _bc_tangent_free(v::Mooncake.PossiblyUninitTangent)
-    return !Mooncake.is_init(v) || _bc_tangent_free(Mooncake.val(v))
-end
-_bc_tangent_free(::Any) = false
 
 function frule!!(
     ::Lifted{typeof(Base.Broadcast.materialize),Nw},
     bc::Lifted{<:Broadcasted{<:CuArrayStyle},Nw},
 ) where {Nw}
     bc_primal = primal(bc)
-    # Before `_bc_tangent`, which has no method for an unthreadable leaf.
-    _check_gpu_bcast_captures(bc_primal)
     bc_V = tangent(bc)
     bc_prepared, flat_bc, flat_pargs, flat_ts_1 = _prepare_gpu_broadcast(
         bc_primal, _bc_tangent(bc_V, bc_primal, 1)
@@ -5123,7 +4982,6 @@ function frule!!(
     _check_gpu_bcast_op(primal(op))
     pkw, bc_primal = primal(kw), primal(bc)
     foreach(k -> _check_reduction_init(tangent(kw, k)), 1:Nw)
-    _check_gpu_bcast_captures(bc_primal)
     bc_V = tangent(bc)
     bc_prepared, out, flat_pargs, flat_ts_1, y = _gpu_bcast_sum(
         primal(f), primal(op), bc_primal, _bc_tangent(bc_V, bc_primal, 1), pkw
@@ -5234,7 +5092,6 @@ function frule!!(
     bc::Lifted{<:Broadcasted{<:_GpuMaterializeStyle},Nw},
 ) where {P<:CuMaybeWrappedArray,Nw}
     bc_primal = primal(bc)
-    _check_gpu_bcast_captures(bc_primal)
     bc_V = tangent(bc)
     bc_prepared, flat_bc, flat_pargs, flat_ts_1 = _prepare_gpu_broadcast(
         bc_primal, _bc_tangent(bc_V, bc_primal, 1)
@@ -5480,7 +5337,7 @@ function frule!!(
         dσ²_lanes = ntuple(
             k -> sum((2λ) .* diff .* (x_partials[k] .- m_partials[k])), Val(Nw)
         )
-        return Lifted{typeof(σ²),Nw}(σ², _wrap_scalar_v_lanes(σ², dσ²_lanes))
+        return Mooncake._lift_from_lanes(σ², dσ²_lanes)
     end
     # The denominator mirrors GPUArrays' _mean_denom: a repeated dim (dims=(1,1))
     # counts once, and `init=1` keeps an empty dims=() from throwing on the empty
@@ -5650,7 +5507,7 @@ function frule!!(
         k -> _varm_scalar_colon_tangent(px, x_partials[k], pm, tangent(m, k), corrected),
         Val(Nw),
     )
-    return Lifted{typeof(σ²),Nw}(σ², _wrap_scalar_v_lanes(σ², dσ²_lanes))
+    return Mooncake._lift_from_lanes(σ², dσ²_lanes)
 end
 
 function rrule!!(
@@ -5687,7 +5544,7 @@ function frule!!(
     dσ²_lanes = ntuple(
         k -> _varm_scalar_colon_tangent(px, x_partials[k], pm, tangent(m, k), true), Val(Nw)
     )
-    return Lifted{typeof(σ²),Nw}(σ², _wrap_scalar_v_lanes(σ², dσ²_lanes))
+    return Mooncake._lift_from_lanes(σ², dσ²_lanes)
 end
 function rrule!!(
     ::CoDual{typeof(varm)}, x::CoDual{<:CuMaybeComplexArray}, m::CoDual{<:CuFloatOrComplex}
@@ -5934,22 +5791,7 @@ end
 function _wrap_v_lanes(y::CuBFloatArray, ds::NTuple{N,Any}) where {N}
     return map(tuple, ds...)
 end
-_wrap_scalar_v_lanes(y::CUDACore.BFloat16, ds::NTuple{N,CUDACore.BFloat16}) where {N} = ds
 
-function frule!!(
-    ::Lifted{typeof(reshape),N}, x::Lifted{<:CuBFloatArray,N}, dims::Lifted{<:Tuple}
-) where {N}
-    y = reshape(primal(x), primal(dims))
-    return Lifted{typeof(y),N}(y, reshape(tangent(x), primal(dims)))
-end
-@is_primitive MinimalCtx Mooncake.ForwardMode Tuple{typeof(view),CuBFloatArray,Vararg}
-function frule!!(
-    ::Lifted{typeof(view),N}, x::Lifted{<:CuBFloatArray,N}, inds::Vararg{Lifted}
-) where {N}
-    I = map(primal, inds)
-    y = view(primal(x), I...)
-    return Lifted{typeof(y),N}(y, view(tangent(x), I...))
-end
 function frule!!(
     ::Lifted{typeof(derive),N},
     ::Lifted{Type{T}},
