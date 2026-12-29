@@ -7,7 +7,6 @@
 - Replace `dual_type(P)` with `dual_type(Val(N), P)`, and `zero_dual(x)`, `uninit_dual(x)` and `randn_dual(rng, x)` with `zero_dual(Val(N), x)`, `uninit_dual(Val(N), x)` and `randn_dual(Val(N), rng, x)`, which return the inner forward representation; `zero_lifted`, `uninit_lifted` and `randn_lifted` take the same arguments and return a slot.
 - Remove the `nfwd` forward path. Forward caches always use `frule!!`, with `Config(chunk_size=...)` setting their width. `Config` drops its `enable_nfwd` field, so the positional constructor takes five arguments, and the `enable_nfwd` keyword raises an `ArgumentError`.
 - Forward mode raises an `ArgumentError` when a raw pointer into a differentiated array is dereferenced at a chunk width above one, when a pointer that does not address partials of its element type would load or store derivatives, and for `pointer_from_objref` of a value whose forward tangent is immutable, such as a `Ref{Float64}`.
-- Forward mode refuses a nonempty partial view or `reinterpret` of a floating-point or complex `CuArray` whose result is another `CuArray`; materialise it first.
 - Forward `value_and_gradient!!` and `value_and_jacobian!!` restore arguments that `f` mutates before each chunk and on return, except storage reached only through a raw pointer.
 
 # 0.5.70
