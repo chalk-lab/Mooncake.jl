@@ -1533,8 +1533,7 @@ struct HVPCache{Tf,Tgrad_cache,Tgrad_f,Tgrad_tangent,Tfwd_cache,TOS,THB}
     output_spec::TOS
     # Hessian-assembly buffers populated by `prepare_hessian_cache`, `nothing` for caches
     # built via `prepare_hvp_cache`. `value_gradient_and_hessian!!` writes into these.
-    # Single-arg layout: `(; H::Matrix, grad::Vector, v::Vector)`.
-    # Multi-arg layout:  `(; H_blocks::Tuple, grads::Tuple, vs::Tuple)`.
+    # Layout: `(; H_blocks::Tuple, grads::Tuple, vs::Tuple)`.
     hess_buffers::THB
 end
 
@@ -1657,12 +1656,6 @@ end
 
 function _make_hessian_buffers(::Type{T}, xs::Tuple) where {T}
     # `similar`/`zero_tangent` rather than `zeros`: GPU inputs need device-resident buffers.
-    if length(xs) == 1
-        x = xs[1]
-        n = length(x)
-        H = fill!(similar(x, n, n), zero(T))
-        return (; H, grad=zero_tangent(x), v=zero_tangent(x))
-    end
     ns = tuple_map(length, xs)
     nargs = length(xs)
     # H_blocks[k][j] = ∂²f/∂xk∂xj, shape ns[k] × ns[j]; block (k, j) receives columns
@@ -1682,7 +1675,7 @@ end
             "`cache` was not built with `prepare_hessian_cache`; rebuild via `prepare_hessian_cache(f, x...)` to use `value_gradient_and_hessian!!`",
         ),
     )
-    cached = haskey(buf, :vs) ? length(buf.vs) : 1
+    cached = length(buf.vs)
     cached == nargs || throw(
         ArgumentError(
             "cache was prepared for $cached argument$(cached == 1 ? "" : "s") but called with $nargs; rebuild via `prepare_hessian_cache`",
@@ -1986,51 +1979,6 @@ H
 ```
 """
 @unstable @inline function value_gradient_and_hessian!!(
-    cache::HVPCache, f::F, x1::T1
-) where {F,T1}
-    cache.f === f || throw(
-        ArgumentError("`f` must be the same function object used to construct `cache`")
-    )
-    buf = _hessian_buffers(cache, 1)
-    T = _check_float_vectors("Hessian input", x1)
-    H = buf.H
-    g = buf.grad
-    v = buf.v
-    n = length(x1)
-    _check_not_owned((f, x1), (g, H))
-    # Buffer sizes are fixed at cache build time; reject mismatched inputs before
-    # indexing `v`/`H`, otherwise the sweep below raises a raw `BoundsError`.
-    n == length(v) || throw(
-        ArgumentError(
-            "input vector has length $n but cache was prepared for length $(length(v)); rebuild via `prepare_hessian_cache`",
-        ),
-    )
-    # Reset `v` in case a prior call threw between `v[i] = one(T)` and `v[i] = zero(T)`.
-    fill!(v, zero(T))
-    if n == 0
-        fval, _, _ = value_and_hvp!!(cache, f, v, x1)
-        return fval, g, H
-    end
-    local value
-    # `v[i] = one(T)` is scalar indexing and errors on CuArray; `copyto!` from this
-    # one-element host buffer serves `Vector` and `CuArray` alike.
-    e = Vector{T}(undef, 1)
-    for i in 1:n
-        e[1] = one(T)
-        copyto!(v, i, e, 1, 1)
-        fval, grad_alias, hvp = value_and_hvp!!(cache, f, v, x1)
-        if i == 1
-            value = fval
-            g .= grad_alias
-        end
-        @inbounds @views H[:, i] .= hvp
-        e[1] = zero(T)
-        copyto!(v, i, e, 1, 1)
-    end
-    return value, g, H
-end
-
-@unstable @inline function value_gradient_and_hessian!!(
     cache::HVPCache, f::F, x1::T1, xrest::Vararg{Any,N}
 ) where {F,T1,N}
     cache.f === f || throw(
@@ -2050,27 +1998,33 @@ end
     for k in 1:nargs
         ns[k] == length(v[k]) || throw(
             ArgumentError(
-                "argument $k has length $(ns[k]) but cache was prepared for length $(length(v[k])); rebuild via `prepare_hessian_cache`",
+                (N == 0 ? "input vector" : "argument $k") *
+                " has length $(ns[k]) but cache was prepared for length " *
+                "$(length(v[k])); rebuild via `prepare_hessian_cache`",
             ),
         )
     end
     # Reset each `v[k]` in case a prior call threw between `v[k][i] = one(T)` and
     # `v[k][i] = zero(T)`.
     tuple_map(vk -> fill!(vk, zero(T)), v)
+    # Results for a single argument are not in tuples.
+    gradient, hessian = N == 0 ? (grads[1], H_blocks[1][1]) : (grads, H_blocks)
     if all(==(0), ns)
         fval, _, _ = value_and_hvp!!(cache, f, v, all_xs...)
-        return fval, grads, H_blocks
+        return fval, gradient, hessian
     end
     local value
     first_iter = true
-    # One-hot writes via a reused host buffer + `copyto!` (see single-arg method above).
+    # `v_i[i] = one(T)` is scalar indexing and errors on CuArray; `copyto!` from this
+    # one-element host buffer serves `Vector` and `CuArray` alike.
     e = Vector{T}(undef, 1)
     for argidx in 1:nargs
         v_i = v[argidx]
         for i in 1:ns[argidx]
             e[1] = one(T)
             copyto!(v_i, i, e, 1, 1)
-            fval, gs_alias, hvps = value_and_hvp!!(cache, f, v, all_xs...)
+            fval, gs, hs = value_and_hvp!!(cache, f, v, all_xs...)
+            gs_alias, hvps = N == 0 ? ((gs,), (hs,)) : (gs, hs)
             if first_iter
                 value = fval
                 tuple_map((g, a) -> (g .= a), grads, gs_alias)
@@ -2081,5 +2035,5 @@ end
             copyto!(v_i, i, e, 1, 1)
         end
     end
-    return value, grads, H_blocks
+    return value, gradient, hessian
 end
