@@ -1,3 +1,17 @@
+# `lock` sets `locked_by`, so a tangent built from the fields would go stale.
+tangent_type(::Type{ReentrantLock}) = NoTangent
+@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},ReentrantLock}
+function frule!!(f::Dual{<:Union{typeof(lock),typeof(unlock)}}, l::Dual{ReentrantLock})
+    return zero_derivative(f, l)
+end
+function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{ReentrantLock})
+    return error(
+        "Reverse mode does not support `lock` or `unlock` of a `ReentrantLock`: the " *
+        "pullback would use the protected data after the lock is released. " *
+        "Use forward mode.",
+    )
+end
+
 @inline function _threading_foreigncall_frule(name::Val, args...)
     return zero_dual(_foreigncall_(name, tuple_map(primal, args)...))
 end
@@ -15,7 +29,6 @@ for name in [
     :jl_enter_threaded_region,
     :jl_exit_threaded_region,
     :jl_in_threaded_region,
-    :jl_new_task,
     :jl_set_task_tid,
     :jl_set_task_threadpoolid,
     :jl_get_task_tid,
@@ -32,6 +45,18 @@ for name in [
     )
 
     @eval rrule!!(::CoDual{typeof(_foreigncall_)}, ::CoDual{Val{$(QuoteNode(name))}}, args...) = _threading_foreigncall_rrule()
+end
+
+# Must refuse: the task would run the undifferentiated closure. A forward rule for it would
+# also need `schedule` to reject other tasks and `@sync`'s `Channel` to carry derivatives.
+for (f, D) in ((:frule!!, :Dual), (:rrule!!, :CoDual))
+    @eval function $f(::$D{typeof(_foreigncall_)}, ::$D{Val{:jl_new_task}}, args...)
+        return error(
+            "Differentiating code that creates a `Task` (`Threads.@spawn`, `@async`, " *
+            "`Channel(f)`) is unsupported. `Threads.@threads` works in forward mode, " *
+            "except with `:greedy`.",
+        )
+    end
 end
 
 @is_primitive MinimalCtx ForwardMode Tuple{
