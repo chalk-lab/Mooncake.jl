@@ -368,11 +368,11 @@ For types with custom copy semantics, overload this function (see `Core.SimpleVe
 """
 _copy_to_output!!(dst::Number, src::Number) = src
 
-# Type values (DataType, UnionAll, Union), Core.TypeName, and Modules
+# Type values (DataType, UnionAll, Union), Core.TypeName, Modules, Tasks and Methods
 # cannot be deep-copied; return src as-is.
 _copy_to_output!!(::Type, src::Type) = src
 _copy_to_output!!(::Core.TypeName, src::Core.TypeName) = src
-_copy_to_output!!(::Module, src::Module) = src
+_copy_to_output!!(::P, src::P) where {P<:Union{Module,Task,Method}} = src
 
 # explicit copy for Core.svec
 function _copy_to_output!!(dst::SimpleVector, src::SimpleVector)
@@ -511,11 +511,11 @@ Returns a copy of `x`, of the same type `T`. Allocates new memory for the copy.
 Required as Base.copy() does not work for all supported primal types. For example, `Base.copy` does not work for `Core.svec`.
 For types with custom copy semantics, overload this function (see `Core.SimpleVector` for an example).
 """
-# Type values (DataType, UnionAll, Union), Core.TypeName, and Modules
+# Type values (DataType, UnionAll, Union), Core.TypeName, Modules, Tasks and Methods
 # cannot be deep-copied; return x as-is.
 @unstable _copy_output(x::Type) = x
 _copy_output(x::Core.TypeName) = x
-_copy_output(x::Module) = x
+_copy_output(x::Union{Module,Task,Method}) = x
 
 # Compiled callables hold reflection objects with cyclic references (Method.specializations
 # <-> MethodInstance.def), so field-by-field descent never terminates. They are never

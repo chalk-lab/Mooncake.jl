@@ -1393,6 +1393,7 @@ caches instead.
 | Immutable struct with fields and standard `Tangent` | `NamedTuple` of per-field caches *(composite)* |
 | `Tuple` | `Tuple` of per-element caches *(composite)* |
 | `AbstractArray` with non-float eltype whose `tangent_type` is not `NoTangent` | `Array` of per-element caches via `map` *(composite)* |
+| As above, but with a non-array tangent (e.g. a view) | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
 | Mutable struct with fields and standard `MutableTangent` | `FriendlyTangentCache{AsMutableFields}` — per-field `NamedTuple` at runtime *(non-composite, internal mode)* |
 | `AbstractDict` | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
 | `LinearAlgebra.Adjoint` / `Transpose` over a differentiable parent eltype | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
@@ -1466,10 +1467,15 @@ live in `src/rules/linear_algebra.jl`.
     # Resolve element tangents at runtime so later methods remain visible.
     if P <: AbstractArray && !(eltype(P) <: FloatOrComplex)
         return quote
-            if tangent_type(eltype(P)) == NoTangent
+            if tangent_type(P) == NoTangent || tangent_type(eltype(P)) == NoTangent
                 friendly_tangent_cache_internal(x)
-            else
+            elseif !(tangent_type(P) <: AbstractArray)
+                FriendlyTangentCache{AsPrimal}(_copy_output(x))
+            elseif _all_assigned(x)
                 map(friendly_tangent_cache, x)
+            else
+                dest = similar(map(friendly_tangent_cache, x[1:0]), size(x))
+                _map_if_assigned!(friendly_tangent_cache, dest, x)
             end
         end
     end
@@ -1744,7 +1750,15 @@ end
 @unstable function tangent_to_friendly!!(
     dest::AbstractArray, primal::AbstractArray, tangent::AbstractArray, c::MaybeCache
 )
-    return map((d, p, t) -> tangent_to_friendly!!(d, p, t, c), dest, primal, tangent)
+    f = (d, p, t) -> tangent_to_friendly!!(d, p, t, c)
+    _all_assigned(primal) && return map(f, dest, primal, tangent)
+    y = similar(map(f, dest[1:0], primal[1:0], tangent[1:0]), size(primal))
+    # A bits entry, e.g. `(; a=0.0)`, cannot stay unassigned, so zero it.
+    isbitstype(eltype(y)) && fill!(reinterpret(UInt8, vec(y)), 0x00)
+    for i in eachindex(primal)
+        isassigned(primal, i) && (y[i] = f(dest[i], primal[i], tangent[i]))
+    end
+    return y
 end
 
 @inline function tangent_to_friendly!!(dests, primals::Tuple, tangents::Tuple)

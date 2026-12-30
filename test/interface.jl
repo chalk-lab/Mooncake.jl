@@ -1762,4 +1762,17 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         g = value_gradient_and_hessian!!(cache, sq, a)[2]
         @test_throws refused value_gradient_and_hessian!!(cache, sq, g)
     end
+
+    # #1476: caches must skip unassigned entries.
+    @testset "unassigned entries: $prepare" for (prepare, friendly_tangents) in (
+        (prepare_gradient_cache, true), (Mooncake.prepare_derivative_cache, false)
+    )
+        u = Vector{Base.RefValue{Float64}}(undef, 2)
+        v = view(u, 1:2)
+        f = x -> sum(abs2, x) + length(u) + length(v)
+        x = [1.0, 2.0]
+        cache = prepare(f, x; config=Mooncake.Config(; friendly_tangents))
+        @test value_and_gradient!!(cache, f, x)[2][2] == [2.0, 4.0]
+        @test Mooncake.tangent_to_friendly!!(u, zero_tangent(u)) == fill((; x=0.0), 2)
+    end
 end

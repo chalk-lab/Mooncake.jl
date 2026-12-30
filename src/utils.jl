@@ -219,6 +219,9 @@ function _map_if_assigned!(
     return y
 end
 
+# `isbitstype` folds, so arrays of bits do not compile the code for unassigned entries.
+_all_assigned(x) = isbitstype(eltype(x)) || all(Base.Fix1(isassigned, x), eachindex(x))
+
 """
     _map(f, x...)
 
