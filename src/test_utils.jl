@@ -607,34 +607,22 @@ function test_frule_correctness(
     end
 
     # Any linear projection of the outputs ought to do. Require only one
-    # precision to be close to the answer AD gives. i.e. prove that there exists a step size
-    # such that AD and central differences agree on the answer.
+    # estimate to be close to the answer AD gives.
     x̄ = map(Base.Fix1(randn_tangent, rng), x_primal)
     ȳ = randn_tangent(rng, y_primal)
 
     # normalize the JVP's probe vectors to avoid random scaling of AD, FD errors.
     x̄_normdir, ȳ_normdir = normalize_tangent(x̄), normalize_tangent(ȳ)
 
-    isapprox_results = map(fd_results) do result
-        ẏ_fd, ẋ_fd = result
-        return isapprox(
-            _dot(ȳ_normdir, ẏ_fd) + _dot(x̄_normdir, ẋ_fd),
-            _dot(ȳ_normdir, ẏ_ad) + _dot(x̄_normdir, ẋ_ad);
-            rtol=rtol,
-            atol=atol,
-        )
-    end
-    if !any(isapprox_results)
-        vals = map(fd_results) do result
-            ẏ_fd, ẋ_fd = result
-            (
-                _dot(ȳ_normdir, ẏ_fd) + _dot(x̄_normdir, ẋ_fd),
-                _dot(ȳ_normdir, ẏ_ad) + _dot(x̄_normdir, ẋ_ad),
-            )
-        end
-        display(vals)
-    end
-    @test any(isapprox_results)
+    fds = map(r -> _dot(ȳ_normdir, r.ẏ) + _dot(x̄_normdir, r.ẋ), fd_results)
+    # Richardson extrapolation (doi:10.1098/rsta.1911.0009): the first step is ten times the
+    # second, so its error is about 100 times larger; combining the two cancels it.
+    # Smaller steps would not help in `Float32`, where rounding error dominates.
+    push!(fds, (100 * fds[2] - fds[1]) / 99)
+    ad = _dot(ȳ_normdir, ẏ_ad) + _dot(x̄_normdir, ẋ_ad)
+    ok = any(fd -> isapprox(fd, ad; rtol, atol), fds)
+    ok || display(map(fd -> (fd, ad), fds))
+    @test ok
 end
 
 # A `CoDual` pins lane `k` to `k` times its tangent: equal lanes would hide a rule that
@@ -776,26 +764,17 @@ function test_rrule_correctness(
     @test all(map(has_equal_data_up_to_undefs, x, map(primal, x_x̄_rule)))
 
     # Pullbacks increment, so have to compare to the incremented quantity. Require only one
-    # precision to be close to the answer AD gives. i.e. prove that there exists a step size
-    # such that AD and central differences agree on the answer.
-    isapprox_results = map(fd_results) do result
-        ẏ, ẋ_post = result
-        return isapprox(
-            _dot(ȳ_delta, ẏ) + _dot(x̄_delta, ẋ_post),
-            _dot(x̄, ẋ);
-            rtol=rtol,
-            atol=atol,
-        )
-    end
-    if !any(isapprox_results)
-        vals = map(fd_results) do result
-            ẏ, ẋ_post = result
-            (_dot(ȳ_delta, ẏ) + _dot(x̄_delta, ẋ_post), _dot(x̄, ẋ))
-        end
-        display(vals)
+    # estimate to be close to the answer AD gives.
+    fds = map(r -> _dot(ȳ_delta, r.ẏ) + _dot(x̄_delta, r.ẋ_post), fd_results)
+    # Richardson extrapolation, as in `test_frule_correctness`.
+    push!(fds, (100 * fds[2] - fds[1]) / 99)
+    ad = _dot(x̄, ẋ)
+    ok = any(fd -> isapprox(fd, ad; rtol, atol), fds)
+    if !ok
+        display(map(fd -> (fd, ad), fds))
         println()
     end
-    @test any(isapprox_results)
+    @test ok
 end
 
 get_address(x) = ismutable(x) ? pointer_from_objref(x) : nothing
@@ -1188,7 +1167,8 @@ argument equality, address-map consistency and — in reverse mode — restorati
 by the pullback. The *derivative* is assessed against central finite differences, as one
 `isapprox` over `ȳ·ẏ + x̄·ẋ`. Note that `ẋ` is itself reconstructed by differencing, so that
 term's accuracy — not only the derivative's — decides the outcome. The comparison passes
-when *any* single `ε` on the grid agrees, which is what lets several things through:
+when *any* estimate agrees, one per `ε` on the grid or the extrapolation from the two
+largest, which is what lets several things through:
 
 - derivative *precision* in a saturated regime. Where `f(x ± ε)` round to the same float for
     every `ε`, the estimate is `0` whatever the rule returns, so a rule that has lost the
