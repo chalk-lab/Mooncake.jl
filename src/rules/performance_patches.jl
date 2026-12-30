@@ -18,7 +18,7 @@
 # Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
 @is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
 function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
-    px, dxs = arrayify(x, Val(:read))
+    px, dxs = arrayify(x)
     return _lift_from_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
@@ -35,7 +35,7 @@ end
 function frule!!(
     ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
 ) where {P<:IEEEFloat}
-    px, dxs = arrayify(x, Val(:read))
+    px, dxs = arrayify(x)
     return _lift_from_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(
@@ -54,7 +54,7 @@ end
 function frule!!(
     ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
 ) where {P<:IEEEFloat}
-    px, dxs = arrayify(x, Val(:read))
+    px, dxs = arrayify(x)
     return _lift_from_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
 end
 function rrule!!(
@@ -77,8 +77,8 @@ function frule!!(
     pA, pB = primal(A), primal(B)
     C = uninit_lifted(Val(N), pA * pB)
     N == 1 || return _scatter_lanes!(C, _mul_lanes(C, A, B, true, false))
-    dA, dB = _blas_lane_partial(A, 1), _blas_lane_partial(B, 1)
-    dC = _blas_lane_partial(C, 1)
+    dA, dB = tangent_view(A, 1), tangent_view(B, 1)
+    dC = tangent_view(C, 1)
     mul!(dC, dA, pB)
     mul!(dC, pA, dB, one(P), one(P))
     return C

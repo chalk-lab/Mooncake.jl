@@ -99,12 +99,13 @@ end
 function frule!!(
     ::Lifted{typeof(inv)}, A_dA::Lifted{<:DenseMat{P},N}
 ) where {P<:BlasRealFloat,N}
-    # A wide lane is a stride-N view, which the products below would not hand to BLAS.
-    A, dAs = arrayify(A_dA, Val(N > 1))
+    A, sA = primal(A_dA), lane_scratch(A_dA)
     Y = inv(A)
-    return _lift_from_lanes(
-        Y, map(dA -> mul!(similar(Y), Y, _dense(dA) * Y, -one(P), zero(P)), dAs)
-    )
+    dYs = ntuple(Val(N)) do k
+        dA = _dense(lane_gather!(sA, A_dA, k))
+        mul!(similar(Y), Y, dA * Y, -one(P), zero(P))
+    end
+    return _lift_from_lanes(Y, dYs)
 end
 function rrule!!(
     ::CoDual{typeof(inv)}, A_dA::CoDual{<:DenseMat{P}}
@@ -294,24 +295,23 @@ function frule!!(
     A_dA::Lifted{<:DenseMatOrAdj{P},N},
     B_dB::Lifted{<:DenseVecOrMatArg{P},N},
 ) where {P<:BlasRealFloat,N}
-    # A wide lane is a stride-N view, which the products below would not hand to BLAS.
-    Ap, dAs = arrayify(A_dA, Val(N > 1))
-    A = _dense(Ap)
-    Bp, dBs = arrayify(B_dB, Val(N > 1))
-    B = first(matrixify(Bp, Bp))
+    A = _dense(primal(A_dA))
+    B = first(matrixify(primal(B_dB), primal(B_dB)))
     size(B, 1) == size(A, 1) ||
         throw(DimensionMismatch("`A` and `B` must have the same number of rows."))
     m, n = size(A)
-    m == n && return _ldiv_lift(lu!(Matrix{P}(A)), A, B, Bp, dAs, dBs)
-    return _ldiv_lift(_tall_qr(m > n ? A : A'), A, B, Bp, dAs, dBs)
+    m == n && return _ldiv_lift(lu!(Matrix{P}(A)), A, B, A_dA, B_dB)
+    return _ldiv_lift(_tall_qr(m > n ? A : A'), A, B, A_dA, B_dB)
 end
 
 # The value of `A \ B` and its derivative along each lane, behind a function barrier so the
 # factorization's type stays concrete in the lane closure on 1.10.
-function _ldiv_lift(F, A, B, Bp, dAs, dBs)
+function _ldiv_lift(F, A, B, A_dA::Lifted{<:Any,N}, B_dB) where {N}
     X = size(A, 1) < size(A, 2) ? _pinv_adj_ldiv(F, B) : F \ B
-    dXs = map(dAs, dBs) do dA, dB
-        _like(Bp, _ldiv_jvp(F, A, B, X, _dense(dA), last(matrixify(Bp, dB))))
+    Bp, sA, sB = primal(B_dB), lane_scratch(A_dA), lane_scratch(B_dB)
+    dXs = ntuple(Val(N)) do k
+        dA = _dense(lane_gather!(sA, A_dA, k))
+        _like(Bp, _ldiv_jvp(F, A, B, X, dA, last(matrixify(Bp, lane_gather!(sB, B_dB, k)))))
     end
     return _lift_from_lanes(_like(Bp, X), dXs)
 end

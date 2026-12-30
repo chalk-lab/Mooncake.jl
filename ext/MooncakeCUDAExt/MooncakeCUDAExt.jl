@@ -252,9 +252,6 @@ end
 ) where {E,N,D,A<:CuArray}
     return view(getfield(a, :partials_block), ntuple(_ -> Colon(), Val(D))..., k)
 end
-@inline Nfwd._lane_views(a::NDualArray{E,N,D,A}) where {E,N,D,A<:CuArray} = ntuple(
-    k -> Nfwd.tangent_view(a, k), Val(N)
-)
 # Lane k is column k of the block reshaped to (length, N): one call serves every lane.
 function _lane_columns(x::Lifted{<:Any,N}) where {N}
     return reshape(getfield(tangent(x), :partials_block), :, N)
@@ -412,7 +409,7 @@ function frule!!(
     x::Lifted{X,Nw,<:NDualArray},
 ) where {T<:CuFloatOrComplex,X<:CuArray{T},Nw}
     y = unsafe_convert(CuPtr{T}, primal(x))
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     dy = ntuple(k -> unsafe_convert(CuPtr{T}, x_partials[k]), Val(Nw))
     return Lifted{CuPtr{T},Nw}(y, dy)
 end
@@ -675,12 +672,6 @@ tangent(p::Union{CuMaybeComplexArray,CuBFloatArray}, ::NoRData) = p
 function arrayify(x::A, dx::A) where {A<:Union{CuMaybeComplexArray,CuBFloatArray}}
     return (x, dx)
 end
-# The host overload excludes ComplexF16, which GPU concat and permutedims admit.
-function arrayify(x::Lifted{<:CuMaybeWrappedArray,N}) where {N}
-    A = Mooncake.primal(x)
-    return A, ntuple(lane -> Mooncake._arrayify_lane(A, Mooncake.tangent(x), lane), Val(N))
-end
-
 function zero_tangent_internal(
     x::Union{CuMaybeComplexArray,CuBFloatArray}, dict::MaybeCache
 )
@@ -1095,7 +1086,7 @@ function frule!!(
     pidx = primal(idx)
     px = primal(x)
     y = px[pidx]
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> x_partials[k][pidx], Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end
@@ -1136,7 +1127,7 @@ function frule!!(
     I = map(primal, (i, j, inds...))
     all(k -> k isa Integer, I) && _throw_gpu_argument_error(_SCALAR_IDX_MSG)
     y = primal(x)[I...]
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> x_partials[k][I...], Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end
@@ -1642,7 +1633,7 @@ function frule!!(
 ) where {Nw}
     px = primal(x)
     y = cumsum(px; kw...)
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> cumsum(x_partials[k]; kw...), Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end
@@ -1685,7 +1676,7 @@ function frule!!(
     px = primal(x)
     d = get(kw, :dims, 1)
     y = cumprod(px; kw...)
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     zero_at, nzeros, pnz, denom = _cumprod_pieces(px, d)
     clean, only_zero = iszero.(nzeros), nzeros .== 1
     y_partials = ntuple(Val(Nw)) do k
@@ -1796,7 +1787,7 @@ function frule!!(
     px = primal(x)
     y = accumulate(+, px; kw...)
     d = get(kw, :dims, nothing)
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> _scan_jvp(x_partials[k], d), Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end
@@ -2246,8 +2237,8 @@ function frule!!(
 ) where {Nw}
     doffs_v, soffs_v, n_v = primal(doffs), primal(soffs), primal(n)
     unsafe_copyto!(primal(dest), doffs_v, primal(src), soffs_v, n_v)
-    dest_partials = Nfwd._lane_views(tangent(dest))
-    src_partials = Nfwd._lane_views(tangent(src))
+    dest_partials = arrayify(dest)[2]
+    src_partials = arrayify(src)[2]
     # Host lanes are strided views; the device copy needs contiguous memory.
     src_is_device = primal(src) isa CuArray
     @inbounds for lane in 1:Nw
@@ -2535,7 +2526,7 @@ function frule!!(
     x::Lifted{<:Transpose{T,<:CuMaybeComplexArray},Nw,<:ImmutableDual},
 ) where {Nw,T<:CuFloatOrComplex}
     y = sum(primal(x))
-    parent_partials = Nfwd._lane_views(tangent(x).fields.parent)
+    parent_partials = tangent(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> sum(parent_partials[k]), Val(Nw))
     return Mooncake._lift_from_lanes(y, dy_lanes)
 end
@@ -2544,7 +2535,7 @@ function frule!!(
     x::Lifted{<:Adjoint{T,<:CuMaybeComplexArray},Nw,<:ImmutableDual},
 ) where {Nw,T<:CuFloatOrComplex}
     y = sum(primal(x))
-    parent_partials = Nfwd._lane_views(tangent(x).fields.parent)
+    parent_partials = tangent(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> conj(sum(parent_partials[k])), Val(Nw))
     return Mooncake._lift_from_lanes(y, dy_lanes)
 end
@@ -3089,9 +3080,7 @@ function frule!!(
     for k in 1:Nw
         _check_reduction_init(tangent(kw, k))
     end
-    out = _gpu_sum_f_lifted(
-        Val(Nw), primal(f), primal(x), Nfwd._lane_views(tangent(x)), pkw
-    )
+    out = _gpu_sum_f_lifted(Val(Nw), primal(f), primal(x), arrayify(x)[2], pkw)
     dinits = ntuple(k -> _kw_init_tangent(tangent(kw, k)), Val(Nw))
     all(d -> d isa NoTangent || iszero(d), dinits) && return out
     y = primal(out)
@@ -3600,7 +3589,7 @@ function frule!!(
     # tangent: dC := α*(op_A(dA)*op_B(pB) + op_A(pA)*op_B(dB)) + β*dC + dα*op_A(A)*op_B(B)
     #               + dβ*C_old.  It runs before the primal so that the dβ term still sees the
     # old C, which the primal overwrites.
-    C_partials = Nfwd._lane_views(tangent(C))
+    C_partials = arrayify(C)[2]
     dA = _gemm_slices(_lane_columns(A), pA, Nw)
     dB = _gemm_slices(_lane_columns(B), pB, Nw)
     dC = _gemm_slices(_lane_columns(C), pC, Nw)
@@ -3737,9 +3726,9 @@ function frule!!(
     C::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
 ) where {Nw}
     pA, pB, pC = primal(A), primal(B), primal(C)
-    A_partials = Nfwd._lane_views(tangent(A))
-    B_partials = Nfwd._lane_views(tangent(B))
-    C_partials = Nfwd._lane_views(tangent(C))
+    A_partials = arrayify(A)[2]
+    B_partials = arrayify(B)[2]
+    C_partials = arrayify(C)[2]
     T = eltype(pA)
     tav, tbv = primal(ta), primal(tb)
     _a, _b = T(primal(alpha)), T(primal(beta))
@@ -3849,7 +3838,7 @@ function frule!!(
     _check_gemv_eltypes(T, eltype(pB))
     _check_complex_matvecmul_transpose(T, tAv)
     _1 = one(T)
-    Y_partials = Nfwd._lane_views(tangent(Y))
+    Y_partials = arrayify(Y)[2]
     dA = _gemm_slices(_lane_columns(A), pA, Nw)
     dB = _gemm_slices(_lane_columns(B), pB, Nw)
     dY = _gemm_slices(_lane_columns(Y), pY, Nw)
@@ -3934,7 +3923,7 @@ function frule!!(
     ::Lifted{typeof(cu),Nw}, x::Lifted{<:_CuTransferable,Nw,<:NDualArray}
 ) where {Nw}
     y = cu(primal(x))
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> cu(x_partials[k]), Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end
@@ -3957,7 +3946,7 @@ function frule!!(
     ::Lifted{Type{Array{T,D}},Nw}, x::Lifted{<:CuArray{T,D},Nw,<:NDualArray}
 ) where {T<:CuFloatOrComplex,D,Nw}
     y = Array(primal(x))
-    x_partials = Nfwd._lane_views(tangent(x))
+    x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> Array(x_partials[k]), Val(Nw))
     return Lifted{typeof(y),Nw}(y, _wrap_v_lanes(y, y_partials))
 end

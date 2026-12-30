@@ -85,12 +85,6 @@ end
     Mooncake.arrayify(x::A, dx::A) where {A<:Memory{P}} = (x, dx)
 end
 
-function Mooncake._arrayify_lane(
-    x::DenseArray{P}, v::DenseArray{NTuple{N,P}}, k::Integer, ::Val{dense}
-) where {N,dense}
-    lane = selectdim(reshape(reinterpret(P, vec(v)), N, size(x)...), 1, k)
-    return dense === true ? collect(lane) : lane
-end
 Mooncake._lift_from_lanes(y::P, ds::NTuple{N,P}) where {N} = Lifted{P,N}(y, ds)
 
 function Mooncake._lift_from_lanes(

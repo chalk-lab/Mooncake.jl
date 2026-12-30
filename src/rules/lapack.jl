@@ -73,7 +73,7 @@ function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
     if N == 1
         L = UnitLowerTriangular(A)
         U = UpperTriangular(A)
-        dA = _blas_lane_partial(A_dA, 1)
+        dA = tangent_view(A_dA, 1)
         F = rdiv!(ldiv!(L, dA[p, :]), U)
         dA .= L * tril(F, -1) + triu(F) * U
     else
@@ -388,7 +388,7 @@ function frule!!(
     end
     BLAS.trmm!(lo ? 'L' : 'R', uplo, 'N', 'N', one(T), A, _flat(F, lo ? 'L' : 'R'))
     for k in 1:N
-        dA = _blas_lane_partial(A_dA, k)
+        dA = tangent_view(A_dA, k)
         @inbounds for j in axes(A, 2), i in (lo ? (j:size(A, 1)) : (1:j))
             dA[i, j] = F[i, k, j]
         end
@@ -482,8 +482,8 @@ function frule!!(
 
     # Compute Fréchet derivative.
     if N == 1
-        dA = _blas_lane_partial(A_dA, 1)
-        dB = _blas_lane_partial(B_dB, 1)
+        dA = tangent_view(A_dA, 1)
+        dB = tangent_view(B_dB, 1)
         if uplo == 'L'
             L = LowerTriangular(A)
             dL = LowerTriangular(dA)

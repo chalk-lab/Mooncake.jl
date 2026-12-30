@@ -205,7 +205,7 @@ end
 
 # Whole-array accessors — O(1) by aliasing.
 @inline primal(a::NDualArray) = a.primal
-@inline tangent(a::NDualArray) = Nfwd._lane_views(a)
+@inline tangent(a::NDualArray{<:Any,N}) where {N} = ntuple(k -> tangent_view(a, k), Val(N))
 
 @static if VERSION >= v"1.11-rc4"
     @inline primal(a::NDualMemoryRef) = a.primal
@@ -2200,7 +2200,7 @@ function _basis_lifted_internal!!(
     dict[v] = v
     _clear_partials_store!(dict, getfield(v, :partials_block), zero(T))
     _memory_seen!(dict, v.primal) && return v
-    parts = Nfwd._lane_views(v)
+    parts = tangent(v)
     d = T <: Complex ? 2 : 1
     @inbounds for idx in eachindex(v.primal)
         c = cursor[]

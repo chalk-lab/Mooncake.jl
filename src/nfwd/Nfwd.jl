@@ -1643,7 +1643,7 @@ end
 end
 
 # Unknown containers must define _block_type rather than silently getting CPU storage.
-# Backends with different orientation override _lane_index, tangent_view and _lane_views.
+# Backends with different orientation override _lane_index and tangent_view.
 # Memory is one-dimensional and uses a rank-2 block.
 @inline _block_type(::Type{Array{Element,D}}) where {Element,D} = PartialsBlock{
     Element,D + 1
@@ -1796,15 +1796,7 @@ end
 @inline _lane_index(::NDualArray{Element,N}, elem::Int, lane::Int) where {Element,N} =
     (elem - 1) * N + lane
 
-# Per-lane strided views write through to the block; tangent_view builds just one lane.
-@inline function _lane_views(a::NDualArray{Element,N,D}) where {Element,N,D}
-    _check_block(a)
-    block = getfield(a, :partials_block)
-    colons = ntuple(d -> axes(getfield(a, :primal), d), Val(D))
-    return ntuple(k -> view(block, k, colons...), Val(N))
-end
-
-# Write-through lane view.
+# Strided view of lane `k`; writes go through to the block.
 @inline function tangent_view(a::NDualArray{Element,N,D}, k::Integer) where {Element,N,D}
     _check_block(a)
     return view(getfield(a, :partials_block), k, axes(getfield(a, :primal))...)
