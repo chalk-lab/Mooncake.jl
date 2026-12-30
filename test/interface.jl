@@ -814,6 +814,14 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test Mooncake.value_and_gradient!!(union_cache, f_union, union_x) ==
                 (6.0, (Mooncake.NoTangent(), [3.0f0, 2.0]))
 
+            # The cached partials do not cover spare capacity, as left by `push!`.
+            f_sq, spare_x = v -> sum(v .* v), push!([x], y)
+            spare_cache = Mooncake.prepare_derivative_cache(
+                f_sq, spare_x; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(spare_cache, f_sq, spare_x)[2][2] ==
+                2 * spare_x
+
             # `f` shrinks its argument; later chunks and calls still see all of `x`.
             shrink = v -> (s=sum(abs2, v); pop!(v); s)
             shrink_cache = Mooncake.prepare_derivative_cache(

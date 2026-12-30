@@ -1323,8 +1323,12 @@ function value_and_gradient!!(
     foreach(copyto!, saved, xs)
     W = _lifted_width(f_seed)
     fresh_seed = (x, s) -> zero_lifted(Val(W), x)::typeof(s)
-    # A cached block would not cover the spare capacity of a repeated vector.
-    shared && (arg_seeds = map(fresh_seed, xs, arg_seeds))
+    @static if VERSION >= v"1.11-rc4"
+        # Partials must cover the whole `Memory`; cached ones cover `length(x)` elements.
+        if any(x -> length(x) < length(x.ref.mem), xs)
+            arg_seeds = map(fresh_seed, xs, arg_seeds)
+        end
+    end
     blocks = map(s -> getfield(tangent(s), :partials_block), arg_seeds)
     total_dim = sum(dims)
     local y
