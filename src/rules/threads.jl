@@ -1,14 +1,14 @@
+const _Lock = Union{ReentrantLock,Threads.SpinLock}
 # `lock` sets `locked_by`, so a tangent built from the fields would go stale.
 tangent_type(::Type{ReentrantLock}) = NoTangent
-@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},ReentrantLock}
-function frule!!(f::Lifted{<:Union{typeof(lock),typeof(unlock)}}, l::Lifted{ReentrantLock})
+@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},_Lock}
+function frule!!(f::Lifted{<:Union{typeof(lock),typeof(unlock)}}, l::Lifted{<:_Lock})
     return zero_derivative(f, l)
 end
-function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{ReentrantLock})
+function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{<:_Lock})
     return error(
-        "Reverse mode does not support `lock` or `unlock` of a `ReentrantLock`: the " *
-        "pullback would use the protected data after the lock is released. " *
-        "Use forward mode.",
+        "Reverse mode does not support `lock` or `unlock`: the pullback would use the " *
+        "protected data after the lock is released. Use forward mode.",
     )
 end
 

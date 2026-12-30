@@ -352,7 +352,7 @@ end
 end
 
 # Storing one field rewrites the tangents of all fields. Threads that store different fields
-# of one struct must therefore hold a `ReentrantLock`, or one thread's derivative is lost.
+# of one struct must therefore hold a lock, or one thread's derivative is lost.
 function lsetfield_frule(
     value::Lifted{P,N,V}, ::Lifted{Val{name}}, x::Lifted
 ) where {P,N,V,name}
