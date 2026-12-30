@@ -216,20 +216,11 @@ end
 # Rebuild `val`'s dual over `stored` so the primal and its dual share storage. Converting a
 # dual's element type would allocate a new primal, severing it from the stored object.
 @inline function _fwd_dual_over_stored(
-    w::Val{N}, stored::Array{E}, val::Lifted{<:Array{T},N}
+    ::Val{N}, stored::Array{E}, val::Lifted{<:Array{T},N}
 ) where {N,E<:FloatOrComplex,T<:FloatOrComplex}
-    return _fwd_dual_over_stored(_storage_kind(E), _storage_kind(T), w, stored, val)
-end
-@inline function _fwd_dual_over_stored(
-    ::NumericStorage, ::NumericStorage, ::Val{N}, stored, val
-) where {N}
     out = zero_dual(Val(N), stored)
-    copyto!(getfield(out, :partials_block), getfield(tangent(val), :partials_block))
-    return out
-end
-# Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
-function _fwd_dual_over_stored(::Any, ::Any, ::Val{N}, stored, val) where {N}
-    out = zero_dual(Val(N), stored)
+    isconcretetype(E) && isconcretetype(T) && return _copy_lanes!(out, tangent(val))
+    # Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
     lanes = ntuple(k -> tangent(val, k), Val(N))
     for i in eachindex(stored)
         s = stored[i]
