@@ -371,11 +371,11 @@ end
 Convert a Mooncake tangent into a type that ChainRules.jl `rrule`s expect to see.
 """
 to_cr_tangent(t::FloatOrComplex) = t
-to_cr_tangent(t::Array{<:IEEEFloat}) = t
+to_cr_tangent(t::Array{<:FloatOrComplex}) = t
 to_cr_tangent(t::Array) = map(to_cr_tangent, t)
 @static if VERSION >= v"1.11-rc4"
     # An unassigned element, such as an empty slot of a `Dict`, has a zero tangent.
-    to_cr_tangent(t::Memory{<:IEEEFloat}) = t
+    to_cr_tangent(t::Memory{<:FloatOrComplex}) = t
     function to_cr_tangent(t::Memory)
         return map(
             n -> isassigned(t, n) ? to_cr_tangent(t[n]) : CRC.ZeroTangent(), eachindex(t)
