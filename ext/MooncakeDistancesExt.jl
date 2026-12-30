@@ -12,7 +12,7 @@ import Mooncake:
     frule!!,
     lane_gather!,
     lane_scatter!,
-    lane_scratch,
+    lane_buffer,
     primal,
     rrule!!,
     zero_rdata
@@ -92,7 +92,7 @@ function frule!!(
 ) where {N,M<:PairwiseMetric,P<:BlasRealFloat}
     pdist = primal(dist)
     pr, drs = arrayify(r)
-    pA, sA = primal(A), lane_scratch(A)
+    pA, sA = primal(A), lane_buffer(A)
     Distances._pairwise!(pdist, pr, pA)
     # `syr2k!` needs unit row stride, which even a width-1 lane of a strided `r` may lack.
     sr = N == 1 && stride(pr, 1) == 1 ? drs[1] : similar(pr)
@@ -131,14 +131,14 @@ function frule!!(
     pdist = primal(dist)
     pr, pA, pB = primal(r), primal(A), primal(B)
     Distances._pairwise!(pdist, pr, pA, pB)
-    sr, sA, sB = lane_scratch(r), lane_scratch(A), lane_scratch(B)
+    sr, sA, sB = lane_buffer(r), lane_buffer(A), lane_buffer(B)
     for k in 1:N
         dr, dA, dB = lane_gather!(sr, r, k), lane_gather!(sA, A, k), lane_gather!(sB, B, k)
         mul!(dr, transpose(dA), pB)
         mul!(dr, transpose(pA), dB, one(P), one(P))
         dr .= 2 .* (column_dots(pA, dA) .+ transpose(column_dots(pB, dB)) .- dr)
         euclidean_pushforward!(pdist, dr, pr)
-        lane_scatter!(sr, r, k)
+        lane_scatter!(r, sr, k)
     end
     return r
 end

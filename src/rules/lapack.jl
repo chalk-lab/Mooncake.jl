@@ -77,7 +77,7 @@ function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
         F = rdiv!(ldiv!(L, dA[p, :]), U)
         dA .= L * tril(F, -1) + triu(F) * U
     else
-        F = laneify(A_dA)[p, :, :]
+        F = lane_gather(A_dA)[p, :, :]
         BLAS.trsm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
         BLAS.trsm!('R', 'U', 'N', 'N', one(T), A, matrixify(F, 'R'))
         FU = copy(F)
@@ -87,7 +87,7 @@ function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
         end
         BLAS.trmm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
         BLAS.trmm!('R', 'U', 'N', 'N', one(T), A, matrixify(FU, 'R'))
-        unlaneify!(A_dA, F .+= FU)
+        lane_scatter!(A_dA, F .+= FU)
     end
 
     y = (A, ipiv, info)
@@ -135,7 +135,7 @@ function frule!!(
     trans = primal(_trans)
     diag = primal(_diag)
     A, B = primal(A_dA), primal(B_dB)
-    dB = laneify(B_dB)
+    dB = lane_gather(B_dB)
 
     # Run primal computation.
     LAPACK.trtrs!(uplo, trans, diag, A, B)
@@ -143,7 +143,7 @@ function frule!!(
     # Compute Fréchet derivative: dB := op(A) \ (dB - op(dA) B), one solve for every lane.
     _add_triangular_product!(dB, 'L', uplo, trans, diag, -one(P), A_dA, B)
     LAPACK.trtrs!(uplo, trans, diag, A, matrixify(dB, 'L'))
-    unlaneify!(B_dB, dB)
+    lane_scatter!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -201,7 +201,7 @@ function frule!!(
     trans = primal(_trans)
     A, B = primal(A_dA), primal(B_dB)
     ipiv = primal(_ipiv)
-    dB = laneify(B_dB)
+    dB = lane_gather(B_dB)
     D = _lu_lanes(A_dA, ipiv)
     trans == 'N' || (D = permutedims(D, (3, 2, 1)))
 
@@ -211,7 +211,7 @@ function frule!!(
     # Compute Fréchet derivative.
     _add_product!(dB, 'L', -one(P), D, B)
     LAPACK.getrs!(trans, A, ipiv, matrixify(dB, 'L'))
-    unlaneify!(B_dB, dB)
+    lane_scatter!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -314,15 +314,15 @@ function frule!!(
     W = similar(D)
     BLAS.gemm!('N', 'N', one(P), matrixify(D, 'R'), A, zero(P), matrixify(W, 'R'))
     BLAS.gemm!('N', 'N', -one(P), A, matrixify(W, 'L'), zero(P), matrixify(D, 'L'))
-    unlaneify!(A_dA, D)
+    lane_scatter!(A_dA, D)
     return A_dA
 end
 
 # Lanes of P⁻¹(dL U + L dU), the change in the matrix whose LU factors `A_dA` holds.
 function _lu_lanes(A_dA::Lifted{<:AbstractMatrix{P}}, ipiv) where {P}
     A = primal(A_dA)
-    dLU = laneify(S -> tril!(S, -1), A_dA)
-    LdU = laneify(triu!, A_dA)
+    dLU = lane_gather(S -> tril!(S, -1), A_dA)
+    LdU = lane_gather(triu!, A_dA)
     BLAS.trmm!('R', 'U', 'N', 'N', one(P), A, matrixify(dLU, 'R'))
     BLAS.trmm!('L', 'L', 'N', 'U', one(P), A, matrixify(LdU, 'L'))
     return (dLU .+= LdU)[invperm(LinearAlgebra.ipiv2perm(ipiv, size(A, 1))), :, :]
@@ -379,7 +379,7 @@ function frule!!(
     # Compute Fréchet derivative: for `uplo == 'L'`, dL := L Φ(L \ dA / Lᵀ), where Φ takes
     # the lower triangle and halves the diagonal.
     T, lo = eltype(A), uplo == 'L'
-    F = laneify(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
+    F = lane_gather(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
     BLAS.trsm!('L', uplo, lo ? 'N' : 'T', 'N', one(T), A, matrixify(F, 'L'))
     BLAS.trsm!('R', uplo, lo ? 'T' : 'N', 'N', one(T), A, matrixify(F, 'R'))
     for k in 1:N
@@ -497,13 +497,13 @@ function frule!!(
         end
     else
         # dB := A \ (dB - (W + Wᵀ) B), W = dL Lᵀ or Uᵀ dU.
-        dB = laneify(B_dB)
+        dB = lane_gather(B_dB)
         lo = uplo == 'L'
-        W = laneify(S -> tri!(S, uplo, 'N'), A_dA)
+        W = lane_gather(S -> tri!(S, uplo, 'N'), A_dA)
         BLAS.trmm!(lo ? 'R' : 'L', uplo, 'T', 'N', one(P), A, matrixify(W, lo ? 'R' : 'L'))
         _add_product!(dB, 'L', -one(P), W .+ PermutedDimsArray(W, (3, 2, 1)), B)
         LAPACK.potrs!(uplo, A, matrixify(dB, 'L'))
-        unlaneify!(B_dB, dB)
+        lane_scatter!(B_dB, dB)
     end
     return B_dB
 end
@@ -558,14 +558,14 @@ end
         _uplo::Lifted{Char},
     ) where {P<:BlasFloat,N}
         B, A = primal(B_dB), primal(A_dA)
-        sB, sA = lane_scratch(B_dB), lane_scratch(A_dA)
+        sB, sA = lane_buffer(B_dB), lane_buffer(A_dA)
 
         uplo = _blas_flag(_uplo)
         LAPACK.lacpy!(B, A, uplo)
         for k in 1:N
             dA = lane_gather!(sA, A_dA, k)
             LAPACK.lacpy!(lane_gather!(sB, B_dB, k), dA, uplo)
-            lane_scatter!(sB, B_dB, k)
+            lane_scatter!(B_dB, sB, k)
         end
         return B_dB
     end

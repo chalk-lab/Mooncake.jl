@@ -58,7 +58,7 @@ The overall target is: correct by construction where possible, aggressively test
 ## Forward Representation
 
 - `frule!!` takes and returns `Lifted{P,N,V}` slots carrying `N` tangent lanes, where `V = dual_type(Val(N), P)`: `NDual` for IEEE floats, `NDualArray` (primal plus an element-major partials block) for numeric arrays, and field-wise recursion for structs and tuples. Return the canonical `V`, using `zero_lifted(Val(N), y)` for a zero derivative; use `lift`/`unlift` at the width-one boundary. Details: `docs/src/developer_documentation/forwards_mode_design.md`.
-- Read lanes with `tangent_view`, or with `lane_scratch`, `lane_gather!` and `lane_scatter!` where BLAS or LAPACK needs the primal's strides; build a result from its lanes with `_lift_from_lanes`. See "Reading and building lanes" in `docs/src/utilities/defining_rules.md`.
+- Read lanes with `tangent_view`, or with `lane_buffer`, `lane_gather!` and `lane_scatter!` where BLAS or LAPACK needs the primal's strides; build a result from its lanes with `_lift_from_lanes`. See "Reading and building lanes" in `docs/src/utilities/defining_rules.md`.
 - Every entry point that chooses storage from an element type goes through `_storage_kind`; only concrete `FloatOrComplex` elements get numeric storage.
 
 ## Consistency

@@ -199,7 +199,7 @@ end
 Return a writable view of lane `k` of the array slot `x`, in the wrappers of `primal(x)`.
 
 Above width 1 a CPU lane has `N` times the primal's stride, which BLAS and LAPACK refuse
-for a matrix: use `lane_scratch` there. An array with a non-concrete element type gives a
+for a matrix: use `lane_buffer` there. An array with a non-concrete element type gives a
 read-only copy.
 """
 @inline function Nfwd.tangent_view(x::Lifted{P,N,<:ImmutableDual}, k::Integer) where {P,N}
@@ -230,17 +230,17 @@ end
 # BLAS needs unit stride, which only width-1 lanes have, so wider lanes go through one dense
 # copy of the innermost array: `lane_gather!` fills it and wraps it as the primal is wrapped,
 # and `lane_scatter!` writes it back. An `incx` walk can leave a view, hence the whole array.
-# At width 1 the scratch is `nothing` and `lane_gather!` gives `tangent_view(x, 1)`.
-@inline function lane_scratch(x::Lifted{P,N}) where {P,N}
+# At width 1 the buffer is `nothing` and `lane_gather!` gives `tangent_view(x, 1)`.
+@inline function lane_buffer(x::Lifted{P,N}) where {P,N}
     return N == 1 ? nothing : similar(_leaf(primal(x)))
 end
-@inline lane_scratch(x::Lifted{<:Ptr}) = (tangent_view(x, 1); nothing)
+@inline lane_buffer(x::Lifted{<:Ptr}) = (tangent_view(x, 1); nothing)
 @inline lane_gather!(::Nothing, x::Lifted, k::Integer) = tangent_view(x, k)
 @inline function lane_gather!(s, x::Lifted, k::Integer)
     return _map_leaf(l -> copyto!(s, tangent_view(l, k)), x)
 end
-@inline lane_scatter!(::Nothing, ::Lifted, ::Integer) = nothing
-@inline function lane_scatter!(s, x::Lifted, k::Integer)
+@inline lane_scatter!(::Lifted, ::Nothing, ::Integer) = nothing
+@inline function lane_scatter!(x::Lifted, s, k::Integer)
     _map_leaf(l -> copyto!(tangent_view(l, k), s), x)
     return nothing
 end
@@ -248,15 +248,15 @@ _leaf(x::DenseArray) = x
 _leaf(x) = parent(x) === x ? arrayify(x, NoTangent()) : _leaf(parent(x))
 
 """
-    laneify(x::Lifted, t='N')
-    laneify(f!, x::Lifted, t='N')
+    lane_gather(x::Lifted, t='N')
+    lane_gather(f!, x::Lifted, t='N')
 
 Copy the derivative lanes of `x` into one dense `(rows, N, cols)` array, with lane `k` at
 `[:, k, :]`, so that one BLAS call can act on all of them. `t` transposes (`'T'`) or
-adjoints (`'C'`) each lane; `f!` then modifies each copy. See also [`unlaneify!`](@ref).
+adjoints (`'C'`) each lane; `f!` then modifies each copy. See also [`lane_scatter!`](@ref).
 """
-laneify(x::Lifted, t::Char='N') = laneify(identity, x, t)
-function laneify(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
+lane_gather(x::Lifted, t::Char='N') = lane_gather(identity, x, t)
+function lane_gather(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
     p = primal(x)
     r, c = t == 'N' ? (size(p, 1), size(p, 2)) : (size(p, 2), size(p, 1))
     S = Array{T,3}(undef, r, N, c)
@@ -275,12 +275,12 @@ function laneify(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N
 end
 
 """
-    unlaneify!(x::Lifted, S)
+    lane_scatter!(x::Lifted, S)
 
-Copy the lanes in `S`, laid out as by [`laneify`](@ref), back into the derivative of `x`.
-Return `x`.
+Copy the lanes in `S`, laid out as by [`lane_gather`](@ref), back into the derivative of
+`x`. Return `x`.
 """
-function unlaneify!(x::Lifted{<:AbstractArray,N}, S) where {N}
+function lane_scatter!(x::Lifted{<:AbstractArray,N}, S) where {N}
     for k in 1:N
         copyto!(tangent_view(x, k), view(S,:,k,:))
     end
@@ -328,7 +328,7 @@ diagonal contributes nothing.
 function _add_triangular_product!(
     S, side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y
 )
-    D, W = lane_scratch(dA), similar(Y)
+    D, W = lane_buffer(dA), similar(Y)
     for k in axes(S, 2)
         dAk = lane_gather!(D, dA, k)
         W .= s .* Y
@@ -633,7 +633,7 @@ for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasCom
         y::Lifted{<:AbstractArray{P}},
     ) where {P<:$T,N}
         X, Y = primal(x), primal(y)
-        sx, sy = lane_scratch(x), lane_scratch(y)
+        sx, sy = lane_buffer(x), lane_buffer(y)
         dzs = ntuple(Val(N)) do k
             BLAS.$f(lane_gather!(sx, x, k), Y) + BLAS.$f(X, lane_gather!(sy, y, k))
         end
@@ -657,7 +657,7 @@ for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasCom
     ) where {P<:$T,N}
         n, incx, incy = primal(_n), primal(_incx), primal(_incy)
         X, Y = primal(x), primal(y)
-        sx, sy = lane_scratch(x), lane_scratch(y)
+        sx, sy = lane_buffer(x), lane_buffer(y)
         dzs = ntuple(Val(N)) do k
             BLAS.$f(n, lane_gather!(sx, x, k), incx, Y, incy) +
             BLAS.$f(n, X, incx, lane_gather!(sy, y, k), incy)
@@ -744,14 +744,14 @@ function frule!!(
     incx = primal(_incx)
     a = primal(a_da)
     X = primal(X_dX)
-    sX = lane_scratch(X_dX)
+    sX = lane_buffer(X_dX)
 
     # Compute Fréchet derivative.
     for k in 1:N
         dX = lane_gather!(sX, X_dX, k)
         BLAS.scal!(n, a, dX, incx)
         BLAS.axpy!(n, tangent(a_da, k), X, incx, dX, incx)
-        lane_scatter!(sX, X_dX, k)
+        lane_scatter!(X_dX, sX, k)
     end
 
     # Perform primal computation.
@@ -822,7 +822,7 @@ function frule!!(
     a = primal(a_da)
     X = primal(X_dX)
     Y = primal(Y_dY)
-    sX, sY = lane_scratch(X_dX), lane_scratch(Y_dY)
+    sX, sY = lane_buffer(X_dX), lane_buffer(Y_dY)
 
     for k in 1:N
         dX = lane_gather!(sX, X_dX, k)
@@ -837,7 +837,7 @@ function frule!!(
         # Fréchet derivative of Y_new = a*X + Y: dY_new = da*X + a*dX + dY.
         BLAS.axpy!(n, tangent(a_da, k), X, incx, dY, incy)
         BLAS.axpy!(n, a, dX_source, incx, dY, incy)
-        lane_scatter!(sY, Y_dY, k)
+        lane_scatter!(Y_dY, sY, k)
     end
 
     # Perform primal computation.
@@ -905,14 +905,14 @@ end
 ) where {P<:BlasFloat,N}
     A, x, y = primal(A_dA), primal(x_dx), primal(y_dy)
     α, β = primal(alpha), primal(beta)
-    sA, sx, sy = lane_scratch(A_dA), lane_scratch(x_dx), lane_scratch(y_dy)
+    sA, sx, sy = lane_buffer(A_dA), lane_buffer(x_dx), lane_buffer(y_dy)
 
     for k in 1:N
         mA, dA = matrixify(A, lane_gather!(sA, A_dA, k))
         dx, dy = lane_gather!(sx, x_dx, k), lane_gather!(sy, y_dy, k)
         dα, dβ = tangent(alpha, k), tangent(beta, k)
         _gemv!_frule_core!(_blas_flag(tA), α, dα, mA, dA, x, dx, β, dβ, y, dy)
-        lane_scatter!(sy, y_dy, k)
+        lane_scatter!(y_dy, sy, k)
     end
 
     # Primal computation.
@@ -1051,7 +1051,7 @@ for (fname, elty) in ((:(symv!), BlasFloat), (:(hemv!), BlasComplexFloat))
         ul = primal(uplo)
         α, β = primal(alpha), primal(beta)
         A, x, y = primal(A_dA), primal(x_dx), primal(y_dy)
-        sA, sx, sy = lane_scratch(A_dA), lane_scratch(x_dx), lane_scratch(y_dy)
+        sA, sx, sy = lane_buffer(A_dA), lane_buffer(x_dx), lane_buffer(y_dy)
 
         # Compute Fréchet derivative.
         for k in 1:N
@@ -1067,7 +1067,7 @@ for (fname, elty) in ((:(symv!), BlasFloat), (:(hemv!), BlasComplexFloat))
                     dy[n] += dβ * y[n]
                 end
             end
-            lane_scatter!(sy, y_dy, k)
+            lane_scatter!(y_dy, sy, k)
         end
 
         # Run primal computation.
@@ -1174,7 +1174,7 @@ function frule!!(
     trans = _blas_flag(_trans)
     diag = _blas_flag(_diag)
     A, x = primal(A_dA), primal(x_dx)
-    sA, sx = lane_scratch(A_dA), lane_scratch(x_dx)
+    sA, sx = lane_buffer(A_dA), lane_buffer(x_dx)
 
     # Fréchet derivative computation.
     for k in 1:N
@@ -1187,7 +1187,7 @@ function frule!!(
         if diag === 'U'
             dx .-= x
         end
-        lane_scatter!(sx, x_dx, k)
+        lane_scatter!(x_dx, sx, k)
     end
 
     # Primal computation.
@@ -1288,7 +1288,7 @@ function frule!!(
     trans = _blas_flag(_trans)
     diag = _blas_flag(_diag)
     A, x = primal(A_dA), primal(x_dx)
-    sA, sx = lane_scratch(A_dA), lane_scratch(x_dx)
+    sA, sx = lane_buffer(A_dA), lane_buffer(x_dx)
 
     # Primal
     BLAS.trsv!(uplo, trans, diag, A, x)
@@ -1303,7 +1303,7 @@ function frule!!(
         end
         BLAS.trsv!(uplo, trans, diag, A, tmp)
         dx .-= tmp
-        lane_scatter!(sx, x_dx, k)
+        lane_scatter!(x_dx, sx, k)
     end
 
     return x_dx
@@ -1416,16 +1416,18 @@ end
             end
         end
     else
-        dC = laneify(C_dC)
-        BLAS.gemm!(tA, 'N', α, A, matrixify(laneify(B_dB, tB), 'L'), β, matrixify(dC, 'L'))
+        dC = lane_gather(C_dC)
         BLAS.gemm!(
-            'N', tB, α, matrixify(laneify(A_dA, tA), 'R'), B, one(T), matrixify(dC, 'R')
+            tA, 'N', α, A, matrixify(lane_gather(B_dB, tB), 'L'), β, matrixify(dC, 'L')
+        )
+        BLAS.gemm!(
+            'N', tB, α, matrixify(lane_gather(A_dA, tA), 'R'), B, one(T), matrixify(dC, 'R')
         )
         _add_multiples!(
             dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C))
         )
         _add_multiples!(dC, beta, () -> C)
-        unlaneify!(C_dC, dC)
+        lane_scatter!(C_dC, dC)
     end
 
     # Primal
@@ -1575,10 +1577,10 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
                 end
             end
         else
-            dC = laneify(C_dC)
-            BLAS.$fname(s, ul, α, A, matrixify(laneify(B_dB), s), β, matrixify(dC, s))
+            dC = lane_gather(C_dC)
+            BLAS.$fname(s, ul, α, A, matrixify(lane_gather(B_dB), s), β, matrixify(dC, s))
             if !iszero(α)
-                dA = laneify(A_dA) do S
+                dA = lane_gather(A_dA) do S
                     LinearAlgebra.copytri!(S, ul, $isherm)
                     $(isherm ? :(real_diag!(S)) : nothing)
                 end
@@ -1588,7 +1590,7 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
                 dC, alpha, () -> BLAS.$fname(s, ul, one(T), A, B, zero(T), similar(C))
             )
             _add_multiples!(dC, beta, () -> C)
-            unlaneify!(C_dC, dC)
+            lane_scatter!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1724,14 +1726,14 @@ for (fname, elty, relty) in (
         else
             # On the `uplo` triangle, dC = G + Gᴴ + β dC + dβ C + dα X with
             # G = α op(dA) op(A)ᴴ, X = op(A) op(A)ᴴ (ᵀ for syrk).
-            dC = laneify(C_dC)
+            dC = lane_gather(C_dC)
             G = similar(dC)
             tA = t == 'N' ? $(isherm ? 'C' : 'T') : 'N'
             BLAS.gemm!(
                 'N',
                 tA,
                 $elty(α),
-                matrixify(laneify(A_dA, t), 'R'),
+                matrixify(lane_gather(A_dA, t), 'R'),
                 A,
                 zero($elty),
                 matrixify(G, 'R'),
@@ -1748,7 +1750,7 @@ for (fname, elty, relty) in (
                 iszero(dβ) || (v += dβ * C[i, j])
                 dC[i, k, j] = $(isherm ? :(i == j ? real(v) : v) : :v)
             end
-            unlaneify!(C_dC, dC)
+            lane_scatter!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1842,7 +1844,7 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # For side 'L', dB := op(A) (α dB + dα B) + α op(dA) B.
-    dB = laneify(B_dB)
+    dB = lane_gather(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
     _add_multiples!(dB, α_dα, () -> B)
     BLAS.trmm!(side, uplo, ta, diag, one(P), A, matrixify(dB, side))
@@ -1851,7 +1853,7 @@ function frule!!(
         # As with a zero scale in BLAS, a non-finite `A` does not reach these lanes.
         iszero(α) && iszero(tangent(α_dα, k)) && fill!(view(dB,:,k,:), zero(P))
     end
-    unlaneify!(B_dB, dB)
+    lane_scatter!(B_dB, dB)
 
     # Compute primal.
     BLAS.trmm!(side, uplo, ta, diag, α, A, B)
@@ -1949,13 +1951,13 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # With Y = op(A) \ B (side 'L'), dB := dα Y + op(A) \ (α dB - α op(dA) Y).
-    dB = laneify(B_dB)
+    dB = lane_gather(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
     Y = BLAS.trsm(side, uplo, trans, diag, one(P), A, B)
     iszero(α) || _add_triangular_product!(dB, side, uplo, trans, diag, -α, A_dA, Y)
     BLAS.trsm!(side, uplo, trans, diag, one(P), A, matrixify(dB, side))
     _add_multiples!(dB, α_dα, () -> Y)
-    unlaneify!(B_dB, dB)
+    lane_scatter!(B_dB, dB)
 
     # Run primal computation.
     BLAS.trsm!(side, uplo, trans, diag, α, A, B)

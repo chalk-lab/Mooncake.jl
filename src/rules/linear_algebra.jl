@@ -99,7 +99,7 @@ end
 function frule!!(
     ::Lifted{typeof(inv)}, A_dA::Lifted{<:DenseMat{P},N}
 ) where {P<:BlasRealFloat,N}
-    A, sA = primal(A_dA), lane_scratch(A_dA)
+    A, sA = primal(A_dA), lane_buffer(A_dA)
     Y = inv(A)
     dYs = ntuple(Val(N)) do k
         dA = _dense(lane_gather!(sA, A_dA, k))
@@ -308,7 +308,7 @@ end
 # factorization's type stays concrete in the lane closure on 1.10.
 function _ldiv_lift(F, A, B, A_dA::Lifted{<:Any,N}, B_dB) where {N}
     X = size(A, 1) < size(A, 2) ? _pinv_adj_ldiv(F, B) : F \ B
-    Bp, sA, sB = primal(B_dB), lane_scratch(A_dA), lane_scratch(B_dB)
+    Bp, sA, sB = primal(B_dB), lane_buffer(A_dA), lane_buffer(B_dB)
     dXs = ntuple(Val(N)) do k
         dA = _dense(lane_gather!(sA, A_dA, k))
         _like(Bp, _ldiv_jvp(F, A, B, X, dA, last(matrixify(Bp, lane_gather!(sB, B_dB, k)))))

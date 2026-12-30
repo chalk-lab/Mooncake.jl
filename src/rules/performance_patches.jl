@@ -78,8 +78,8 @@ function frule!!(
     C = uninit_lifted(Val(N), pA * pB)
     if N > 1
         dC = Array{P,3}(undef, size(pA, 1), N, size(pB, 2))
-        mul!(matrixify(dC, 'L'), pA, matrixify(laneify(B), 'L'))
-        return unlaneify!(C, _add_product!(dC, 'L', true, laneify(A), pB))
+        mul!(matrixify(dC, 'L'), pA, matrixify(lane_gather(B), 'L'))
+        return lane_scatter!(C, _add_product!(dC, 'L', true, lane_gather(A), pB))
     end
     dA, dB = tangent_view(A, 1), tangent_view(B, 1)
     dC = tangent_view(C, 1)
@@ -215,7 +215,7 @@ end
     C, A, B = primal(c), primal(a), primal(b)
     pa, pb = primal(alpha), primal(beta)
     if N == 1 || B isa AbstractVector
-        sC, sA, sB = lane_scratch(c), lane_scratch(a), lane_scratch(b)
+        sC, sA, sB = lane_buffer(c), lane_buffer(a), lane_buffer(b)
         for k in 1:N
             dCk = lane_gather!(sC, c, k)
             dC = B isa AbstractVector && dCk isa AbstractMatrix ? view(dCk, :, 1) : dCk
@@ -229,15 +229,15 @@ end
                     dC[i] += db * C[i]
                 end
             end
-            lane_scatter!(sC, c, k)
+            lane_scatter!(c, sC, k)
         end
     else
-        dC = iszero(pb) ? Array{T,3}(undef, size(C, 1), N, size(C, 2)) : laneify(c)
-        mul!(matrixify(dC, 'L'), A, matrixify(laneify(b), 'L'), pa, pb)
-        _add_product!(dC, 'L', pa, laneify(a), B)
+        dC = iszero(pb) ? Array{T,3}(undef, size(C, 1), N, size(C, 2)) : lane_gather(c)
+        mul!(matrixify(dC, 'L'), A, matrixify(lane_gather(b), 'L'), pa, pb)
+        _add_product!(dC, 'L', pa, lane_gather(a), B)
         pa isa Bool || _add_multiples!(dC, alpha, () -> A * B)
         pb isa Bool || _add_multiples!(dC, beta, () -> C)
-        unlaneify!(c, dC)
+        lane_scatter!(c, dC)
     end
     mul!(C, A, B, pa, pb)
     return c
