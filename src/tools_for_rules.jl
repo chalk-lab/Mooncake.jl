@@ -633,43 +633,30 @@ single width-`Nw` output slot. Since each lane recomputes the primal, imported f
 must be deterministic and have no hidden state.
 """
 function frule_wrapper(fargs::Vararg{Lifted,Nargs}) where {Nargs}
-    return _frule_wrapper(Val(_lifted_width(fargs[1])), fargs)
+    return _frule_wrapper(CRC.frule, Val(_lifted_width(fargs[1])), fargs)
 end
 
 function frule_wrapper(
-    fkw::Lifted{typeof(Core.kwcall)}, fargs::Vararg{Lifted,Nargs}
+    fkw::Lifted{typeof(Core.kwcall)}, kwargs::Lifted, fargs::Vararg{Lifted,Nargs}
 ) where {Nargs}
-    return _frule_wrapper_kw(Val(_lifted_width(fkw)), fargs)
+    kw = primal(kwargs)
+    call(args...) = Core.kwcall(kw, CRC.frule, args...)
+    return _frule_wrapper(call, Val(_lifted_width(fkw)), fargs)
 end
 
-@inline function _frule_wrapper(::Val{1}, fargs)
+# `call` is `CRC.frule`, with any keywords already bound.
+@inline function _frule_wrapper(call::F, ::Val{1}, fargs) where {F}
     tangents = tuple_map(to_cr_tangent ∘ last ∘ unlift, fargs)
-    Ω, dΩ = CRC.frule(tangents, tuple_map(primal, fargs)...)
+    Ω, dΩ = call(tangents, tuple_map(primal, fargs)...)
     return lift(Ω, mooncake_tangent(Ω, dΩ))
 end
 
-@inline function _frule_wrapper(::Val{Nw}, fargs) where {Nw}
+@inline function _frule_wrapper(call::F, ::Val{Nw}, fargs) where {F,Nw}
     primals = tuple_map(primal, fargs)
     lanes = ntuple(Val(Nw)) do k
-        CRC.frule(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
-    end
-    Ω = lanes[1][1]
-    return lift_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
-end
-
-@inline function _frule_wrapper_kw(::Val{1}, fargs)
-    primals = map(primal, fargs)
-    tangents = map(to_cr_tangent ∘ last ∘ unlift, fargs[2:end])
-    Ω, dΩ = Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
-    return lift(Ω, mooncake_tangent(Ω, dΩ))
-end
-
-@inline function _frule_wrapper_kw(::Val{Nw}, fargs) where {Nw}
-    primals = map(primal, fargs)
-    rest = fargs[2:end]
-    lanes = ntuple(Val(Nw)) do k
-        tangents = map(s -> to_cr_tangent(tangent(s, k)), rest)
-        Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
+        # Out of line, a lane's call can box its arguments.
+        @inline
+        call(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
     end
     Ω = lanes[1][1]
     return lift_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
