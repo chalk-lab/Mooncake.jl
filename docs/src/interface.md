@@ -139,6 +139,9 @@ julia> grad2[2], grad[2] === grad2[2]   # new gradient; same buffer, mutated in 
 ([8.0, 10.0, 12.0], true)
 ```
 
+`value_and_jacobian!!` likewise returns the cache's own Jacobian, and may return its own value
+buffer: copy both to keep them.
+
 Because a cache is bound to the type and size of each input, reusing it with a differently sized
 input raises an error. When your input sizes vary, skip the cache and build a reusable `rule` once;
 the rule depends only on the input *types*, so one rule handles every size:

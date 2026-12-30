@@ -1185,6 +1185,28 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 expected_jac2 = [2x_jac2[1] 1.0; x_jac2[2] x_jac2[1]; 0.0 cos(x_jac2[2])]
                 @test Mooncake.value_and_jacobian!!(cache_jac, f_jac, x_jac2) ==
                     (f_jac(x_jac2), expected_jac2)
+
+                # The cache owns the buffers; forward mode takes a partial second chunk.
+                xs = collect(1.0:11.0)
+                cache_id = prepare_cache(identity, xs)
+                v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, identity, xs)
+                @test (v, J) == (xs, I)
+                @test TestUtils.count_allocs(
+                    Mooncake.value_and_jacobian!!, cache_id, identity, xs
+                ) == 0
+                @test_throws Mooncake.PreparedCacheError Mooncake.value_and_jacobian!!(
+                    cache_id, identity, v
+                )
+            end
+
+            # Julia 1.10 cannot resize partials that the first call reshaped.
+            if VERSION < v"1.11"
+                f_vec(x) = pop!(push!(x, 3.0)) .* vec(reshape(x, :, 1))
+                cache_vec = Mooncake.prepare_derivative_cache(f_vec, [1.0, 2.0])
+                for _ in 1:2
+                    @test Mooncake.value_and_jacobian!!(cache_vec, f_vec, [1.0, 2.0]) ==
+                        ([3.0, 6.0], 3I)
+                end
             end
 
             scalar_out_fwd_cache = Mooncake.prepare_derivative_cache(

@@ -284,9 +284,9 @@ end
 #   `value_and_gradient!!` calls.
 # - `HVPCache`: reusable forward-over-reverse cache for repeated `value_and_hvp!!` calls;
 #   Hessian helpers reuse this cache rather than introducing a separate Hessian cache type.
-# All seven parameters are load-bearing: they keep the prepared reverse cache concrete
+# All eight parameters are load-bearing: they keep the prepared reverse cache concrete
 # across the cached rule, reusable primal/tangent buffers, and cached input/output specs.
-struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
+struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TJ,TIS<:Tuple,TOS}
     rule::Trule
     # Cache for function output; **primal** type for y.
     y_cache::Ty_cache
@@ -298,6 +298,8 @@ struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
     # Cache to convert from friendly to internal representation of ȳ.
     # Tangent type for y, i.e. this is a **tangent** type for y.
     ȳ_cache::Tȳ_cache
+    # `(seed, Jacobian)` that the first `value_and_jacobian!!` call allocates, or `nothing`.
+    jacobian::TJ
     # Top-level type/size signature for (f, x...), used to reject cache misuse early.
     input_specs::TIS
     # Top-level type/size signature for y = f(x...).
@@ -664,9 +666,18 @@ The API guarantees that tangents are initialized at zero before the first autodi
     rvs!!(zero_rdata(primal(y)))
     dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
     ȳ_cache = config.friendly_tangents ? zero_tangent(y_cache) : nothing
+    jacobian = _jacobian_buffers(y_cache)
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(y_cache)
-    return Cache(rule, y_cache, tangents, dests, ȳ_cache, input_specs, output_spec)
+    return Cache(
+        rule, y_cache, tangents, dests, ȳ_cache, jacobian, input_specs, output_spec
+    )
+end
+
+# A method, as `prepare_pullback_cache` does not infer the type of the output.
+_jacobian_buffers(_) = nothing
+function _jacobian_buffers(::AbstractVector{T}) where {T<:IEEEFloat}
+    return Ref{Tuple{Vector{T},Matrix{T}}}()
 end
 
 """
@@ -771,7 +782,7 @@ The API guarantees that tangents are initialized at zero before the first autodi
     dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(primal(y))
-    return Cache(rule, nothing, tangents, dests, nothing, input_specs, output_spec)
+    return Cache(rule, nothing, tangents, dests, nothing, nothing, input_specs, output_spec)
 end
 
 """
@@ -849,8 +860,8 @@ struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,S<:Tuple,CR,GS}
     input_specs::S
     # `rule` built at width `gradient_chunk_size`.
     chunk_rule::CR
-    # `(f slot, argument slots, gradient buffers)` for a sweep over float `Vector`s, else
-    # `nothing`.
+    # `(f slot, argument slots, gradient buffers, Jacobian)` for a sweep over float
+    # `Vector`s, else `nothing`.
     gradient_seed::GS
 end
 
@@ -1143,7 +1154,9 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
             x isa (Tuple{Vector{T},Vararg{Vector{T}}} where {T<:IEEEFloat}) &&
             isconcretetype(eltype(x[1]))
             W = Val(gradient_chunk_size)
-            (zero_lifted(W, f), map(xi -> zero_lifted(W, similar(xi)), x), map(similar, x))
+            arg_seeds = map(xi -> zero_lifted(W, similar(xi)), x)
+            J = Ref(Matrix{eltype(x[1])}(undef, 0, 0))
+            (zero_lifted(W, f), arg_seeds, map(similar, x), J)
         else
             nothing
         end
@@ -1160,10 +1173,10 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     )
 end
 
-# Gradients a forward cache returns, and the copies its `Vector` sweep restores `x` from.
+# Results a forward cache returns, and the copies its `Vector` sweeps restore `x` from.
 function _refuse_cache_buffers(fx::Tuple, cache::ForwardCache)
     seed = getfield(cache, :gradient_seed)
-    seeded = isnothing(seed) ? () : (last(seed)..., map(s -> tangent(s).primal, seed[2])...)
+    seeded = isnothing(seed) ? () : (seed[3]..., last(seed)[], map(primal, seed[2])...)
     dests = getfield(cache, :friendly_gradients)
     friendly = isnothing(dests) ? () : dests.buffer
     return _refuse_cache_buffers(fx, (friendly..., seeded...))
@@ -1301,6 +1314,24 @@ end
     return y, tangent_to_friendly!!(cache.friendly_gradients, (f, x), native_gradients)
 end
 
+# Slot for `x` on the partials of `s`, or on fresh ones if those do not mirror the whole
+# `Memory` of `x`: it may have spare capacity, or a rule may have resized the partials.
+@inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
+    block = getfield(tangent(s), :partials_block)
+    store = Nfwd._block_storage(block)
+    fits = length(block) == W * length(x)
+    @static if VERSION >= v"1.11-rc4"
+        ref, xref = store.ref, x.ref
+        offset, xoffset = Core.memoryrefoffset(ref), Core.memoryrefoffset(xref)
+        fits &= length(ref.mem) == W * length(xref.mem) && offset - 1 == W * (xoffset - 1)
+    else
+        # Julia 1.10 cannot resize partials that an earlier call reshaped.
+        fits &= _structural_key(store) === store
+    end
+    fits || return zero_lifted(Val(W), x)::typeof(s)
+    return typeof(s)(x, typeof(tangent(s))(x, block))
+end
+
 # Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
 # allocating. `f` must see the caller's arrays, maybe as globals; the seeds keep backups.
 function value_and_gradient!!(
@@ -1323,36 +1354,15 @@ function value_and_gradient!!(
     saved = map(s -> tangent(s).primal, arg_seeds)
     foreach(copyto!, saved, xs)
     W = _lifted_width(f_seed)
-    fresh_seed = (x, s) -> zero_lifted(Val(W), x)::typeof(s)
-    @static if VERSION >= v"1.11-rc4"
-        # Partials must cover the whole `Memory`; cached ones cover `length(x)` elements.
-        if any(x -> length(x) < length(x.ref.mem), xs)
-            arg_seeds = map(fresh_seed, xs, arg_seeds)
-        end
-    end
-    blocks = map(s -> getfield(tangent(s), :partials_block), arg_seeds)
     total_dim = sum(dims)
     local y
     try
         for start in 1:W:total_dim
             start > 1 && foreach(deep_copyto!!, xs, saved)
-            # A rule that resized an argument has resized its block too.
-            seeds = if map(length, blocks) == W .* map(length, xs)
-                map(xs, arg_seeds, blocks) do x, s, b
-                    typeof(s)(x, typeof(tangent(s))(x, b))
-                end
-            else
-                map(fresh_seed, xs, arg_seeds)
-            end
+            seeds = arg_seeds = map(_reseat, arg_seeds, xs)
             offset = 0
             for i in 1:(M + 1)
-                nda = tangent(seeds[i])
-                block = Nfwd._block_storage(getfield(nda, :partials_block))
-                fill!(block, zero(T))
-                for k in 1:W
-                    elem = start + k - 1 - offset
-                    1 <= elem <= dims[i] && (block[Nfwd._lane_index(nda, elem, k)] = one(T))
-                end
+                basis_lifted!!(seeds[i], ntuple(k -> start + k - 1, Val(W)) .- offset)
                 offset += dims[i]
             end
             slots = shared ? map(i -> seeds[i], firsts) : seeds
@@ -1758,6 +1768,11 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     `cache` must be the output of [`prepare_derivative_cache`](@ref) or
     [`prepare_pullback_cache`](@ref), and `f` and `x` must match the types and shapes used
     to construct the cache.
+
+!!! warning
+    `cache` may own the returned value and Jacobian, and overwrite them on the next call:
+    copy them to keep them, or to pass them back in `f` or `x`. Use a separate cache per
+    task or thread if calls may overlap in time.
 """
 @unstable @inline function value_and_jacobian!!(
     cache::ForwardCache, f::F, x::DenseVector{<:IEEEFloat}
@@ -1766,24 +1781,38 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
-    x0 = copy(x)
+    _refuse_cache_buffers((f, x), cache)
     # The seed's type carries the width, which keeps the sweep type stable.
     seed = getfield(cache, :gradient_seed)
     W = seed isa Tuple ? _lifted_width(first(seed)) : getfield(cache, :gradient_chunk_size)
+    x_seed = seed isa Tuple ? only(seed[2]) : nothing
+    x0 = isnothing(x_seed) ? copy(x) : copyto!(primal(x_seed), x)
     local y, J
     for start_col in 1:W:total_dof
-        # One lift over `(f, x)` lets x's basis directions reach aliased captures in `f`.
-        vf, vx = tangent(zero_lifted(Val(W), (f, x)))
+        if seed isa Tuple
+            vf, x_seed = tangent(first(seed)), _reseat(x_seed, x)
+        else
+            # One lift over `(f, x)` lets x's directions reach aliased captures in `f`.
+            vf, vx = tangent(zero_lifted(Val(W), (f, x)))
+            x_seed = Lifted{typeof(x),W}(x, vx)
+        end
         cols = ntuple(lane -> start_col + lane - 1, Val(W))
-        x_seed = basis_lifted!!(Lifted{typeof(x),W}(x, vx), cols)
+        x_seed = basis_lifted!!(x_seed, cols)
         try
             output = value_and_derivative!!(cache, Lifted{F,W}(f, vf), x_seed)
             if start_col == 1
                 y = primal(output)
                 Ty = _check_float_vectors("value_and_jacobian!! output", x, y)
                 # Restoring `x` must not overwrite a value that shares its storage.
-                Base.mightalias(y, x) && (y = copy(y))
-                J = zeros(Ty, length(y), total_dof)
+                if seed isa Tuple && y === x && length(y) == total_dof
+                    y = copyto!(only(seed[3]), y)
+                elseif Base.mightalias(y, x)
+                    y = copy(y)
+                end
+                dims = (length(y), total_dof)
+                buffer = seed isa Tuple ? last(seed) : Ref(Matrix{Ty}(undef, dims))
+                size(buffer[]) == dims || (buffer[] = Matrix{Ty}(undef, dims))
+                J = buffer[]
             end
             _, chunk_dy = arrayify(output)
             for lane in 1:min(W, total_dof - start_col + 1)
@@ -1806,8 +1835,14 @@ end
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
     y_cache = cache.y_cache
     Ty = _check_float_vectors("value_and_jacobian!! output", x, y_cache)
-    ȳ = zeros(Ty, length(y_cache))
-    J = zeros(Ty, length(ȳ), total_dof)
+    buffers = cache.jacobian
+    if !isassigned(buffers)
+        m = length(y_cache)
+        buffers[] = (Vector{Ty}(undef, m), Matrix{Ty}(undef, m, total_dof))
+    end
+    ȳ, J = buffers[]
+    _refuse_cache_buffers((f, x), (J,))
+    fill!(ȳ, zero(Ty))
     if isempty(ȳ)
         y, _ = value_and_pullback!!(cache, ȳ, f, x)
         return y, J

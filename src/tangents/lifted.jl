@@ -1965,6 +1965,20 @@ with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of thi
         primal(seed), _basis_lifted_internal!!(seed.rep, slots, Ref(0), dict)
     )
 end
+# Seeds a float `Vector`'s one block directly, as the `IdDict` above would allocate. Partials
+# of its spare capacity keep their values.
+@inline function basis_lifted!!(
+    seed::Lifted{Vector{T},N,<:NDualArray}, slots::NTuple{N,Int}
+) where {T<:IEEEFloat,N}
+    nda = tangent(seed)
+    block = Nfwd._block_storage(getfield(nda, :partials_block))
+    fill!(block, zero(T))
+    for k in 1:N
+        checkbounds(Bool, primal(seed), slots[k]) || continue
+        block[Nfwd._lane_index(nda, slots[k], k)] = one(T)
+    end
+    return seed
+end
 
 """
     _basis_lifted_internal!!(v, slots::NTuple, cursor::Ref{Int}, dict)
