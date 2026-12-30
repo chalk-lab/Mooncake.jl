@@ -2581,18 +2581,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas_basic})
         (
             false,
             :none,
-            (
-                oracle=(mode, f, args...) -> begin
-                    TestUtils.test_rule_throws(
-                        rng_ctor(123),
-                        f,
-                        args...;
-                        mode,
-                        msg="non-contiguous multidimensional array operands",
-                    )
-                    true
-                end,
-            ),
+            (throws=(; msg="non-contiguous multidimensional array operands"),),
             BLAS.nrm2,
             2,
             view(ones(2, 2), 1:1, :),

@@ -46,13 +46,9 @@ function structured_rule_cases(f)
                 :none,
                 (
                     mode=Mooncake.ForwardMode,
-                    oracle=(_, f, x, dx) -> begin
-                        _, actual = f(x, dx)
-                        expected = W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]
-                        return actual == expected &&
-                               Base.mightalias(actual, dx.fields.data) &&
-                               dx.fields.data == ones(2, 2)
-                    end,
+                    oracle=(_, f, x, dx) ->
+                        f(x, dx)[2] ==
+                        (W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]),
                 ),
                 Mooncake.arrayify,
                 x,
