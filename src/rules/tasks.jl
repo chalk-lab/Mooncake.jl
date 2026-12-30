@@ -78,6 +78,7 @@ end
 @inline tangent_dim(::TaskTangent, ::IdDict{Any,Any}) = 0
 @inline _basis_lifted_internal!!(v::TaskTangent, ::NTuple, _, _) = v
 
+# `task_local_storage()` throws here, because values kept in it would lose derivatives.
 function frule!!(::Lifted{typeof(lgetfield),N}, x::TaskDual, ::Lifted{Val{f}}) where {N,f}
     y = getfield(primal(x), f)
     return Lifted{typeof(y),N}(y, NoDual())

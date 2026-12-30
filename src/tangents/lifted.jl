@@ -1522,6 +1522,7 @@ end
         return _read_fresh(Val(N), p)
     return Lifted{P,N}(p, v)
 end
+# Known limit: if a `sprint` callback changed `p`, `v` silently keeps the old derivative.
 @inline function _read_lifted(::Val{N}, p::T, v::NDual{T,N}) where {N,T}
     # On 1.12, rebuilding an unchanged `v` makes wide-tuple reads 7x slower at width 8. On
     # 1.10 it costs nothing, and comparing the unset `value` of an undefined field crashes.
