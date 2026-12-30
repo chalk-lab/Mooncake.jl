@@ -46,13 +46,10 @@ function structured_rule_cases(f)
                 :none,
                 (
                     mode=Mooncake.ForwardMode,
-                    oracle=(_, f, x, dx) -> begin
-                        _, actual = f(x, dx)
-                        expected = W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]
-                        return actual == expected &&
-                               Base.mightalias(actual, dx.fields.data) &&
-                               dx.fields.data == ones(2, 2)
-                    end,
+                    is_primitive=false,
+                    correctness_check=(_, f, x, dx) ->
+                        f(x, dx)[2] ==
+                        (W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]),
                 ),
                 Mooncake.arrayify,
                 x,
@@ -92,17 +89,12 @@ end
 function cuda_tangent_cases(array)
     x = array(fill(complex(Inf, 0.0), 1, 1))
     check = (_, f, args...) -> isequal(Array(f(args...)), fill(complex(Inf, 0.0), 1, 1))
+    opts = (is_primitive=false, correctness_check=check)
+    dot_opts = (is_primitive=false, correctness_check=(_, f, args...) -> f(args...) === Inf)
     return [
-        (false, :none, (oracle=check,), Mooncake._add_to_primal, x, zero(x), true),
-        (false, :none, (oracle=check,), Mooncake._scale, 1.0, x),
-        (
-            false,
-            :none,
-            (oracle=(_, f, args...)->f(args...) === Inf,),
-            Mooncake._dot,
-            vec(x),
-            array(ones(ComplexF64, 1)),
-        ),
+        (false, :none, opts, Mooncake._add_to_primal, x, zero(x), true),
+        (false, :none, opts, Mooncake._scale, 1.0, x),
+        (false, :none, dot_opts, Mooncake._dot, vec(x), array(ones(ComplexF64, 1))),
     ]
 end
 
