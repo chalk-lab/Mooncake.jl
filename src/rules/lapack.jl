@@ -66,17 +66,28 @@ end
 
 function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
     A = primal(A_dA)
-    sA = lane_scratch(A_dA)
+    T = eltype(A)
 
-    # Compute Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    U = UpperTriangular(A)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(A, 2))
-    for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
+    # Compute Fréchet derivative: with F = L \ P dA / U, dA := L tril(F, -1) + triu(F) U.
+    p = LinearAlgebra.ipiv2perm(ipiv, LinearAlgebra.checksquare(A))
+    if N == 1
+        L = UnitLowerTriangular(A)
+        U = UpperTriangular(A)
+        dA = _blas_lane_partial(A_dA, 1)
         F = rdiv!(ldiv!(L, dA[p, :]), U)
         dA .= L * tril(F, -1) + triu(F) * U
-        lane_scatter!(sA, A_dA, k)
+    else
+        F = _lanes(A_dA)[p, :, :]
+        BLAS.trsm!('L', 'L', 'N', 'U', one(T), A, _flat(F, 'L'))
+        BLAS.trsm!('R', 'U', 'N', 'N', one(T), A, _flat(F, 'R'))
+        FU = copy(F)
+        for k in 1:N
+            triu!(view(FU,:,k,:))
+            tril!(view(F,:,k,:), -1)
+        end
+        BLAS.trmm!('L', 'L', 'N', 'U', one(T), A, _flat(F, 'L'))
+        BLAS.trmm!('R', 'U', 'N', 'N', one(T), A, _flat(FU, 'R'))
+        _scatter_lanes!(A_dA, F .+= FU)
     end
 
     y = (A, ipiv, info)
@@ -124,32 +135,15 @@ function frule!!(
     trans = primal(_trans)
     diag = primal(_diag)
     A, B = primal(A_dA), primal(B_dB)
-    sA, sB = lane_scratch(A_dA), lane_scratch(B_dB)
-
-    # Compute Fréchet derivative.
-    for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        dB = lane_gather!(sB, B_dB, k)
-        LAPACK.trtrs!(uplo, trans, diag, A, dB)
-        tmp = copy(B)
-        LAPACK.trtrs!(uplo, trans, diag, A, tmp) # tmp now contains inv(A) B.
-
-        tmp2 = copy(tmp)
-        if diag == 'N'
-            a = uplo == 'L' ? LowerTriangular(dA) : UpperTriangular(dA)
-            lmul!(trans == 'N' ? a : a', tmp)
-        else
-            a = uplo == 'L' ? UnitLowerTriangular(dA) : UnitUpperTriangular(dA)
-            lmul!(trans == 'N' ? a : a', tmp)
-            tmp .-= tmp2
-        end
-        LAPACK.trtrs!(uplo, trans, diag, A, tmp) # tmp is now α inv(A) dA inv(A) B.
-        dB .-= tmp
-        lane_scatter!(sB, B_dB, k)
-    end
+    dB = _lanes(B_dB)
 
     # Run primal computation.
     LAPACK.trtrs!(uplo, trans, diag, A, B)
+
+    # Compute Fréchet derivative: dB := op(A) \ (dB - op(dA) B), one solve for every lane.
+    _trimul!('L', uplo, trans, diag, -one(P), A_dA, B, dB)
+    LAPACK.trtrs!(uplo, trans, diag, A, _flat(dB, 'L'))
+    _scatter_lanes!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -207,32 +201,17 @@ function frule!!(
     trans = primal(_trans)
     A, B = primal(A_dA), primal(B_dB)
     ipiv = primal(_ipiv)
-    sA, sB = lane_scratch(A_dA), lane_scratch(B_dB)
+    dB = _lanes(B_dB)
+    D = _lu_lanes(A_dA, ipiv)
+    trans == 'N' || (D = permutedims(D, (3, 2, 1)))
 
     # Run primal computation.
     LAPACK.getrs!(trans, A, ipiv, B)
 
     # Compute Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    U = UpperTriangular(A)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(B, 1))
-    for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        dB = lane_gather!(sB, B_dB, k)
-        dL_plus_I = UnitLowerTriangular(dA)
-        dU = UpperTriangular(dA)
-        tmp = dL_plus_I * U
-        tmp .-= U
-        tmp2 = mul!(tmp, L, dU, one(P), one(P))[invperm(p), :]
-        if trans == 'N'
-            mul!(dB, tmp2, B, -one(P), one(P))
-        else
-            mul!(dB, tmp2', B, -one(P), one(P))
-        end
-        LAPACK.getrs!(trans, A, ipiv, dB)
-        lane_scatter!(sB, B_dB, k)
-    end
-
+    _lanemul!('L', -one(P), D, B, dB)
+    LAPACK.getrs!(trans, A, ipiv, _flat(dB, 'L'))
+    _scatter_lanes!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -326,29 +305,27 @@ function frule!!(
     # Extract args.
     A = primal(A_dA)
     ipiv = primal(_ipiv)
-    sA = lane_scratch(A_dA)
-
-    # Compute part of Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    U = UpperTriangular(A)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(A, 1))
-    tmp2s = ntuple(Val(N)) do k
-        dA = lane_gather!(sA, A_dA, k)
-        tmp = UnitLowerTriangular(dA) * U
-        tmp .-= U
-        mul!(tmp, L, UpperTriangular(dA), one(P), one(P))[invperm(p), :]
-    end
+    D = _lu_lanes(A_dA, ipiv)
 
     # Perform primal computation.
     LAPACK.getri!(A, ipiv)
 
-    # Compute Fréchet derivative.
-    for k in 1:N
-        lane_gather!(sA, A_dA, k) .= (-A * tmp2s[k] * A)
-        lane_scatter!(sA, A_dA, k)
-    end
-
+    # Compute Fréchet derivative: dA := -A D A, `A` now holding the inverse.
+    W = similar(D)
+    BLAS.gemm!('N', 'N', one(P), _flat(D, 'R'), A, zero(P), _flat(W, 'R'))
+    BLAS.gemm!('N', 'N', -one(P), A, _flat(W, 'L'), zero(P), _flat(D, 'L'))
+    _scatter_lanes!(A_dA, D)
     return A_dA
+end
+
+# Lanes of P⁻¹(dL U + L dU), the change in the matrix whose LU factors `A_dA` holds.
+function _lu_lanes(A_dA::Lifted{<:AbstractMatrix{P}}, ipiv) where {P}
+    A = primal(A_dA)
+    dLU = _lanes(S -> tril!(S, -1), A_dA)
+    LdU = _lanes(triu!, A_dA)
+    BLAS.trmm!('R', 'U', 'N', 'N', one(P), A, _flat(dLU, 'R'))
+    BLAS.trmm!('L', 'L', 'N', 'U', one(P), A, _flat(LdU, 'L'))
+    return (dLU .+= LdU)[invperm(LinearAlgebra.ipiv2perm(ipiv, size(A, 1))), :, :]
 end
 function rrule!!(
     ::CoDual{typeof(getri!)},
@@ -395,30 +372,26 @@ function frule!!(
     # Extract args and take a copy of A.
     uplo = primal(_uplo)
     A = primal(A_dA)
-    sA = lane_scratch(A_dA)
 
     # Run primal computation.
     _, info = LAPACK.potrf!(uplo, A)
 
-    # Compute Fréchet derivative.
+    # Compute Fréchet derivative: for `uplo == 'L'`, dL := L Φ(L \ dA / Lᵀ), where Φ takes
+    # the lower triangle and halves the diagonal.
+    T, lo = eltype(A), uplo == 'L'
+    F = _lanes(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
+    BLAS.trsm!('L', uplo, lo ? 'N' : 'T', 'N', one(T), A, _flat(F, 'L'))
+    BLAS.trsm!('R', uplo, lo ? 'T' : 'N', 'N', one(T), A, _flat(F, 'R'))
     for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        if uplo == 'L'
-            L = LowerTriangular(A)
-            tmp = LowerTriangular(ldiv!(L, Symmetric(dA, :L) / L'))
-            @inbounds for n in 1:size(A, 1)
-                tmp[n, n] = tmp[n, n] / 2
-            end
-            _copytrito!(dA, lmul!(L, tmp), 'L')
-        else
-            U = UpperTriangular(A)
-            tmp = UpperTriangular(rdiv!(U' \ Symmetric(dA, :U), U))
-            @inbounds for n in 1:size(A, 1)
-                tmp[n, n] = tmp[n, n] / 2
-            end
-            _copytrito!(dA, rmul!(tmp, U), 'U')
+        Fk = tri!(view(F,:,k,:), uplo, 'N')
+        Fk[diagind(Fk)] ./= 2
+    end
+    BLAS.trmm!(lo ? 'L' : 'R', uplo, 'N', 'N', one(T), A, _flat(F, lo ? 'L' : 'R'))
+    for k in 1:N
+        dA = _blas_lane_partial(A_dA, k)
+        @inbounds for j in axes(A, 2), i in (lo ? (j:size(A, 1)) : (1:j))
+            dA[i, j] = F[i, k, j]
         end
-        lane_scatter!(sA, A_dA, k)
     end
 
     y = (A, info)
@@ -503,15 +476,14 @@ function frule!!(
     # Extract args and take a copy of B.
     uplo = primal(_uplo)
     A, B = primal(A_dA), primal(B_dB)
-    sA, sB = lane_scratch(A_dA), lane_scratch(B_dB)
 
     # Run primal computation.
     LAPACK.potrs!(uplo, A, B)
 
     # Compute Fréchet derivative.
-    for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        dB = lane_gather!(sB, B_dB, k)
+    if N == 1
+        dA = _blas_lane_partial(A_dA, 1)
+        dB = _blas_lane_partial(B_dB, 1)
         if uplo == 'L'
             L = LowerTriangular(A)
             dL = LowerTriangular(dA)
@@ -523,9 +495,16 @@ function frule!!(
             mul!(dB, Symmetric(U'dU + dU'U), B, -one(P), one(P))
             LAPACK.potrs!(uplo, A, dB)
         end
-        lane_scatter!(sB, B_dB, k)
+    else
+        # dB := A \ (dB - (W + Wᵀ) B), W = dL Lᵀ or Uᵀ dU.
+        dB = _lanes(B_dB)
+        lo = uplo == 'L'
+        W = _lanes(S -> tri!(S, uplo, 'N'), A_dA)
+        BLAS.trmm!(lo ? 'R' : 'L', uplo, 'T', 'N', one(P), A, _flat(W, lo ? 'R' : 'L'))
+        _lanemul!('L', -one(P), W .+ PermutedDimsArray(W, (3, 2, 1)), B, dB)
+        LAPACK.potrs!(uplo, A, _flat(dB, 'L'))
+        _scatter_lanes!(B_dB, dB)
     end
-
     return B_dB
 end
 function rrule!!(
@@ -893,6 +872,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, trtrs!, ul, tA, diag, A, B)
             end
         end...,
+        let opts = (mode=ForwardMode, oracle=_finite_row3_oracle)
+            (false, :none, opts, trtrs!, 'U', 'N', 'N', ones(3, 3), [Inf, 1.0, 1.0])
+        end,
 
         # getrs
         map_prod(['N', 'T', 'C'], [1, 5], [-1, 1, 2], Ps) do (trans, N, Nrhs, P)
