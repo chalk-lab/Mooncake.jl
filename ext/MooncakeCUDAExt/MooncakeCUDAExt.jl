@@ -3726,16 +3726,26 @@ function frule!!(
     C::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
 ) where {Nw}
     pA, pB, pC = primal(A), primal(B), primal(C)
-    A_partials = arrayify(A)[2]
-    B_partials = arrayify(B)[2]
     C_partials = arrayify(C)[2]
     T = eltype(pA)
     tav, tbv = primal(ta), primal(tb)
     _a, _b = T(primal(alpha)), T(primal(beta))
     # The tangent runs first: cuBLAS geam runs in place for C === A or C === B, so the
     # primal call would otherwise overwrite the pA/pB that the scalar terms read.
+    if tav == tbv == 'N'
+        # Untransposed lanes sit side by side as one wide matrix, so one call serves all.
+        m, n = size(pC)
+        dA, dB, dC = map((A, B, C)) do X
+            reshape(getfield(tangent(X), :partials_block), m, n * Nw)
+        end
+        cuBLAS.geam!(tav, tbv, _a, dA, _b, dB, dC)
+    else
+        A_partials, B_partials = arrayify(A)[2], arrayify(B)[2]
+        for k in 1:Nw
+            cuBLAS.geam!(tav, tbv, _a, A_partials[k], _b, B_partials[k], C_partials[k])
+        end
+    end
     for k in 1:Nw
-        cuBLAS.geam!(tav, tbv, _a, A_partials[k], _b, B_partials[k], C_partials[k])
         _geam_scalar_jvp!(C_partials[k], tangent(alpha, k), tav, pA)
         _geam_scalar_jvp!(C_partials[k], tangent(beta, k), tbv, pB)
     end
