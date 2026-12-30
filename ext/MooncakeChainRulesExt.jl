@@ -10,7 +10,6 @@ import Mooncake:
     CoDual,
     DefaultCtx,
     Lifted,
-    NDualArray,
     MinimalCtx,
     NoRData,
     ReverseMode,
@@ -20,7 +19,8 @@ import Mooncake:
     primal,
     rrule!!,
     tangent,
-    tangent_view
+    tangent_view,
+    _lift_from_lanes
 
 @is_primitive MinimalCtx Tuple{typeof(exp),Matrix{<:IEEEFloat}}
 
@@ -47,7 +47,7 @@ function frule!!(
         )
     end
     Y = first(Ys[1])
-    return Lifted{Matrix{P},Nw}(Y, NDualArray{P,Nw,2,Matrix{P}}(Y, map(last, Ys)))
+    return _lift_from_lanes(Y, map(last, Ys))
 end
 
 function rrule!!(::CoDual{typeof(exp)}, X::CoDual{Matrix{P}}) where {P<:IEEEFloat}

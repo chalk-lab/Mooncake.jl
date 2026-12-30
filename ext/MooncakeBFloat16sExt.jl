@@ -85,14 +85,6 @@ end
     Mooncake.arrayify(x::A, dx::A) where {A<:Memory{P}} = (x, dx)
 end
 
-Mooncake._lift_from_lanes(y::P, ds::NTuple{N,P}) where {N} = Lifted{P,N}(y, ds)
-
-function Mooncake._lift_from_lanes(
-    ::Mooncake.StructuralStorage, y::A, ds::NTuple{N,A}
-) where {A<:Array{P},N}
-    return Lifted{A,N}(y, map(tuple, ds...))
-end
-
 # Constructing BFloat16 zeros requires the arithmetic supplied by BFloat16s.jl.
 zero_tangent_internal(::P, ::MaybeCache) = zero(P)
 

@@ -445,6 +445,10 @@ end
                 z = Mooncake._lift_from_lanes(p, (lane, lane))
                 @test has_equal_data(tangent(z, 1), zero_tangent(p))
             end
+            # Positions over one array share partials, as after `lift`.
+            z = Mooncake._lift_from_lanes((y, y), (([1.0], [1.0]), ([3.0], [3.0])))
+            Mooncake.tangent_view(tangent(z)[2], 2) .= 5.0
+            @test tangent(z, 1) == ([1.0], [1.0]) && tangent(z, 2) == ([5.0], [5.0])
             # A float's `NoTangent` lane beside an array is zero, not a conflict.
             lanes = ((NoTangent(), [1.0]), (NoTangent(), [3.0]))
             @test tangent(Mooncake._lift_from_lanes((1.0, [2.0]), lanes), 2) == (0.0, [3.0])
