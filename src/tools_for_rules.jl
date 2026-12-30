@@ -723,9 +723,9 @@ function _dual_from_lanes(::Type, y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) whe
     return tangent(zero_lifted(Val(M + 1), y))
 end
 _dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
-function _dual_from_lanes(::Type, y::P, dys::NTuple{N,Tuple}) where {P<:Tuple,N}
+function _dual_from_lanes(::Type, y::Tuple, dys::NTuple{N,Tuple}) where {N}
     v = map((yi, lanes...) -> tangent(_lift_from_lanes(yi, lanes)), y, dys...)
-    (_max_array_headers(P) < 2 || _separate_storage(y)) && return v
+    _may_share_storage(_tuple_leaves(y)) || return v
     # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
     # `lift` refuses lanes that differ there.
     foreach(dy -> lift(y, dy), dys)
@@ -742,23 +742,9 @@ end
     return throw(ArgumentError(msg))
 end
 
-# The array headers a value of type `T` can reach, capped at 2. Fewer than two cannot share
-# storage.
-function _max_array_headers(::Type{T}) where {T}
-    isbitstype(T) && return 0
-    T <: _BuiltinArrays && return isbitstype(eltype(T)) ? 1 : 2
-    isconcretetype(T) && isstructtype(T) && !ismutabletype(T) || return 2
-    return min(2, sum(i -> _max_array_headers(fieldtype(T, i)), 1:fieldcount(T); init=0))
-end
-# Whether no two positions of `y` can share storage. A value that might hold an array
-# elsewhere, such as a `Ref` or a `CuArray`, gives `false`.
-function _separate_storage(y::Tuple)
-    all(yi -> isbits(yi) || yi isa Array{<:FloatOrComplex}, y) || return false
-    owners = map(yi -> yi isa Array ? _storage_id(yi) : nothing, y)
-    return all(eachindex(y)) do i
-        owners[i] === nothing || all(j -> owners[i] !== owners[j], 1:(i - 1))
-    end
-end
+# The entries of nested tuples, in one flat tuple.
+_tuple_leaves(y) = (y,)
+_tuple_leaves(y::Tuple) = foldl((a, b) -> (a..., b...), map(_tuple_leaves, y); init=())
 # Copy the partials of `v` into the storage of `z`, a zero V of the same value. Only a value
 # whose lanes are all `NoTangent` reaches the last method without being isbits.
 _copy_lanes!(z::Tuple, v::Tuple) = map(_copy_lanes!, z, v)
