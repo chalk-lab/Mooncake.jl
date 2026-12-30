@@ -194,7 +194,9 @@ Base.copy(x::Lifted{P,N}) where {P,N} = Lifted{P,N}(copy(primal(x)), copy(tangen
 # `copy` of an `NDualArray` would build an `Array` of duals; rebuild it over the new primal.
 function Base.copy(x::Lifted{P,N,<:NDualArray{T,N,D}}) where {P,N,T,D}
     y = copy(primal(x))
-    return Lifted{P,N}(y, NDualArray{T,N,D,P}(y, copy(Nfwd._covered_block(tangent(x)))))
+    return Lifted{P,N}(
+        y, NDualArray{T,N,D,P}(y, copy(getfield(tangent(x), :partials_block)))
+    )
 end
 
 _copy(d::Lifted) = d
@@ -1305,13 +1307,6 @@ end
     return bitcast(tangent_type(P), tangent(x).lanes[lane])
 end
 
-# Read a child's V as a rule does, so a stale one reads as zero over the current primal.
-# A malformed rule's wrong-typed element reads as zero too; `test_rule` catches it.
-@inline function _lane_child(::Val{N}, p, v) where {N}
-    x = _read_lifted(Val(N), p, v)
-    return x === nothing ? zero_lifted(Val(N), p) : x
-end
-
 # Registering a fresh leaf keeps two aliased leaves under one slot on one reverse tangent.
 # `t` is built first so the cache hit can be asserted to its concrete type.
 @inline function _register_leaf(p, t, cache)
@@ -1361,7 +1356,7 @@ function _tangent_internal(x::Lifted{P,N,<:Tuple}, lane::Integer, cache) where {
     end
     return ntuple(length(v)) do i
         pe = p[i]
-        return _tangent_internal(_lane_child(Val(N), pe, v[i]), lane, cache)
+        return _tangent_internal(_read_lifted(Val(N), pe, v[i]), lane, cache)
     end
 end
 function _tangent_internal(x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache) where {P,N}
@@ -1372,7 +1367,7 @@ function _tangent_internal(x::Lifted{P,N,<:NamedTuple}, lane::Integer, cache) wh
         map(names) do name
             pf = getfield(p, name)
             return _tangent_internal(
-                _lane_child(Val(N), pf, getfield(v, name)), lane, cache
+                _read_lifted(Val(N), pf, getfield(v, name)), lane, cache
             )
         end,
     )
@@ -1459,7 +1454,7 @@ function _tangent_internal(
     _is_growing(p) && return t
     # Use the concrete `typeof(pe)`: an abstract `eltype(P)` has no fields to lift.
     _map_if_assigned!(
-        (pe, ve) -> _tangent_internal(_lane_child(Val(N), pe, ve), lane, cache),
+        (pe, ve) -> _tangent_internal(_read_lifted(Val(N), pe, ve), lane, cache),
         t,
         p,
         tangent(x),
@@ -1489,7 +1484,7 @@ end
     ::Val{N}, ::Type{P}, p, name, vfield, lane, cache
 ) where {N,P} =
     let pf = getfield(p, name)
-        _tangent_internal(_lane_child(Val(N), pf, vfield), lane, cache)
+        _tangent_internal(_read_lifted(Val(N), pf, vfield), lane, cache)
     end
 @inline function _tangent_internal_field(
     ::Val{N}, ::Type{P}, p, name, vfield::PossiblyUninitTangent, lane, cache
@@ -1498,7 +1493,7 @@ end
     (is_init(vfield) && isdefined(p, name)) || return PossiblyUninitTangent{Rt}()
     pf = getfield(p, name)
     return PossiblyUninitTangent{Rt}(
-        _tangent_internal(_lane_child(Val(N), pf, val(vfield)), lane, cache)
+        _tangent_internal(_read_lifted(Val(N), pf, val(vfield)), lane, cache)
     )
 end
 
@@ -1519,198 +1514,40 @@ Throw an `ArgumentError` for other widths; use [`tangent`](@ref) to read their l
     )
 end
 
-# ── Constant reads ────────────────────────────────────────────────────────────
-
-"""
-    _read_lifted(::Val{N}, p, v)
-    _read_lifted(::Val{N}, p, v, x::Lifted, key, rest...)
-
-Return a slot for `p`, just read from another slot, over its representation `v`.
-
-A constant's V is built once, so `p` may have replaced the value that `v` was built for. The
-first form then returns `nothing`; the second, for rules that read `x` at `key`, returns a slot
-with zero partials instead. By default a type with its own V has only the type of `v` checked:
-define the first form if V holds an array or number of the primal, or a stale `v` passes.
-"""
+# A slot for `p`, just read from another slot, over its representation `v`. `p` can be newer
+# than `v`: a zero-derivative call such as `sprint` runs callbacks that change only `p`.
 @inline function _read_lifted(::Val{N}, p::P, v) where {N,P}
-    # A stale pointer V is safe: dereferencing rules refuse a constant's `NoDual`-source V.
-    p isa Ptr &&
-        return v isa Union{PointerDual{N},NTuple{N,Ptr}} ? Lifted{P,N}(p, v) : nothing
-    v isa dual_type(Val(N), P) || return nothing
-    if p isa Union{_STRUCTURAL_CONTAINERS...}
-        size(p) == size(v) || return nothing
-    end
+    P <: Ptr ||
+        (v isa dual_type(Val(N), P) && _same_storage(p, v)) ||
+        return _read_fresh(Val(N), p)
     return Lifted{P,N}(p, v)
 end
-# A scalar keeps its partials; its inner value must equal the current primal.
-@inline function _read_lifted(::Val{N}, p::P, v::NDual{T,N}) where {N,P,T}
-    P === T || return nothing
+@inline function _read_lifted(::Val{N}, p::T, v::NDual{T,N}) where {N,T}
+    # On 1.12, rebuilding an unchanged `v` makes wide-tuple reads 7x slower at width 8. On
+    # 1.10 it costs nothing, and comparing the unset `value` of an undefined field crashes.
+    VERSION >= v"1.11" && v.value === p && return Lifted{T,N}(p, v)
     return Lifted{T,N}(p, NDual{T,N}(p, v.partials))
 end
-@inline function _read_lifted(::Val{N}, p::P, v::Complex{NDual{T,N}}) where {N,P,T}
-    P === Complex{T} || return nothing
-    return Lifted{P,N}(
-        p,
-        Complex(
-            NDual{T,N}(real(p), real(v).partials), NDual{T,N}(imag(p), imag(v).partials)
-        ),
-    )
+@inline function _read_lifted(::Val{N}, p::Complex{T}, v::Complex{NDual{T,N}}) where {N,T}
+    re, im = NDual{T,N}(real(p), real(v).partials), NDual{T,N}(imag(p), imag(v).partials)
+    return Lifted{Complex{T},N}(p, Complex(re, im))
 end
-@inline function _read_lifted(::Val{N}, p::P, v::_ArrayV) where {N,P}
-    getfield(v, :primal) === p || return nothing
-    return Lifted{P,N}(p, v)
+@inline _same_storage(p, v) = true
+@inline _same_storage(p, v::_ArrayV) = getfield(v, :primal) === p
+@inline _same_storage(p, v::Union{_STRUCTURAL_CONTAINERS...}) = length(v) >= length(p)
+# Rules such as `sum` of a view use the arrays of an immutable struct without reading them.
+@inline @generated function _same_storage(p, v::ImmutableDual{F}) where {F}
+    inds = filter(i -> fieldtype(F, i) <: Union{ImmutableDual,_ArrayV}, 1:fieldcount(F))
+    checks = map(i -> :(_same_storage(getfield(p, $i), getfield(v.fields, $i))), inds)
+    return Expr(:&&, true, checks...)
 end
-# Whole-tuple consumers need current scalar primals inside immutable representations.
-@inline function _read_lifted(
-    ::Val{N}, p::P, v::Union{Tuple,NamedTuple}
-) where {N,P<:Union{Tuple,NamedTuple}}
-    return _read_refreshed(Val(N), p, v)
-end
-@inline _read_lifted(::Val{N}, p::P, v::ImmutableDual) where {N,P} = _read_refreshed(
-    Val(N), p, v
-)
-@inline function _read_refreshed(::Val{N}, p::P, v) where {N,P}
-    v isa dual_type(Val(N), P) || return nothing
-    _leaves_current(Val(N), p, v) && return Lifted{P,N}(p, v)
-    r = if v isa ImmutableDual
-        fields = @inline _refresh_bounded_fields(Val(N), p, getfield(v, :fields), Val(true))
-        fields === nothing ? nothing : ImmutableDual(fields)
-    else
-        @inline _refresh_bounded_fields(Val(N), p, v, Val(false))
-    end
-    r === nothing && return nothing
-    return Lifted{P,N}(p, r)
-end
-# Rebuilding boxes each abstract-typed leaf, so the check returns only a `Bool` per leaf.
-# Out-of-line leaf checks keep wide tuples and structs cheap to compile.
-@generated function _leaves_current(w::Val, p, v)
-    fields = v <: ImmutableDual ? :(getfield(v, :fields)) : :v
-    F = v <: ImmutableDual ? fieldtype(v, :fields) : v
-    checks = map(1:fieldcount(F)) do i
-        quote
-            f = getfield($fields, $i)
-            f isa PossiblyUninitTangent && !isdefined(p, $i) ||
-                _leaf_current(w, getfield(p, $i), f) ||
-                return false
-        end
-    end
-    return Expr(:block, checks..., :(return true))
-end
-# An uninitialised tangent for a field the primal now defines is stale.
-@noinline function _leaf_current(w, p, f::PossiblyUninitTangent)
-    return is_init(f) && _leaf_current(w, p, val(f))
-end
-@noinline function _leaf_current(w, p, f)
-    h = _read_lifted(w, p, f)
-    return h !== nothing && tangent(h) === f
-end
-@inline function _refresh_leaf(w, p, v, ::Val{false})
-    h = _read_lifted(w, p, v)
-    return h === nothing ? nothing : tangent(h)
-end
-@inline function _refresh_leaf(w, p, v, ::Val{true})
-    if v isa PossiblyUninitTangent
-        is_init(v) || return nothing
-        h = _read_lifted(w, p, val(v))
-        h === nothing && return nothing
-        t = tangent(h)
-        return t === val(v) ? v : typeof(v)(t)
-    end
-    return _refresh_leaf(w, p, v, Val(false))
-end
-
-# Bound tuple specialization while retaining canonical extraction and assembly.
-const _REFRESH_GROUP_SIZE = 16
-@noinline @generated function _refresh_group(w, p::Tuple, v::Tuple)
-    body = Expr(:block)
-    result = [gensym(:r) for _ in 1:fieldcount(v)]
-    for (i, r) in enumerate(result)
-        push!(
-            body.args,
-            :($r = _refresh_leaf(w, getfield(p, $i), getfield(v, $i), Val(false))),
-        )
-        push!(body.args, :($r === nothing && return nothing))
-    end
-    push!(body.args, :(return ($(result...),)))
-    return body
-end
-
-# Preserve declared field types: inferring them from values narrows `Any`.
-@inline @generated function _refresh_bounded_fields(
-    w::Val, p, fields::V, ::Val{wrapped}
-) where {V,wrapped}
-    body = Expr(:block)
-    result = Any[]
-    # Optional-field groups box on return; reuse unchanged wrappers individually.
-    optional = wrapped && any(T -> T <: PossiblyUninitTangent, fieldtypes(V))
-    group_size = optional ? 1 : (wrapped ? 4 : _REFRESH_GROUP_SIZE)
-    for start in 1:group_size:fieldcount(V)
-        inds = start:min(start + group_size - 1, fieldcount(V))
-        group = gensym(:group)
-        keys = V <: NamedTuple ? map(i -> QuoteNode(fieldname(V, i)), inds) : inds
-        vs = [:(getfield(fields, $i)) for i in inds]
-        ps = [:(getfield(p, $key)) for key in keys]
-        if optional
-            call = :(_refresh_leaf(w, $(only(ps)), $(only(vs)), Val(true)))
-            call = :(@noinline $call)
-            v = only(vs)
-            key = only(keys)
-            call = :(
-                if $v isa PossiblyUninitTangent && !isdefined(p, $key)
-                    $v
-                else
-                    $call
-                end
-            )
-        else
-            call = :(_refresh_group(w, ($(ps...),), ($(vs...),)))
-        end
-        push!(body.args, :($group = $call))
-        push!(body.args, :($group === nothing && return nothing))
-        if optional
-            push!(result, group)
-        else
-            append!(result, [:(getfield($group, $i)) for i in 1:length(inds)])
-        end
-    end
-    push!(body.args, :(return V(($(result...),))))
-    return body
-end
-# The rebuild takes the slot, not the loaded `p`, and returns boxed: a rooted argument or an
-# unboxed `Lifted` return would put a GC frame on every read's fast path.
-@inline function _read_lifted(::Val{N}, p::P, v, x::Lifted, key, rest...) where {N,P}
-    isbitstype(typeof(primal(x))) && return Lifted{P,N}(p, v)
-    # An `_ArrayV` holds its primal, so `v` is never stale; a rebuild branch can allocate.
-    tangent(x) isa _ArrayV && return Lifted{P,N}(p, v)
-    out = _read_lifted(Val(N), p, v)
-    out === nothing || return out
-    return _rebuild_lifted!(Val(N), x, key, rest...)::lifted_type(Val(N), P)
-end
-# The rebuilt V is stored over the stale one, so the next read is an identity check again.
-@noinline function _rebuild_lifted!(::Val{N}, x::Lifted, key, rest...) where {N}
-    out = zero_lifted(Val(N), _read_key(primal(x), key, rest...))
-    _store_v!(tangent(x), key, tangent(out))
-    return Base.inferencebarrier(out)
-end
-@inline _read_key(parent, name, rest...) = getfield(parent, name, rest...)
-@inline _read_key(parent::Array, inds::Tuple) = parent[inds...]
-@inline _read_key(parent::IdDict, key) = parent[key]
-# Immutable parents retain stale V, so replaced storage is rebuilt on every read.
-@inline _store_v!(parent, key, v) = nothing
-@inline function _store_v!(parent::MutableDual, key::Union{Symbol,Int}, v)
-    name = key isa Int ? fieldname(typeof(getfield(parent, :fields)), key) : key
-    return _setfield_tangent!(parent, name, v)
-end
-@inline _store_v!(parent::Array, inds::Tuple, v) = (parent[inds...]=v; nothing)
-@inline _store_v!(parent::IdDict, key, v) = (parent[key]=v; nothing)
-@static if VERSION >= v"1.11-rc4"
-    @inline function _read_key(parent::MemoryRef, (ordering, boundscheck)::Tuple)
-        return memoryrefget(parent, ordering, boundscheck)
-    end
-    @inline function _store_v!(parent::MemoryRef, (ordering, boundscheck)::Tuple, v)
-        memoryrefset!(parent, v, ordering, boundscheck)
-        return nothing
-    end
+# Mutable storage must throw: its parent's V would not hold the new partials, so a
+# derivative written through this slot would be missing at the next read.
+@noinline function _read_fresh(w::Val, p::P) where {P}
+    (!ismutabletype(P) && Base.datatype_pointerfree(P)) ||
+        dual_type(w, P) <: Union{NoDual,AbstractArray{NoDual}} ||
+        Nfwd._throw_storage_mismatch()
+    return zero_lifted(w, p)
 end
 
 # ── `lift` ────────────────────────────────────────────────────────────────────

@@ -489,7 +489,7 @@ function frule!!(
     ::Lifted{typeof(complex),N}, x::Lifted{Array{P,D},N,<:NDualArray}
 ) where {N,P<:IEEEFloat,D}
     y = complex(primal(x))
-    blk = Nfwd._covered_block(tangent(x))
+    blk = getfield(tangent(x), :partials_block)
     new_block = PartialsBlock(complex.(getfield(blk, :parent)), getfield(blk, :dims))
     return Lifted{typeof(y),N}(y, NDualArray{Complex{P},N,D,typeof(y)}(y, new_block))
 end
@@ -514,8 +514,9 @@ Base.@propagate_inbounds function frule!!(
     y = arrayref(primal(inbounds), primal(x), _inds...)
     _check_field_storage(primal(x), tangent(x))
     v = tangent(x)
-    dy = isassigned(v, _inds...) ? arrayref(primal(inbounds), v, _inds...) : nothing
-    return _read_lifted(Val(Nw), y, dy, x, _inds)
+    # `resize!` leaves new entries of `v` unset, but not those of an inline-stored union.
+    isassigned(v, _inds...) || return _read_fresh(Val(Nw), y)
+    return _read_lifted(Val(Nw), y, arrayref(primal(inbounds), v, _inds...))
 end
 Base.@propagate_inbounds function rrule!!(
     ::CoDual{typeof(Core.arrayref)},
@@ -818,6 +819,15 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (false, :none, (mode=ForwardMode,), complex, randn(3)),
     ]
     memory = Any[_x, _dx, _a, _da, _b, _db]
+    # Arrays grown or filled by a call without a derivative have no partials to read.
+    grown = zero_lifted(Val(1), [1.0])
+    push!(primal(grown), 2.0)
+    filled = zero_lifted(Val(1), Vector{Vector{Float64}}(undef, 1))
+    primal(filled)[1] = [1.0]
+    throws = (; err=ArgumentError, msg="no longer matches its forward derivative storage")
+    opts = (; mode=ForwardMode, chunk_size=1, throws)
+    push!(test_cases, (false, :none, opts, unsafe_copyto!, zeros(2), 1, grown, 1, 2))
+    push!(test_cases, (false, :none, opts, Base.arrayref, true, filled, 1))
     return test_cases, memory
 end
 

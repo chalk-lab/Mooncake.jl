@@ -224,7 +224,7 @@ end
     ::NumericStorage, ::NumericStorage, ::Val{N}, stored, val
 ) where {N}
     out = zero_dual(Val(N), stored)
-    copyto!(getfield(out, :partials_block), Nfwd._covered_block(tangent(val)))
+    copyto!(getfield(out, :partials_block), getfield(tangent(val), :partials_block))
     return out
 end
 # Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
@@ -323,8 +323,7 @@ function frule!!(
     haskey(primal(d), _key) || return default
     # Use the stored type: V may be Any, which would break downstream slot dispatch.
     y = primal(d)[_key]
-    # A key added after the V was built has no entry yet; the read builds and stores one.
-    return _read_lifted(Val(Nw), y, get(tangent(d), _key, nothing), d, _key)
+    return _read_lifted(Val(Nw), y, get(tangent(d), _key, NoDual()))
 end
 function rrule!!(
     ::CoDual{typeof(get)}, d::CoDual{IdDict{K,V}}, key::CoDual, default::CoDual
@@ -354,7 +353,7 @@ function frule!!(
     ::Lifted{typeof(getindex),Nw}, d::Lifted{IdDict{K,V},Nw}, key::Lifted
 ) where {Nw,K,V}
     y = getindex(primal(d), primal(key))
-    return _read_lifted(Val(Nw), y, get(tangent(d), primal(key), nothing), d, primal(key))
+    return _read_lifted(Val(Nw), y, get(tangent(d), primal(key), NoDual()))
 end
 function rrule!!(
     ::CoDual{typeof(getindex)}, d::CoDual{IdDict{K,V}}, key::CoDual

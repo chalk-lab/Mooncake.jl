@@ -300,6 +300,18 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
         @show x
     end
 
+    function count_prints(x)
+        n = 0.0
+        s = sprint(io -> foreach(e -> (n += 1.0; print(io, e)), 1:3))
+        return x * n * length(s)
+    end
+
+    function read_printed(io, s, x)
+        seekstart(io)
+        print(io, s)
+        return x * io.data[100]
+    end
+
     test_cases = vcat(
         Any[
             # `count` callbacks that write to a captured or an iterated `Ref`.
@@ -343,6 +355,10 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
             (false, :none, nothing, testloggingmacro7, rand(1:100)),
             (false, :none, nothing, testloggingmacro8, rand(1:100)),
             (false, :none, nothing, testloggingmacro9, rand(1:100)),
+
+            # Reads after a zero-derivative call must see the state it changed.
+            (false, :none, nothing, count_prints, 2.0),
+            (true, :none, (mode=ForwardMode,), read_printed, IOBuffer(), "a"^100, 2.0),
         ],
     )
     return test_cases, Any[]

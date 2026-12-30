@@ -1809,51 +1809,26 @@ function Base.IndexStyle(::Type{<:NDualArray{<:Any,<:Any,<:Any,A}}) where {A}
     return IndexStyle(A)
 end
 
-# The primal must be resized only through forward rules: matching lengths miss `pop!`
-# then `push!` or `popfirst!`, which is harmless only for a global's all-zero partials.
-@inline function _check_block(a::NDualArray{Element,N}) where {Element,N}
-    block = _block_storage(getfield(a, :partials_block))
-    entries = length(block)
-    len = length(getfield(a, :primal))
-    if getfield(a, :primal) isa Vector && block isa Vector
-        entries < N * len && _grow_block!(block, N * len)
-    else
-        _check_storage(entries, N, len)
-    end
-    return nothing
-end
-@noinline function _grow_block!(block, len)
-    old = length(block)
-    resize!(block, len)
-    fill!(view(block, (old + 1):len), zero(eltype(block)))
-    return nothing
-end
+# Reads past the block are unchecked, so a primal grown outside a forward rule must throw.
+@inline _check_block(a::NDualArray{<:Any,N}) where {N} = _check_storage(
+    length(getfield(a, :partials_block)), N, length(getfield(a, :primal))
+)
 # Element-wise V arrays share the check with `N == 1` and one V entry per element.
 @inline function _check_storage(entries::Int, N::Int, len::Int)
-    entries >= N * len || _throw_storage_mismatch(entries, N, len)
+    entries >= N * len || _throw_storage_mismatch()
     return nothing
 end
-@noinline function _throw_storage_mismatch(entries::Int, N::Int, len::Int)
+@noinline function _throw_storage_mismatch()
     throw(
         ArgumentError(
-            "The forward derivative storage covers $(entries ÷ N) elements but the array " *
-            "now has $len: it was resized outside differentiated code after its " *
-            "derivative storage was built (e.g. a global resized between calls). Prepare " *
-            "the cache with `config=Mooncake.Config(empty_cache=true)`; for a rule built " *
-            "directly, call `Mooncake.empty_mooncake_caches!()` before rebuilding it, " *
-            "as a rebuilt rule otherwise reuses this storage.",
+            "A value no longer matches its forward derivative storage: it was replaced " *
+            "or resized by a call without a derivative (e.g. in a `sprint` callback), " *
+            "while threads wrote to one struct, or after the rule was built (e.g. a " *
+            "global). After changing a global, prepare the cache with " *
+            "`config=Mooncake.Config(empty_cache=true)`, or call " *
+            "`Mooncake.empty_mooncake_caches!()` before building a rule directly.",
         ),
     )
-end
-
-# The block columns covering the primal. A primal shrunk outside differentiated code leaves
-# the block longer; copying the covered columns gives every reader the primal's shape.
-@inline function _covered_block(a::NDualArray{Element,N}) where {Element,N}
-    _check_block(a)
-    b = getfield(a, :partials_block)
-    p = getfield(a, :primal)
-    _block_shape_ok(b, N, p) && return b
-    return typeof(b)(vec(collect(view(b, :, axes(p)...))), (N, size(p)...))
 end
 
 # The primal's linear index for `i`, which `_lane_index` turns into a block address.

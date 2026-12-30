@@ -1419,7 +1419,7 @@ for bounds in ((), (:inbounds,))
             tangent(x) isa NoDual && return zero_lifted(Val(Nw), y)
             _check_field_storage(primal(x), tangent(x))
             V_i = _get_lifted_field(tangent(x), _name)
-            return _read_lifted(Val(Nw), y, V_i, x, _name, $(bounds_vals...))
+            return _read_lifted(Val(Nw), y, V_i)
         end
         # NDualRef keeps its partials apart, so rebuild the scalar V as lgetfield does.
         function frule!!(

@@ -11,6 +11,7 @@
 - Arguments that share storage, such as `X` in `f(X, X)`, share one derivative, and each position reports the whole of it. Tangents passed to `value_and_derivative!!` for one array must agree. On Julia 1.10, reverse mode still keeps a separate gradient for a `reshape` of an argument.
 - HVPs and Hessians, like forward gradients, raise an `ArgumentError` if two different arrays share storage, such as `x` and `reshape(x, 3, 1)`; pass a copy of one.
 - Prepared caches raise a `PreparedCacheError` if an input is a buffer the cache returned; pass a copy. Reverse-mode, HVP and Hessian caches also raise it if a nested array was resized, or inputs share storage differently, since preparation; prepare a new cache.
+- Forward mode raises an `ArgumentError` if code it does not differentiate, such as a `sprint` callback, replaces or grows an array of numbers, or if a global array grew after the cache was prepared.
 
 # 0.5.70
 

@@ -494,9 +494,7 @@ end
     ordering = _val(primal(_ordering))
     bc = _val(primal(_boundscheck))
     y = memoryrefget(primal(x), ordering, bc)
-    v = tangent(x)
-    dy = memoryref_isassigned(v, ordering, bc) ? memoryrefget(v, ordering, bc) : nothing
-    return _read_lifted(Val(Nw), y, dy, x, (ordering, bc))
+    return _read_lifted(Val(Nw), y, memoryrefget(tangent(x), ordering, bc))
 end
 @inline function rrule!!(
     ::CoDual{typeof(lmemoryrefget)},
@@ -554,7 +552,6 @@ end
     args::Vararg{Lifted,K},
 ) where {Nw,P,K}
     y = memoryrefnew(primal(x), map(primal, args)...)
-    Nfwd._check_block(tangent(x))
     block = getfield(tangent(x), :partials_block)
     return Lifted{MemoryRef{P},Nw}(
         y, NDualMemoryRef{P,Nw,Memory{P}}(y, block, memoryrefoffset(y))
