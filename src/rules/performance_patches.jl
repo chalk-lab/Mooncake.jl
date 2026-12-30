@@ -76,14 +76,11 @@ function frule!!(
 ) where {P<:BlasRealFloat,N}
     pA, pB = primal(A), primal(B)
     C = uninit_lifted(Val(N), pA * pB)
-    sA, sB, sC = lane_scratch(A), lane_scratch(B), lane_scratch(C)
-    for k in 1:N
-        dA, dB = lane_gather!(sA, A, k), lane_gather!(sB, B, k)
-        dC = sC === nothing ? _blas_lane_partial(C, k) : sC
-        mul!(dC, dA, pB)
-        mul!(dC, pA, dB, one(P), one(P))
-        lane_scatter!(sC, C, k)
-    end
+    N == 1 || return _scatter_lanes!(C, _mul_lanes(C, A, B, true, false))
+    dA, dB = _blas_lane_partial(A, 1), _blas_lane_partial(B, 1)
+    dC = _blas_lane_partial(C, 1)
+    mul!(dC, dA, pB)
+    mul!(dC, pA, dB, one(P), one(P))
     return C
 end
 function rrule!!(
@@ -141,6 +138,15 @@ end
 # Finite zero products must retain their derivatives in forward-over-reverse AD.
 @inline function _mul_guarded_scale(d, x)
     return iszero(d) && !isfinite(x) ? zero(d*x) : d*x
+end
+
+# Lanes of `α (dA B + A dB) + β dC` for matrix `B`, one `mul!` per factor for all lanes.
+function _mul_lanes(c::Lifted{<:Any,N}, a::Lifted, b::Lifted, α, β) where {N}
+    C = primal(c)
+    dC = iszero(β) ? Array{eltype(C),3}(undef, size(C, 1), N, size(C, 2)) : _lanes(c)
+    mul!(_flat(dC, 'L'), primal(a), _flat(_lanes(b), 'L'), α, β)
+    mul!(_flat(dC, 'R'), _flat(_lanes(a), 'R'), primal(b), α, true)
+    return dC
 end
 
 @inline function _mul_add!(dX::Adjoint, left, right, alpha)
@@ -212,22 +218,29 @@ end
     beta::Lifted{<:Union{Bool,IEEEFloat,T},N},
 ) where {T,N}
     C, A, B = primal(c), primal(a), primal(b)
-    sC, sA, sB = lane_scratch(c), lane_scratch(a), lane_scratch(b)
     pa, pb = primal(alpha), primal(beta)
-    for k in 1:N
-        dCk = lane_gather!(sC, c, k)
-        dC = B isa AbstractVector && dCk isa AbstractMatrix ? view(dCk, :, 1) : dCk
-        da = pa isa Bool ? zero(T) : tangent(alpha, k)
-        db = pb isa Bool ? zero(T) : tangent(beta, k)
-        mul!(dC, lane_gather!(sA, a, k), B, pa, pb)
-        mul!(dC, A, lane_gather!(sB, b, k), pa, one(T))
-        iszero(da) || mul!(dC, A, B, da, one(T))
-        if !iszero(db)
-            @inbounds @simd for i in eachindex(IndexLinear(), C, dC)
-                dC[i] += db * C[i]
+    if N == 1 || B isa AbstractVector
+        sC, sA, sB = lane_scratch(c), lane_scratch(a), lane_scratch(b)
+        for k in 1:N
+            dCk = lane_gather!(sC, c, k)
+            dC = B isa AbstractVector && dCk isa AbstractMatrix ? view(dCk, :, 1) : dCk
+            da = pa isa Bool ? zero(T) : tangent(alpha, k)
+            db = pb isa Bool ? zero(T) : tangent(beta, k)
+            mul!(dC, lane_gather!(sA, a, k), B, pa, pb)
+            mul!(dC, A, lane_gather!(sB, b, k), pa, one(T))
+            iszero(da) || mul!(dC, A, B, da, one(T))
+            if !iszero(db)
+                @inbounds @simd for i in eachindex(IndexLinear(), C, dC)
+                    dC[i] += db * C[i]
+                end
             end
+            lane_scatter!(sC, c, k)
         end
-        lane_scatter!(sC, c, k)
+    else
+        dC = _mul_lanes(c, a, b, pa, pb)
+        pa isa Bool || _axpy_lanes!(dC, alpha, () -> A * B)
+        pb isa Bool || _axpy_lanes!(dC, beta, () -> C)
+        _scatter_lanes!(c, dC)
     end
     mul!(C, A, B, pa, pb)
     return c
