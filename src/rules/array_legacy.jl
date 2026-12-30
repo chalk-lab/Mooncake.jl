@@ -84,28 +84,25 @@ end
 @zero_derivative MinimalCtx Tuple{Type{<:Array{T,N}},typeof(undef),NTuple{N}} where {T,N}
 
 # Shared vectors cannot be resized: detaching their tangent buffer loses reverse gradients.
-# Julia 1.10 jl_array_t stores isshared in bit 14 after data and length.
 # `lanes` scales `sz` for a partials block, which holds `lanes` entries per element.
 @inline function _check_resizable(a::Vector, da::Vector{T}, sz=nothing, lanes=1) where {T}
     (iszero(Base.elsize(Vector{T})) || (isconcretetype(T) && ismutabletype(T))) &&
         return nothing
-    flags = unsafe_load(Ptr{UInt16}(pointer_from_objref(da) + 2sizeof(Int)))
-    iszero(flags & 0x4000) && return nothing
-    return _check_shared_resizable(a, da, sz, flags, lanes)
+    iszero(_array_flags(da) & _ISSHARED_FLAG) && return nothing
+    return _check_shared_resizable(a, da, sz, lanes)
 end
 
-@noinline function _check_shared_resizable(a, da, sz, da_flags, lanes)
+@noinline function _check_shared_resizable(a, da, sz, lanes)
     if sz !== nothing
         changes_storage = false
         for (x, requested) in ((a, sz), (da, lanes * sz))
             GC.@preserve x begin
                 p = pointer_from_objref(x)
-                flags = x === da ? da_flags : unsafe_load(Ptr{UInt16}(p + 2sizeof(Int)))
                 offset = unsafe_load(Ptr{UInt32}(p + 2sizeof(Int) + 4))
                 capacity = unsafe_load(Ptr{UInt}(p + 3sizeof(Int) + 8))
                 n = max(UInt(requested), UInt(length(x)) + offset)
                 # jl_array_sizehint shrinks owned buffers when over one eighth is released.
-                how = flags & 0x0003
+                how = _array_flags(x) & 0x0003
                 changes_storage |=
                     n > capacity ||
                     (how in (0x0001, 0x0002) && capacity - n > capacity >> 3)

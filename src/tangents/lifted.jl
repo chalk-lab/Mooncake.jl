@@ -516,14 +516,20 @@ end
     @inline _memoryref_at(mem, offset) =
         length(mem) == 0 ? Core.memoryref(mem) : Core.memoryref(mem, offset)
 else
+    # `jl_array_t` holds its flags after `data` and `length`. `reshape` sets `isshared` on
+    # both headers.
+    const _ISSHARED_FLAG = 0x4000
+    @inline function _array_flags(x::Array)
+        return GC.@preserve x unsafe_load(
+            Ptr{UInt16}(pointer_from_objref(x) + 2 * sizeof(Int))
+        )
+    end
     # `reshape` stores its root owner in the header (`how == 3`); `unsafe_wrap` stores none.
     @inline function _storage_id(x::Array)
-        p = pointer_from_objref(x)
-        flags = GC.@preserve x unsafe_load(Ptr{UInt16}(p + _JL_ARRAY_T_FLAGS_OFFSET))
-        flags & 0x3 == 0x3 || return x
+        _array_flags(x) & 0x3 == 0x3 || return x
         offset = 4 * sizeof(Int) + 8 + sizeof(Int) * max(0, ndims(x) - 2)
         return GC.@preserve x unsafe_pointer_to_objref(
-            unsafe_load(Ptr{Ptr{Cvoid}}(p + offset))
+            unsafe_load(Ptr{Ptr{Cvoid}}(pointer_from_objref(x) + offset))
         )
     end
 end
@@ -614,14 +620,9 @@ end
         return _lane_over(p, m)
     end
 else
-    const _JL_ARRAY_T_FLAGS_OFFSET = 2 * sizeof(Int)
-    const _JL_ARRAY_T_FLAGS_ISSHARED = UInt16(0x4000)
     # A shared header keys on its owner, wrapped so the key never equals a header.
     @inline function _structural_key(x::Array)
-        flags = GC.@preserve x unsafe_load(
-            Ptr{UInt16}(pointer_from_objref(x) + _JL_ARRAY_T_FLAGS_OFFSET)
-        )
-        return iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) ? x : (_storage_id(x),)
+        return iszero(_array_flags(x) & _ISSHARED_FLAG) ? x : (_storage_id(x),)
     end
     @inline _header_key(x, key) = x === key ? key : x
     @inline function _new_shared_shell(x::Array{P,D}, ::Type{T}, key) where {P,D,T}
@@ -663,10 +664,7 @@ end
 @inline function _share_block(b::PartialsBlock, dims)
     @static if VERSION < v"1.11-rc4"
         p = getfield(b, :parent)
-        flags = GC.@preserve p unsafe_load(
-            Ptr{UInt16}(pointer_from_objref(p) + _JL_ARRAY_T_FLAGS_OFFSET)
-        )
-        iszero(flags & _JL_ARRAY_T_FLAGS_ISSHARED) && reshape(p, (1, length(p)))
+        iszero(_array_flags(p) & _ISSHARED_FLAG) && reshape(p, (1, length(p)))
     end
     return reshape(b, dims)
 end
@@ -907,24 +905,23 @@ end
 
 # ── Cached seed factories ─────────────────────────────────────────────────────
 
-# Julia 1.10 has no Memory: key on (_storage_id, length) and share the cached block's
-# parent across reshapes. `owned` builds the block, on a cache miss only.
+# Julia 1.10 has no Memory: `key` is (_storage_id(x), length(x)), so reshapes share the
+# cached block's parent. `owned` builds the block, on a cache miss only.
 @static if VERSION < v"1.11-rc4"
     @inline function _cached_array_dual(
-        w::Val{N}, x::Array, d::MaybeCache, owned::F
+        w::Val{N}, x::Array, key, d::MaybeCache, owned::F
     ) where {N,F}
         d isa NoCache && return owned()
-        sk = (_storage_id(x), length(x))
-        if haskey(d, sk)
+        if haskey(d, key)
             # The cached entry may have another shape; share its flat parent, asserted so the
             # constructor dispatches statically.
-            shared = getfield(getfield(d[sk], :partials_block), :parent)::Vector{eltype(x)}
+            shared = getfield(getfield(d[key], :partials_block), :parent)::Vector{eltype(x)}
             return NDualArray{eltype(x),N,ndims(x),typeof(x)}(
                 x, _share_block(Nfwd.PartialsBlock(shared, (N, length(x))), (N, size(x)...))
             )
         end
         v = owned()
-        d[sk] = v
+        d[key] = v
         return v
     end
 end
@@ -1056,7 +1053,8 @@ for (factory, internal) in (
                     _derived_array_dual(w, x, ov)
                 end
             else
-                v = _cached_array_dual(w, x, d, () -> $factory(w, $(rng_vals...), x))
+                key = (_storage_id(x), length(x))
+                v = _cached_array_dual(w, x, key, d, () -> $factory(w, $(rng_vals...), x))
             end
             d[x] = v
             return v
@@ -1752,35 +1750,17 @@ end
     _check_seed!(c, sk, _storage_offset(x), ẋ)
     haskey(c, x) && return c[x]::lifted_type(Val(1), A)
     # Share one owner block, then copy the caller's seed into the array window.
-    lifted = @static if VERSION >= v"1.11-rc4"
-        mem = sk
+    v = @static if VERSION >= v"1.11-rc4"
         # Reserving the owner's block does not mean its full seed has been copied.
-        key = (mem, Val(:lift_storage))
-        haskey(c, key) || (c[key] = Lifted{typeof(mem),1}(mem, zero_dual(Val(1), mem)))
-        memv = tangent(c[key]::Lifted{typeof(mem),1})
-        v = _derived_array_dual(Val(1), x, memv)
-        copyto!(tangent_view(v, 1), ẋ)
-        Lifted{A,1}(x, v)
+        key = (sk, Val(:lift_storage))
+        haskey(c, key) || (c[key] = Lifted{typeof(sk),1}(sk, zero_dual(Val(1), sk)))
+        window = _derived_array_dual(Val(1), x, tangent(c[key]::Lifted{typeof(sk),1}))
+        copyto!(tangent_view(window, 1), ẋ)
+        window
     else
-        # 1.10 has no backing `Memory` to window, so share through a STORAGE key and a block over
-        # the cached block's parent — the same device the 1.10 seed path uses. Keyed separately
-        # from the object key below, which cannot see that `a` and `reshape(a)` are one buffer.
-        if haskey(c, sk)
-            cached = tangent(c[sk]::Lifted)
-            Lifted{A,1}(
-                x,
-                NDualArray{E,1,D,A}(
-                    x, _share_block(getfield(cached, :partials_block), (1, size(x)...))
-                ),
-            )
-        else
-            owned = _lift_internal(NumericStorage(), x, ẋ, nothing)
-            c[sk] = owned
-            owned
-        end
+        _cached_array_dual(Val(1), x, sk, c, () -> NDualArray{E,1,D,A}(x, (ẋ,)))
     end
-    c[x] = lifted
-    return lifted
+    return c[x] = Lifted{A,1}(x, v)
 end
 
 # Seeds lifted into one storage so far, by offset and length in it. A later seed must agree
