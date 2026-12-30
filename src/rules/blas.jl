@@ -307,9 +307,7 @@ Add `s * dA * Y` to every lane of `S`, or `s * Y * dA` for `side == 'R'`, in a s
 product. `dA` is a lane array like `S`; `Y`, a vector or matrix, is common to all lanes.
 """
 function _add_product!(S, side::Char, s, dA, Y)
-    # `mul!` into a matrix takes no vector. Not `reshape`: on Julia 1.10 that leaves the
-    # user's vector unable to grow.
-    M = Y isa AbstractVector ? ReshapedArray(Y, (length(Y), 1), ()) : Y
+    M = first(matrixify(Y, Y)) # `mul!` into a matrix takes no vector
     if side == 'L'
         mul!(matrixify(S, 'R'), matrixify(dA, 'R'), M, s, true)
     else
@@ -468,7 +466,12 @@ matrix, both the primal and tangent are returned unchanged.
 function matrixify(x_dx::CoDual{<:AbstractVecOrMat{<:Union{Float16,BlasFloat}}})
     return matrixify(arrayify(x_dx)...)
 end
-matrixify(x::AbstractVector, dx::AbstractVector) = (reshape(x, :, 1), reshape(dx, :, 1))
+function matrixify(x::AbstractVector, dx::AbstractVector)
+    # Not `reshape` for a `Vector`: on Julia 1.10 that leaves it unable to grow.
+    return map((x, dx)) do z
+        z isa Vector ? ReshapedArray(z, (length(z), 1), ()) : reshape(z, :, 1)
+    end
+end
 matrixify(x::AbstractMatrix, dx::AbstractMatrix) = (x, dx)
 
 function viewify(

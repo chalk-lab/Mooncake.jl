@@ -1019,14 +1019,14 @@ function derived_rule_test_cases(rng_ctor, ::Val{:lapack})
             end
         end...,
 
-        # `b` can still grow after a rule has used it
-        (
-            false,
-            :none,
-            nothing,
+        # A vector can still grow after a rule has used or returned it
+        map((
             x -> (b=[x, 2x]; getrs!('N', [2.0 1; 1 3], [1, 2], b); push!(b, x); sum(b)),
-            1.5,
-        ),
+            x -> (y=[2.0 x; 1 3] \ [x, 2x]; y.*=2; push!(y, x); sum(y)),
+            x -> (a=[x, 2x]; C=mul!(zeros(2, 2), a, [x, 1]'); push!(a, x); sum(C)),
+        )) do f
+            (false, :none, nothing, f, 1.5)
+        end...,
 
         # real logdet
         map([Float64, Float32]) do P

@@ -333,12 +333,10 @@ function rrule!!(
 ) where {P<:BlasRealFloat}
     A, dA = arrayify(A_dA)
     A = _dense(A)
-    B, dB = matrixify(B_dB)
     m, n = size(A)
-    size(B, 1) == m ||
+    size(primal(B_dB), 1) == m ||
         throw(DimensionMismatch("`A` and `B` must have the same number of rows."))
-    X, dX, pb = m == n ? _ldiv_square(A, dA, B, dB) : _ldiv_nonsquare(A, dA, B, dB)
-    return CoDual(_like(primal(B_dB), X), _like(primal(B_dB), dX)), pb
+    return m == n ? _ldiv_square(A, dA, B_dB) : _ldiv_nonsquare(A, dA, B_dB)
 end
 
 # `C .+= α .* (U * V)`. For an `Adjoint` or `Transpose` `C` (real here), this writes
@@ -355,25 +353,30 @@ _dense(x::Transpose) = transpose(_dense(parent(x)))
 _dense(x) = x
 
 # Separate functions, so that each pullback captures concretely typed values: an LU for
-# square `A`, a pivoted QR of the tall one of `A` and `A'` otherwise.
-function _ldiv_square(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
+# square `A`, a pivoted QR of the tall one of `A` and `A'` otherwise. `X` and `dX` view the
+# returned vectors, so the pullback still reads them after a resize has moved their storage.
+function _ldiv_square(A, dA, B_dB::CoDual{<:AbstractVecOrMat{P}}) where {P}
+    B, dB = matrixify(B_dB)
     F = lu!(Matrix{P}(A))
-    X = F \ B
-    dX = zero(X)
+    x = _like(primal(B_dB), F \ B)
+    dx = zero(x)
+    X, dX = matrixify(x, dx)
     function ldiv_square_pb!!(::NoRData)
         B̄ = F' \ dX
         _addmul!(dA, B̄, X', -one(P))
         dB .+= B̄
         return NoRData(), NoRData(), NoRData()
     end
-    return X, dX, ldiv_square_pb!!
+    return CoDual(x, dx), ldiv_square_pb!!
 end
-function _ldiv_nonsquare(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
+function _ldiv_nonsquare(A, dA, B_dB::CoDual{<:AbstractVecOrMat{P}}) where {P}
+    B, dB = matrixify(B_dB)
     m, n = size(A)
     F = _tall_qr(m > n ? A : A')
     Y = m < n ? _gram_ldiv(F, B) : Matrix{P}(undef, 0, 0)
-    X = m > n ? F \ B : _pinv_adj_ldiv(F, B)
-    dX = zero(X)
+    x = _like(primal(B_dB), m > n ? F \ B : _pinv_adj_ldiv(F, B))
+    dx = zero(x)
+    X, dX = matrixify(x, dx)
     function ldiv_nonsquare_pb!!(::NoRData)
         if m > n
             Z = _gram_ldiv(F, dX)
@@ -388,7 +391,7 @@ function _ldiv_nonsquare(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
         dB .+= B̄
         return NoRData(), NoRData(), NoRData()
     end
-    return X, dX, ldiv_nonsquare_pb!!
+    return CoDual(x, dx), ldiv_nonsquare_pb!!
 end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:linear_algebra})
