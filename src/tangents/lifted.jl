@@ -829,13 +829,8 @@ end
 # Structural seeds wrap per-field Vs according to mutability. Sub-function calls stay
 # in the returned expression, with deferred errors for unsupported P.
 
-@inline _zero_dual_zero_field(::Val{N}, x) where {N} = ntuple(_ -> zero_tangent(x), Val(N))
-@inline _uninit_dual_zero_field(::Val{N}, x) where {N} = ntuple(
-    _ -> uninit_tangent(x), Val(N)
-)
-@inline _randn_dual_zero_field(::Val{N}, rng, x) where {N} = ntuple(
-    _ -> randn_tangent(rng, x), Val(N)
-)
+# One fresh tangent per lane. Generated functions cannot contain the closure.
+@inline _lane_tangents(f::F, ::Val{N}, xs...) where {F,N} = ntuple(_ -> f(xs...), Val(N))
 
 # A possibly-uninit field's seed is a `PossiblyUninitTangent` guarded by `isdefined`.
 function _seed_field_expr(N, P, i, callexpr)
@@ -852,10 +847,10 @@ function _seed_field_expr(N, P, i, callexpr)
 end
 
 # Coerce into the declared backing NamedTuple, so `typeof(seed) === dual_type(Val(N), P)`.
-for (f, internal, helper) in (
-    (:zero_dual, :_zero_dual_internal, :_zero_dual_zero_field),
-    (:uninit_dual, :_uninit_dual_internal, :_uninit_dual_zero_field),
-    (:randn_dual, :_randn_dual_internal, :_randn_dual_zero_field),
+for (f, internal, seed) in (
+    (:zero_dual, :_zero_dual_internal, :zero_tangent),
+    (:uninit_dual, :_uninit_dual_internal, :uninit_tangent),
+    (:randn_dual, :_randn_dual_internal, :randn_tangent),
 )
     rng_args = f === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = f === :randn_dual ? (:rng,) : ()
@@ -881,7 +876,9 @@ for (f, internal, helper) in (
                 V = dual_type(Val($N), typeof(x))
                 V === NoDual && return NoDual()
                 V === NTuple{$N,tangent_type(typeof(x))} || return $custom
-                $($(QuoteNode(helper)))(Val($N), $($(QuoteNode(rng_vals))...), x)
+                _lane_tangents(
+                    $($(QuoteNode(seed))), Val($N), $($(QuoteNode(rng_vals))...), x
+                )
             end
         end
         seeds = map(1:fieldcount(P)) do i
