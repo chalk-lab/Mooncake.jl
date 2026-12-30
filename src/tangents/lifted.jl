@@ -393,11 +393,6 @@ end
     )
 end
 
-# Metatype kinds are concrete, but their runtime slots are `Lifted{Type{X}}`, which a bounded
-# slot cannot hold.
-@inline _is_metatype_kind(@nospecialize(T)) =
-    T === DataType || T === UnionAll || T === Union || T === Core.TypeofBottom
-
 # A widened `dual_type` is an upper bound, and `Lifted` is invariant in `V`, so the slot must
 # leave `V` free rather than claim `Lifted{P,N,Any}`.
 @inline function _concrete_lifted_type(::Val{N}, ::Type{P}) where {N,P}
@@ -448,11 +443,12 @@ Any other `P` except `Union{}` gives a `UnionAll` that leaves the unknown parame
     P isa Union &&
         _all_nodual_union_members(P) &&
         return Union{lifted_type(Val(N), P.a),lifted_type(Val(N), P.b)}
-    return if isconcretetype(P) && !_is_metatype_kind(P)
-        _concrete_lifted_type(Val(N), P)
-    elseif P <: Type
-        # A bounded slot trips an OpaqueClosure return assertion on the sharpened `Lifted{Type{X}}`.
+    return if P <: Type
+        # Must come first: `DataType` is concrete, but its run-time slots are
+        # `Lifted{Type{X}}`, which trip an OpaqueClosure return assertion on a bounded slot.
         Lifted{T,N,V} where {T,V}
+    elseif isconcretetype(P)
+        _concrete_lifted_type(Val(N), P)
     else
         (Lifted{T,N,V} where {T<:P,V})
     end
@@ -1616,8 +1612,7 @@ return the slot in `cache` for an `x` seen before.
 `cache` is an `IdDict`, or `nothing` when the whole V being built is isbits, or one array of
 isbits values; a type with an isbits V receives either.
 """
-_lift_internal(x, ẋ, cache) = _throw_no_lift_internal(x, ẋ, cache)
-@noinline function _throw_no_lift_internal(::P, ::T, cache) where {P,T}
+@noinline function _lift_internal(::P, ::T, cache) where {P,T}
     msg = if T <: tangent_type(P)
         "`$P` has the reverse tangent `$T`, so it needs a `_lift_internal(x, ẋ, " *
         "cache::$(typeof(cache)))` method to seed a slot."
@@ -1640,10 +1635,7 @@ end
 @inline _lift_internal(x::T, ẋ::T, _) where {T<:IEEEFloat} = Lifted{T,1}(
     x, NDual{T,1}(x, (ẋ,))
 )
-function _lift_internal(x::FloatOrComplex, ẋ::FloatOrComplex, _)
-    _throw_tangent_leaf_type_error(x, ẋ)
-end
-@noinline function _throw_tangent_leaf_type_error(x, ẋ)
+@noinline function _lift_internal(x::FloatOrComplex, ẋ::FloatOrComplex, _)
     throw(
         ArgumentError(
             "Tangent leaf type $(typeof(ẋ)) must match primal leaf type $(typeof(x))"

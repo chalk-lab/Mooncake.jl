@@ -362,7 +362,7 @@ function lsetfield_frule(
         nm = name isa Int ? fieldname(P, name) : name
         NT = fieldtype(V, :fields)
         F = fieldtype(NT, nm)
-        v_i = _coerce_backing_field(F, tangent(x))
+        v_i = F <: PossiblyUninitTangent ? F(tangent(x)) : tangent(x)
         # Fence before reading `fields`: a delay between that read and the store below makes
         # losing another thread's store to another field likelier. Numbers need no fence.
         isbitstype(F) || _fence_inline_store(NT)
@@ -374,8 +374,6 @@ function lsetfield_frule(
     end
     return x
 end
-@inline _coerce_backing_field(::Type{F}, v) where {F<:PossiblyUninitTangent} = F(v)
-@inline _coerce_backing_field(::Type, v) = v
 
 function lsetfield_rrule(
     value::CoDual{P,F}, ::CoDual{Val{name}}, x::CoDual
