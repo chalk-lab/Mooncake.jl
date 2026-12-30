@@ -358,8 +358,6 @@ function __exclude_unsupported_output_internal!(y::T, address_set::Set{UInt}) wh
     return nothing
 end
 
-const _BuiltinArrays = @static VERSION >= v"1.11" ? Union{Array,Memory} : Array
-
 """
     _copy_to_output!!(dst::T, src::T)
 

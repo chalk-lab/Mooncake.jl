@@ -461,11 +461,7 @@ end
 
 # ── `Array` and `Memory` storage ──────────────────────────────────────────────
 
-const _STRUCTURAL_CONTAINERS = @static if VERSION >= v"1.11-rc4"
-    (Array, Memory)
-else
-    (Array,)
-end
+const _BuiltinArrays = @static VERSION >= v"1.11-rc4" ? Union{Array,Memory} : Array
 const _SEEDED_CONTAINERS = @static if VERSION >= v"1.11-rc4"
     (Array, Base.RefValue, Memory, MemoryRef)
 else
@@ -788,16 +784,14 @@ for factory in (:zero_dual, :uninit_dual, :randn_dual)
             return $storage_factory(_storage_kind(T), w, $(rng_vals...), x)
         end
     end
-    for C in _STRUCTURAL_CONTAINERS
-        @eval @inline function $storage_factory(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C{T}
-        ) where {N,T}
-            v = _structural_dual_shell(x, dual_type(w, T))
-            @inbounds for i in eachindex(x)
-                isassigned(x, i) && (v[i] = $factory(w, $(rng_vals...), x[i]))
-            end
-            return v
+    @eval @inline function $storage_factory(
+        ::StructuralStorage, w::Val, $(rng_args...), x::_BuiltinArrays
+    )
+        v = _structural_dual_shell(x, dual_type(w, eltype(x)))
+        @inbounds for i in eachindex(x)
+            isassigned(x, i) && (v[i] = $factory(w, $(rng_vals...), x[i]))
         end
+        return v
     end
     # `dual_type` collapses a non-differentiable tuple, the empty one included, to `NoDual`.
     @eval @inline function $factory(w::Val{N}, $(rng_args...), x::Tuple) where {N}
@@ -989,7 +983,7 @@ for (factory, internal) in (
     rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_dual ? (:rng,) : ()
     for C in _SEEDED_CONTAINERS
-        visit = if factory === :zero_dual && C in _STRUCTURAL_CONTAINERS
+        visit = if factory === :zero_dual && C <: _BuiltinArrays
             :(_visit_storage(x, d))
         end
         @eval @inline function $internal(
@@ -1049,11 +1043,7 @@ for (factory, internal) in (
         # Assert cache hits to the concrete V or IdDict{Any,Any} poisons inference.
         # Numeric elements cannot cycle, but headers over one storage share its owner's block.
         function $internal(
-            ::NumericStorage,
-            w::Val{N},
-            $(rng_args...),
-            x::Union{_STRUCTURAL_CONTAINERS...},
-            d::MaybeCache,
+            ::NumericStorage, w::Val{N}, $(rng_args...), x::_BuiltinArrays, d::MaybeCache
         ) where {N}
             haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
             @static if VERSION >= v"1.11-rc4"
@@ -1103,31 +1093,29 @@ for (factory, internal) in (
     # Register before filling: nested containers may alias or cycle. Thread the same
     # cache through children, unlike the deliberately cache-free factories, `Memory`
     # included: a `Dict`'s `vals` can hold one array in two elements.
-    for C in _STRUCTURAL_CONTAINERS
-        @eval @inline function $internal(
-            ::StructuralStorage, w::Val{N}, $(rng_args...), x::$C, d::MaybeCache
-        ) where {N}
-            V = dual_type(Val(N), typeof(x))
-            key = _structural_key(x)
-            key, first = _extent_key(x, key, d)
-            if first !== nothing
-                # A seed has no primal field, so register each header explicitly. Distinct
-                # headers over one window get distinct V wrappers over the shared partials.
-                hkey = _header_key(x, key)
-                haskey(d, hkey) && return d[hkey]::V
-                shell = _shared_shell(x, first, eltype(V))::V
-                d[hkey] = shell
-            else
-                shell = _new_shared_shell(x, eltype(V), key)::V
-                d[key] = shell
-                hkey = _header_key(x, key)
-                hkey === key || (d[hkey] = shell)
-            end
-            @inbounds for i in eachindex(x)
-                isassigned(x, i) && (shell[i] = $internal(w, $(rng_vals...), x[i], d))
-            end
-            return shell
+    @eval @inline function $internal(
+        ::StructuralStorage, w::Val{N}, $(rng_args...), x::_BuiltinArrays, d::MaybeCache
+    ) where {N}
+        V = dual_type(Val(N), typeof(x))
+        key = _structural_key(x)
+        key, first = _extent_key(x, key, d)
+        if first !== nothing
+            # A seed has no primal field, so register each header explicitly. Distinct
+            # headers over one window get distinct V wrappers over the shared partials.
+            hkey = _header_key(x, key)
+            haskey(d, hkey) && return d[hkey]::V
+            shell = _shared_shell(x, first, eltype(V))::V
+            d[hkey] = shell
+        else
+            shell = _new_shared_shell(x, eltype(V), key)::V
+            d[key] = shell
+            hkey = _header_key(x, key)
+            hkey === key || (d[hkey] = shell)
         end
+        @inbounds for i in eachindex(x)
+            isassigned(x, i) && (shell[i] = $internal(w, $(rng_vals...), x[i], d))
+        end
+        return shell
     end
     @static if VERSION >= v"1.11-rc4"
         # With a cache, MemoryRef must share the backing Memory's partials. Leaf elements
@@ -1425,7 +1413,7 @@ function _tangent_internal(
     x::Lifted{P,N,V}, lane::Integer, cache::IdDict
 ) where {P,N,V<:AbstractArray}
     p = primal(x)
-    if p isa Union{_STRUCTURAL_CONTAINERS...}
+    if p isa _BuiltinArrays
         # Share storage between headers, as the lift and seed caches do.
         key = _structural_key(p)
         key, first = _extent_key(p, key, cache)
@@ -1531,7 +1519,7 @@ end
 end
 @inline _same_storage(p, v) = true
 @inline _same_storage(p, v::_ArrayV) = getfield(v, :primal) === p
-@inline _same_storage(p, v::Union{_STRUCTURAL_CONTAINERS...}) = length(v) >= length(p)
+@inline _same_storage(p, v::_BuiltinArrays) = length(v) >= length(p)
 # Rules such as `sum` of a view use the arrays of an immutable struct without reading them.
 @inline @generated function _same_storage(p, v::ImmutableDual{F}) where {F}
     inds = filter(i -> fieldtype(F, i) <: Union{ImmutableDual,_ArrayV}, 1:fieldcount(F))
@@ -1852,37 +1840,35 @@ _seed_eq(a, b, _) = a === b || isequal(a, b) || a == b
 
 # Register before filling, as `zero_tangent_internal(::Array)` does, so cycles terminate and
 # repeated children share one V.
-for C in _STRUCTURAL_CONTAINERS
-    @eval @inline function _lift_internal(
-        ::StructuralStorage, x::$C, ẋ::$C, c::Union{Nothing,IdDict}
-    )
-        V = dual_type(Val(1), typeof(x))
-        if c === nothing
-            v = _structural_dual_shell(x, eltype(V))::V
-            lifted = Lifted{typeof(x),1,V}(x, v)
-            eltype(V) === NoDual && ẋ isa $C{NoTangent} && return lifted
+@inline function _lift_internal(
+    ::StructuralStorage, x::_BuiltinArrays, ẋ::_BuiltinArrays, c::Union{Nothing,IdDict}
+)
+    V = dual_type(Val(1), typeof(x))
+    if c === nothing
+        v = _structural_dual_shell(x, eltype(V))::V
+        lifted = Lifted{typeof(x),1,V}(x, v)
+        eltype(V) === NoDual && eltype(ẋ) === NoTangent && return lifted
+    else
+        key = _structural_key(x)
+        _check_seed!(c, key, _storage_offset(x), ẋ)
+        key, first = _extent_key(x, key, c)
+        if first === nothing
+            hkey = key
+            v = _new_shared_shell(x, eltype(V), key)::V
         else
-            key = _structural_key(x)
-            _check_seed!(c, key, _storage_offset(x), ẋ)
-            key, first = _extent_key(x, key, c)
-            if first === nothing
-                hkey = key
-                v = _new_shared_shell(x, eltype(V), key)::V
-            else
-                first = first::Lifted
-                primal(first) === x && return first::Lifted{typeof(x),1,V}
-                hkey = _header_key(x, key)
-                haskey(c, hkey) && return c[hkey]::Lifted{typeof(x),1,V}
-                v = _shared_shell(x, tangent(first), eltype(V))::V
-            end
-            lifted = Lifted{typeof(x),1,V}(x, v)
-            c[hkey] = lifted
+            first = first::Lifted
+            primal(first) === x && return first::Lifted{typeof(x),1,V}
+            hkey = _header_key(x, key)
+            haskey(c, hkey) && return c[hkey]::Lifted{typeof(x),1,V}
+            v = _shared_shell(x, tangent(first), eltype(V))::V
         end
-        @inbounds for i in eachindex(x)
-            isassigned(x, i) && (v[i] = tangent(_lift_internal(x[i], ẋ[i], c)))
-        end
-        return lifted
+        lifted = Lifted{typeof(x),1,V}(x, v)
+        c[hkey] = lifted
     end
+    @inbounds for i in eachindex(x)
+        isassigned(x, i) && (v[i] = tangent(_lift_internal(x[i], ẋ[i], c)))
+    end
+    return lifted
 end
 @inline function _lift_internal(x::Tuple, ẋ::Tuple, c)
     field_Vs = map((xi, vi) -> tangent(_lift_internal(xi, vi, c)), x, ẋ)
@@ -2058,9 +2044,7 @@ function _basis_lifted_internal!!(
 end
 # Element-wise V (an `Array` or `Memory` of inner duals, e.g. an abstract-element array):
 # rebuild each element in place.
-function _basis_lifted_internal!!(
-    v::Union{_STRUCTURAL_CONTAINERS...}, slots::NTuple, cursor, dict
-)
+function _basis_lifted_internal!!(v::_BuiltinArrays, slots::NTuple, cursor, dict)
     haskey(dict, v) && return v
     dict[v] = v
     @inbounds for i in eachindex(v)
