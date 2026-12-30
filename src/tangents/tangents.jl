@@ -1528,6 +1528,7 @@ end
 
 """
     tangent_to_friendly!!(dest, primal, tangent, c::MaybeCache)
+    tangent_to_friendly!!(dests, primals::Tuple, tangents::Tuple)
     tangent_to_friendly!!(primal, tangent)
 
 Translate a Mooncake tangent to a user-facing gradient.
@@ -1535,6 +1536,9 @@ Translate a Mooncake tangent to a user-facing gradient.
 The 4-argument form dispatches on the [`FriendlyTangentCache`](@ref) mode stored in `dest`
 (or recurses into a `NamedTuple` / `AbstractArray` dest tree).  `c` is an `IdDict` or
 `NoCache` used to handle aliased mutable buffers across a single call.
+
+The 3-argument form creates a fresh `c` for the arguments of one call. It returns `tangents`
+unchanged if `dests` is `nothing`, as in a cache prepared without friendly tangents.
 
 The 2-argument form is a convenience wrapper: it calls [`friendly_tangent_cache`](@ref) to
 build `dest` and creates a fresh cache `c`, then delegates to the 4-argument form.
@@ -1741,6 +1745,12 @@ end
     dest::AbstractArray, primal::AbstractArray, tangent::AbstractArray, c::MaybeCache
 )
     return map((d, p, t) -> tangent_to_friendly!!(d, p, t, c), dest, primal, tangent)
+end
+
+@inline function tangent_to_friendly!!(dests, primals::Tuple, tangents::Tuple)
+    isnothing(dests) && return tangents
+    c = isbitstype(typeof(primals)) ? NoCache() : IdDict{Any,Any}()
+    return tangent_to_friendly!!(dests, primals, tangents, c)
 end
 
 # 2-arg convenience: builds dest + cache from the primal, then delegates.
