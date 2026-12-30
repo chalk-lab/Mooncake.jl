@@ -1550,6 +1550,13 @@ end
     return zero_lifted(w, p)
 end
 
+# Must precede storing a `T` other threads may read: Julia releases a boxed pointer, but not
+# pointers inside an inline struct, so aarch64 readers could see an unwritten object.
+@inline function _fence_inline_store(::Type{T}) where {T}
+    (isbitstype(T) || !Base.allocatedinline(T)) && return nothing
+    return Base.llvmcall("fence release\nret void", Cvoid, Tuple{})
+end
+
 # ── `lift` ────────────────────────────────────────────────────────────────────
 
 # Array and dict lifts index the seed by the primal's indices or keys; check it on entry.

@@ -351,26 +351,31 @@ end
     return lsetfield_rrule(value, name, x)
 end
 
+# Storing one field rewrites the tangents of all fields. Threads that store different fields
+# of one struct must therefore hold a `ReentrantLock`, or one thread's derivative is lost.
 function lsetfield_frule(
     value::Lifted{P,N,V}, ::Lifted{Val{name}}, x::Lifted
 ) where {P,N,V,name}
     setfield!(primal(value), name, primal(x))
     if V <: MutableDual
+        tv = tangent(value)
         nm = name isa Int ? fieldname(P, name) : name
-        _setfield_tangent!(tangent(value), nm, tangent(x))
+        NT = fieldtype(V, :fields)
+        F = fieldtype(NT, nm)
+        v_i = _coerce_backing_field(F, tangent(x))
+        # Fence before reading `fields`: a delay between that read and the store below makes
+        # losing another thread's store to another field likelier. Numbers need no fence.
+        isbitstype(F) || _fence_inline_store(NT)
+        # `merge` narrows abstract fields; convert back to the stored NamedTuple type.
+        fields = convert(NT, merge(getfield(tv, :fields), NamedTuple{(nm,)}((v_i,))))
+        # That conversion can box a value for an abstract field, after the first fence.
+        isconcretetype(F) || _fence_inline_store(NT)
+        setfield!(tv, :fields, fields)
     end
     return x
 end
 @inline _coerce_backing_field(::Type{F}, v) where {F<:PossiblyUninitTangent} = F(v)
 @inline _coerce_backing_field(::Type, v) = v
-@inline function _setfield_tangent!(tv::MutableDual, nm, vx)
-    nt = getfield(tv, :fields)
-    v_i = _coerce_backing_field(fieldtype(typeof(nt), nm), vx)
-    # setfield! does not convert, and NamedTuple is invariant: merge narrows
-    # abstract fields, so convert back to the stored NamedTuple type.
-    setfield!(tv, :fields, convert(typeof(nt), merge(nt, NamedTuple{(nm,)}((v_i,)))))
-    return nothing
-end
 
 function lsetfield_rrule(
     value::CoDual{P,F}, ::CoDual{Val{name}}, x::CoDual

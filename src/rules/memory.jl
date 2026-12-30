@@ -306,6 +306,7 @@ function frule!!(
     src::Lifted{MemoryRef{P},<:Any,<:MemoryRef},
     n::Lifted{Int},
 ) where {P}
+    _fence_inline_store(eltype(tangent(dest)))
     unsafe_copyto!(primal(dest), primal(src), primal(n))
     unsafe_copyto!(tangent(dest), tangent(src), primal(n))
     return dest
@@ -634,6 +635,7 @@ end
     ::Lifted{Val{ordering}},
     ::Lifted{Val{boundscheck}},
 ) where {Nw,ordering,boundscheck}
+    _fence_inline_store(eltype(tangent(x)))
     memoryrefset!(primal(x), primal(value), ordering, boundscheck)
     memoryrefset!(tangent(x), tangent(value), ordering, boundscheck)
     return value

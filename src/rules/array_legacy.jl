@@ -432,6 +432,7 @@ function frule!!(
     n::Lifted,
 ) where {N}
     _n = primal(n)
+    _fence_inline_store(eltype(tangent(dest)))
     Base.unsafe_copyto!(primal(dest), primal(doffs), primal(src), primal(soffs), _n)
     copyto!(tangent(dest), primal(doffs), tangent(src), primal(soffs), _n)
     return dest
@@ -549,6 +550,7 @@ function frule!!(
     inds::Vararg{Lifted{Int,Nw},M},
 ) where {Nw,M}
     _inds = tuple_map(primal, inds)
+    _fence_inline_store(eltype(tangent(A)))
     Core.arrayset(primal(inbounds), primal(A), primal(v), _inds...)
     # An `NDualArray` writes the lanes of `v` into its partials block.
     tangent(A)[_inds...] = tangent(v)

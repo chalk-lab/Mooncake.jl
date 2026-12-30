@@ -1823,7 +1823,7 @@ end
         ArgumentError(
             "A value no longer matches its forward derivative storage: it was replaced " *
             "or resized by a call without a derivative (e.g. in a `sprint` callback), " *
-            "while threads wrote to one struct, or after the rule was built (e.g. a " *
+            "while threads wrote to one object, or after the rule was built (e.g. a " *
             "global). After changing a global, prepare the cache with " *
             "`config=Mooncake.Config(empty_cache=true)`, or call " *
             "`Mooncake.empty_mooncake_caches!()` before building a rule directly.",
