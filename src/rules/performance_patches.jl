@@ -76,7 +76,11 @@ function frule!!(
 ) where {P<:BlasRealFloat,N}
     pA, pB = primal(A), primal(B)
     C = uninit_lifted(Val(N), pA * pB)
-    N == 1 || return _scatter_lanes!(C, _mul_lanes(C, A, B, true, false))
+    if N > 1
+        dC = Array{P,3}(undef, size(pA, 1), N, size(pB, 2))
+        mul!(matrixify(dC, 'L'), pA, matrixify(laneify(B), 'L'))
+        return unlaneify!(C, _add_product!(dC, 'L', true, laneify(A), pB))
+    end
     dA, dB = tangent_view(A, 1), tangent_view(B, 1)
     dC = tangent_view(C, 1)
     mul!(dC, dA, pB)
@@ -138,15 +142,6 @@ end
 # Finite zero products must retain their derivatives in forward-over-reverse AD.
 @inline function _mul_guarded_scale(d, x)
     return iszero(d) && !isfinite(x) ? zero(d*x) : d*x
-end
-
-# Lanes of `α (dA B + A dB) + β dC` for matrix `B`, one `mul!` per factor for all lanes.
-function _mul_lanes(c::Lifted{<:Any,N}, a::Lifted, b::Lifted, α, β) where {N}
-    C = primal(c)
-    dC = iszero(β) ? Array{eltype(C),3}(undef, size(C, 1), N, size(C, 2)) : _lanes(c)
-    mul!(_flat(dC, 'L'), primal(a), _flat(_lanes(b), 'L'), α, β)
-    mul!(_flat(dC, 'R'), _flat(_lanes(a), 'R'), primal(b), α, true)
-    return dC
 end
 
 @inline function _mul_add!(dX::Adjoint, left, right, alpha)
@@ -237,10 +232,12 @@ end
             lane_scatter!(sC, c, k)
         end
     else
-        dC = _mul_lanes(c, a, b, pa, pb)
-        pa isa Bool || _axpy_lanes!(dC, alpha, () -> A * B)
-        pb isa Bool || _axpy_lanes!(dC, beta, () -> C)
-        _scatter_lanes!(c, dC)
+        dC = iszero(pb) ? Array{T,3}(undef, size(C, 1), N, size(C, 2)) : laneify(c)
+        mul!(matrixify(dC, 'L'), A, matrixify(laneify(b), 'L'), pa, pb)
+        _add_product!(dC, 'L', pa, laneify(a), B)
+        pa isa Bool || _add_multiples!(dC, alpha, () -> A * B)
+        pb isa Bool || _add_multiples!(dC, beta, () -> C)
+        unlaneify!(c, dC)
     end
     mul!(C, A, B, pa, pb)
     return c

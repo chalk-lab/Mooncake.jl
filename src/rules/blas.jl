@@ -67,8 +67,8 @@ tangent in-place must account for whether the wrapper supports `setindex!`; if i
 For a forward slot `x::Lifted`, `arrayify(x)` returns the primal and the `N`-tuple of its
 lanes, each as `tangent_view(x, k)` gives it.
 
-`matrixify` and `viewify` are thin wrappers built on top of `arrayify` and share the same
-convention.
+`matrixify(x_dx)` and `viewify` are thin wrappers built on top of `arrayify` and share the
+same convention.
 """
 function arrayify(
     x::CoDual{A}
@@ -247,9 +247,16 @@ end
 _leaf(x::DenseArray) = x
 _leaf(x) = parent(x) === x ? arrayify(x, NoTangent()) : _leaf(parent(x))
 
-# Dense `(rows, N, cols)` scratch with `f!(op(lane k))` at `S[:, k, :]`: one call applies a
-# factor to all lanes, on `_flat(S, 'L')` from the left or `_flat(S, 'R')` from the right.
-function _lanes(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
+"""
+    laneify(x::Lifted, t='N')
+    laneify(f!, x::Lifted, t='N')
+
+Copy the derivative lanes of `x` into one dense `(rows, N, cols)` array, with lane `k` at
+`[:, k, :]`, so that one BLAS call can act on all of them. `t` transposes (`'T'`) or
+adjoints (`'C'`) each lane; `f!` then modifies each copy. See also [`unlaneify!`](@ref).
+"""
+laneify(x::Lifted, t::Char='N') = laneify(identity, x, t)
+function laneify(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
     p = primal(x)
     r, c = t == 'N' ? (size(p, 1), size(p, 2)) : (size(p, 2), size(p, 1))
     S = Array{T,3}(undef, r, N, c)
@@ -266,49 +273,90 @@ function _lanes(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
     end
     return S
 end
-_lanes(x::Lifted, t::Char='N') = _lanes(identity, x, t)
-# Not `reshape(S, r, :)`: with `r == 0`, `:` resolves to 0 rather than `N * c`.
-function _flat(S, side::Char)
-    r, N, c = size(S)
-    return side == 'L' ? reshape(S, r, N * c) : reshape(S, r * N, c)
-end
-function _scatter_lanes!(x::Lifted{<:AbstractArray,N}, S) where {N}
+
+"""
+    unlaneify!(x::Lifted, S)
+
+Copy the lanes in `S`, laid out as by [`laneify`](@ref), back into the derivative of `x`.
+Return `x`.
+"""
+function unlaneify!(x::Lifted{<:AbstractArray,N}, S) where {N}
     for k in 1:N
         copyto!(tangent_view(x, k), view(S,:,k,:))
     end
     return x
 end
-# `S[:, k, :] += dc * g()` for each lane `dc` of the scalar `c`; `g` runs at most once.
-function _axpy_lanes!(S, c::Lifted{<:Any,N}, g) where {N}
-    dcs = ntuple(k -> tangent(c, k), Val(N))
-    all(iszero, dcs) && return S
-    X = g()
-    for k in 1:N
-        iszero(dcs[k]) || (view(S,:,k,:) .+= dcs[k] .* X)
+
+"""
+    matrixify(S, side)
+
+View the lane array `S` as one matrix, without copying, so that one call applies a factor
+common to all lanes: from the left for `side == 'L'`, from the right for `'R'`. Unlike the
+methods for a primal and its tangent, this returns one matrix.
+"""
+function matrixify(S::Array{<:Any,3}, side::Char)
+    # Not `reshape(S, r, :)`: with `r == 0`, `:` resolves to 0 rather than `N * c`.
+    r, N, c = size(S)
+    return side == 'L' ? reshape(S, r, N * c) : reshape(S, r * N, c)
+end
+
+"""
+    _add_product!(S, side, s, dA, Y)
+
+Add `s * dA * Y` to every lane of `S`, or `s * Y * dA` for `side == 'R'`, in a single matrix
+product. `dA` is a lane array like `S`; `Y`, a vector or matrix, is common to all lanes.
+"""
+function _add_product!(S, side::Char, s, dA, Y)
+    # `mul!` into a matrix takes no vector. Not `reshape`: on Julia 1.10 that leaves the
+    # user's vector unable to grow.
+    M = Y isa AbstractVector ? ReshapedArray(Y, (length(Y), 1), ()) : Y
+    if side == 'L'
+        mul!(matrixify(S, 'R'), matrixify(dA, 'R'), M, s, true)
+    else
+        mul!(matrixify(S, 'L'), M, matrixify(dA, 'L'), s, true)
     end
     return S
 end
-# In each lane, `S += s * D * op(Y)`, or `S += s * op(Y) * D` for side `'R'`.
-function _lanemul!(side::Char, s, D, Y, S, tY::Char='N')
-    o = one(eltype(S))
-    side == 'L' && return BLAS.gemm!('N', tY, s, _flat(D, 'R'), Y, o, _flat(S, 'R'))
-    return BLAS.gemm!(tY, 'N', s, Y, _flat(D, 'L'), o, _flat(S, 'L'))
-end
 
-# As `_lanemul!` for the triangle of each lane of `dA`, strict if `diag == 'U'`. A dense
-# product, or `trmm!` on a vector, would multiply structural zeros by an infinite `Y`.
-function _trimul!(side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y, S)
+"""
+    _add_triangular_product!(S, side, uplo, t, diag, s, dA::Lifted, Y)
+
+Add `s * op(dA) * Y` to every lane of `S`, or `s * Y * op(dA)` for `side == 'R'`, one lane
+at a time. `uplo`, `t` and `diag` describe `dA` as in `BLAS.trmm!`, except that a unit
+diagonal contributes nothing.
+"""
+function _add_triangular_product!(
+    S, side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y
+)
     D, W = lane_scratch(dA), similar(Y)
     for k in axes(S, 2)
         dAk = lane_gather!(D, dA, k)
         W .= s .* Y
         if Y isa AbstractVector
+            # `trmm!` can multiply zeros outside the triangle by an infinite `Y`.
             BLAS.trmv!(uplo, t, diag, dAk, W)
         else
             BLAS.trmm!(side, uplo, t, diag, one(eltype(W)), dAk, W)
         end
         diag == 'U' && (W .-= s .* Y)
         view(S,:,k,:) .+= W
+    end
+    return S
+end
+
+"""
+    _add_multiples!(S, c::Lifted, g)
+
+Add a different multiple of the matrix `g()` to each lane of `S`: `dc * g()`, where `dc` is
+that lane's derivative of the scalar `c`. `g()` is computed once, or not at all if every
+`dc` is zero.
+"""
+function _add_multiples!(S, c::Lifted{<:Any,N}, g) where {N}
+    dcs = ntuple(k -> tangent(c, k), Val(N))
+    all(iszero, dcs) && return S
+    X = g()
+    for k in 1:N
+        iszero(dcs[k]) || (view(S,:,k,:) .+= dcs[k] .* X)
     end
     return S
 end
@@ -1368,12 +1416,16 @@ end
             end
         end
     else
-        dC = _lanes(C_dC)
-        BLAS.gemm!(tA, 'N', α, A, _flat(_lanes(B_dB, tB), 'L'), β, _flat(dC, 'L'))
-        _lanemul!('L', α, _lanes(A_dA, tA), B, dC, tB)
-        _axpy_lanes!(dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C)))
-        _axpy_lanes!(dC, beta, () -> C)
-        _scatter_lanes!(C_dC, dC)
+        dC = laneify(C_dC)
+        BLAS.gemm!(tA, 'N', α, A, matrixify(laneify(B_dB, tB), 'L'), β, matrixify(dC, 'L'))
+        BLAS.gemm!(
+            'N', tB, α, matrixify(laneify(A_dA, tA), 'R'), B, one(T), matrixify(dC, 'R')
+        )
+        _add_multiples!(
+            dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C))
+        )
+        _add_multiples!(dC, beta, () -> C)
+        unlaneify!(C_dC, dC)
     end
 
     # Primal
@@ -1523,20 +1575,20 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
                 end
             end
         else
-            dC = _lanes(C_dC)
-            BLAS.$fname(s, ul, α, A, _flat(_lanes(B_dB), s), β, _flat(dC, s))
+            dC = laneify(C_dC)
+            BLAS.$fname(s, ul, α, A, matrixify(laneify(B_dB), s), β, matrixify(dC, s))
             if !iszero(α)
-                dA = _lanes(A_dA) do S
+                dA = laneify(A_dA) do S
                     LinearAlgebra.copytri!(S, ul, $isherm)
                     $(isherm ? :(real_diag!(S)) : nothing)
                 end
-                _lanemul!(s, α, dA, B, dC)
+                _add_product!(dC, s, α, dA, B)
             end
-            _axpy_lanes!(
+            _add_multiples!(
                 dC, alpha, () -> BLAS.$fname(s, ul, one(T), A, B, zero(T), similar(C))
             )
-            _axpy_lanes!(dC, beta, () -> C)
-            _scatter_lanes!(C_dC, dC)
+            _add_multiples!(dC, beta, () -> C)
+            unlaneify!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1672,17 +1724,17 @@ for (fname, elty, relty) in (
         else
             # On the `uplo` triangle, dC = G + Gᴴ + β dC + dβ C + dα X with
             # G = α op(dA) op(A)ᴴ, X = op(A) op(A)ᴴ (ᵀ for syrk).
-            dC = _lanes(C_dC)
+            dC = laneify(C_dC)
             G = similar(dC)
             tA = t == 'N' ? $(isherm ? 'C' : 'T') : 'N'
             BLAS.gemm!(
                 'N',
                 tA,
                 $elty(α),
-                _flat(_lanes(A_dA, t), 'R'),
+                matrixify(laneify(A_dA, t), 'R'),
                 A,
                 zero($elty),
-                _flat(G, 'R'),
+                matrixify(G, 'R'),
             )
             iszero(α) && fill!(G, zero($elty))
             X, n = similar(C), size(C, 1)
@@ -1696,7 +1748,7 @@ for (fname, elty, relty) in (
                 iszero(dβ) || (v += dβ * C[i, j])
                 dC[i, k, j] = $(isherm ? :(i == j ? real(v) : v) : :v)
             end
-            _scatter_lanes!(C_dC, dC)
+            unlaneify!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1790,16 +1842,16 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # For side 'L', dB := op(A) (α dB + dα B) + α op(dA) B.
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
-    _axpy_lanes!(dB, α_dα, () -> B)
-    BLAS.trmm!(side, uplo, ta, diag, one(P), A, _flat(dB, side))
-    iszero(α) || _trimul!(side, uplo, ta, diag, α, A_dA, B, dB)
+    _add_multiples!(dB, α_dα, () -> B)
+    BLAS.trmm!(side, uplo, ta, diag, one(P), A, matrixify(dB, side))
+    iszero(α) || _add_triangular_product!(dB, side, uplo, ta, diag, α, A_dA, B)
     for k in 1:N
         # As with a zero scale in BLAS, a non-finite `A` does not reach these lanes.
         iszero(α) && iszero(tangent(α_dα, k)) && fill!(view(dB,:,k,:), zero(P))
     end
-    _scatter_lanes!(B_dB, dB)
+    unlaneify!(B_dB, dB)
 
     # Compute primal.
     BLAS.trmm!(side, uplo, ta, diag, α, A, B)
@@ -1897,13 +1949,13 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # With Y = op(A) \ B (side 'L'), dB := dα Y + op(A) \ (α dB - α op(dA) Y).
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
     Y = BLAS.trsm(side, uplo, trans, diag, one(P), A, B)
-    iszero(α) || _trimul!(side, uplo, trans, diag, -α, A_dA, Y, dB)
-    BLAS.trsm!(side, uplo, trans, diag, one(P), A, _flat(dB, side))
-    _axpy_lanes!(dB, α_dα, () -> Y)
-    _scatter_lanes!(B_dB, dB)
+    iszero(α) || _add_triangular_product!(dB, side, uplo, trans, diag, -α, A_dA, Y)
+    BLAS.trsm!(side, uplo, trans, diag, one(P), A, matrixify(dB, side))
+    _add_multiples!(dB, α_dα, () -> Y)
+    unlaneify!(B_dB, dB)
 
     # Run primal computation.
     BLAS.trsm!(side, uplo, trans, diag, α, A, B)
