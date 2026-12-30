@@ -52,24 +52,6 @@ Mooncake._verify_rdata_value(::P, ::P) = nothing
 Mooncake.arrayify(x::CoDual{<:AbstractArray{P}}) =
     Mooncake.arrayify(primal(x), tangent(x))
 Mooncake.arrayify(x::A, dx::A) where {A<:Array{P}} = (x, dx)
-function Mooncake.arrayify(x::SubArray{P,B,C,D,E}, dx::Mooncake.TangentOrFData) where {B,C,D,E}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, SubArray{P,B,typeof(dt),D,E}(dt, x.indices, x.offset1, x.stride1)
-end
-function Mooncake.arrayify(x::Base.ReshapedArray{P,B,C,D}, dx::Mooncake.TangentOrFData) where {B,C,D}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, Base.ReshapedArray{P,B,typeof(dt),D}(dt, x.dims, x.mi)
-end
-function Mooncake.arrayify(x::Base.ReinterpretArray{P,N,S,A,R}, dx::Mooncake.TangentOrFData) where {N,S,A,R}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, R ? reinterpret(reshape, P, dt) : reinterpret(P, dt)
-end
-for (Wrapper, wrap) in ((LinearAlgebra.Adjoint, adjoint), (LinearAlgebra.Transpose, transpose))
-    @eval function Mooncake.arrayify(x::$Wrapper{P,<:AbstractArray{P}}, dx::Mooncake.TangentOrFData)
-        _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-        return x, $wrap(dt)
-    end
-end
 
 Mooncake._is_ieee_or_bfloat(::Type{P}) = true
 
@@ -101,20 +83,6 @@ end
 
 @static if VERSION >= v"1.11-rc4"
     Mooncake.arrayify(x::A, dx::A) where {A<:Memory{P}} = (x, dx)
-end
-
-function Mooncake._arrayify_lane(
-    x::DenseArray{P}, v::DenseArray{NTuple{N,P}}, k::Integer, ::Val{dense}
-) where {N,dense}
-    lane = selectdim(reshape(reinterpret(P, vec(v)), N, size(x)...), 1, k)
-    return dense === true ? collect(lane) : lane
-end
-Mooncake._lift_from_lanes(y::P, ds::NTuple{N,P}) where {N} = Lifted{P,N}(y, ds)
-
-function Mooncake._lift_from_lanes(
-    ::Mooncake.StructuralStorage, y::A, ds::NTuple{N,A}
-) where {A<:Array{P},N}
-    return Lifted{A,N}(y, map(tuple, ds...))
 end
 
 # Constructing BFloat16 zeros requires the arithmetic supplied by BFloat16s.jl.

@@ -32,7 +32,16 @@ const ContiguousSubVector{P} = SubArray{P,1,Vector{P},Tuple{UnitRange{Int}},true
 _fields(x::Tangent) = x.fields
 _fields(x::FData) = x.data
 
-const TangentOrFData = Union{Tangent,FData}
+# Stands in for a wrapper's tangent in `arrayify`, which then rebuilds the primal's wrappers
+# around `f(leaf)`, `leaf` being the slot of the innermost array.
+struct LeafMap{N,F,V}
+    f::F
+    rep::V
+end
+LeafMap{N}(f::F, rep::V) where {N,F,V} = LeafMap{N,F,V}(f, rep)
+@inline _fields(d::LeafMap{N}) where {N} = map(v -> LeafMap{N}(d.f, v), d.rep.fields)
+
+const TangentOrFData = Union{Tangent,FData,LeafMap{<:Any,<:Any,<:ImmutableDual}}
 
 """
     arrayify(x::CoDual{<:AbstractArray{<:BlasFloat}})
@@ -55,12 +64,11 @@ tangent in-place must account for whether the wrapper supports `setindex!`; if i
 (e.g. `Symmetric`), a dedicated helper should extract the backing store (see
 `_accum_sym_logdet!`).
 
-For a forward slot `x::Lifted`, `arrayify(x)` returns the primal and an `N`-tuple of
-writable lane views; `arrayify(x, Val(true))` returns dense copies, and
-`arrayify(x, Val(:read))` read-only lanes, copied where V has no lane view.
+For a forward slot `x::Lifted`, `arrayify(x)` returns the primal and the `N`-tuple of its
+lanes, each as `tangent_view(x, k)` gives it.
 
-`matrixify` and `viewify` are thin wrappers built on top of `arrayify` and share the same
-convention.
+`matrixify(x_dx)` and `viewify` are thin wrappers built on top of `arrayify` and share the
+same convention.
 """
 function arrayify(
     x::CoDual{A}
@@ -77,27 +85,21 @@ function arrayify(
     dx isa Ptr && _check_tangent_ptr(dx)
     return x, dx
 end
-function arrayify(
-    x::Diagonal{P,<:AbstractVector{P}}, dx::TangentOrFData
-) where {P<:BlasFloat}
+# The wrapper methods accept any element type: the method for the innermost array decides.
+function arrayify(x::Diagonal, dx::TangentOrFData)
     _, _dx = arrayify(x.diag, _fields(dx).diag)
     return x, Diagonal(_dx)
 end
-function arrayify(
-    x::SubArray{P,B,C,D,E}, dx::TangentOrFData
-) where {P<:Union{BlasFloat,HalfFloatOrComplex},B,C,D,E}
+@inline function arrayify(x::SubArray, dx::TangentOrFData)
     _, _dx = arrayify(x.parent, _fields(dx).parent)
-    return x, SubArray{P,B,typeof(_dx),D,E}(_dx, x.indices, x.offset1, x.stride1)
+    # Not the `SubArray` constructor: over a lane, which is a view itself, it would nest.
+    return x, view(_dx, x.indices...)
 end
-function arrayify(
-    x::ReshapedArray{P,B,C,D}, dx::TangentOrFData
-) where {P<:Union{BlasFloat,HalfFloatOrComplex},B,C,D}
+function arrayify(x::ReshapedArray{P,B,C,D}, dx::TangentOrFData) where {P,B,C,D}
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, ReshapedArray{P,B,typeof(_dx),D}(_dx, x.dims, x.mi)
 end
-function arrayify(
-    x::Base.ReinterpretArray{T,N,S,A,R}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloatOrComplex},N,S,A,R}
+function arrayify(x::Base.ReinterpretArray{T,N,S,A,R}, dx::TangentOrFData) where {T,N,S,A,R}
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, R ? reinterpret(reshape, T, _dx) : reinterpret(T, _dx)
 end
@@ -135,36 +137,29 @@ Base.@propagate_inbounds function Base.setindex!(
     return a
 end
 
-function arrayify(
-    x::Tx, dx::TangentOrFData
-) where {T<:IEEEFloat,Tx<:LinearAlgebra.AbstractTriangular{T}}
+function arrayify(x::Tx, dx::TangentOrFData) where {Tx<:LinearAlgebra.AbstractTriangular}
     _, _dx = arrayify(x.data, _fields(dx).data)
     x isa UnitUpperTriangular && return x, StrictTriangle(_dx, Val(true))
     x isa UnitLowerTriangular && return x, StrictTriangle(_dx, Val(false))
     # Not `Tx(_dx)`: a unit-triangular `x.data` has a `StrictTriangle` tangent.
     return x, Base.typename(Tx).wrapper(_dx)
 end
-function arrayify(
-    x::Symmetric{T,<:StridedMatrix{T}}, dx::TangentOrFData
-) where {T<:Union{IEEEFloat,BlasFloat}}
+function arrayify(x::Symmetric, dx::TangentOrFData)
     _, _dx = arrayify(x.data, _fields(dx).data)
     return x, Symmetric(_dx, Symbol(x.uplo))
 end
-function arrayify(
-    x::Hermitian{T,<:StridedMatrix{T}}, dx::TangentOrFData
-) where {T<:IEEEFloat}
+function arrayify(x::Hermitian{T}, dx::TangentOrFData) where {T}
+    # Pullbacks fold a cotangent into the stored triangle without the conjugation that a
+    # complex `T` needs.
+    T <: Real || dx isa LeafMap || return invoke(arrayify, Tuple{Any,Any}, x, dx)
     _, _dx = arrayify(x.data, _fields(dx).data)
     return x, Hermitian(_dx, Symbol(x.uplo))
 end
-function arrayify(
-    x::Adjoint{T,<:AbstractArray{T}}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloat}}
+function arrayify(x::Adjoint, dx::TangentOrFData)
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, adjoint(_dx)
 end
-function arrayify(
-    x::Transpose{T,<:AbstractArray{T}}, dx::TangentOrFData
-) where {T<:Union{BlasFloat,HalfFloat}}
+function arrayify(x::Transpose, dx::TangentOrFData)
     _, _dx = arrayify(x.parent, _fields(dx).parent)
     return x, transpose(_dx)
 end
@@ -185,107 +180,88 @@ function arrayify(x::A, dx::DA) where {A,DA}
     return error(msg)
 end
 
-function arrayify(x::Lifted{<:AbstractArray,N}, mode::Val=Val(false)) where {N}
-    A = primal(x)
-    return A, ntuple(lane -> _arrayify_lane(A, tangent(x), lane, mode), Val(N))
+@inline function arrayify(x::Lifted{<:AbstractArray,N}) where {N}
+    return primal(x), ntuple(k -> tangent_view(x, k), Val(N))
+end
+# Without the inlining here, on `_fields` and on `SubArray`, a `dot` of views is 15% slower.
+@inline function arrayify(x::DenseArray, dx::LeafMap{N}) where {N}
+    return x, @inline dx.f(Lifted{typeof(x),N}(x, dx.rep))
 end
 
-# Rebuild the primal's wrappers around lane `lane` of the dense leaf.
-@inline _arrayify_lane(x, V, lane::Integer) = _arrayify_lane(x, V, lane, Val(false))
-@inline _arrayify_lane(
-    ::DenseArray, V::NDualArray, lane::Integer, ::Val{dense}
-) where {dense} = dense === true ? collect(tangent_view(V, lane)) : tangent_view(V, lane)
-# An element-wise V, as for a `Union{Float32,Float64}` eltype, has no lane view.
-@inline function _arrayify_lane(x::DenseArray, V::Array, lane::Integer, ::Val{:read})
-    return copyto!(similar(x), (v.partials[lane] for v in V))
-end
-@inline function _arrayify_lane(
-    p::Ptr{T}, V::PointerDual{N}, lane::Integer, ::Val
-) where {N,T}
-    dx = IntrinsicsWrappers._lane_ptrs(T, p, V)[lane]
-    N == 1 || IntrinsicsWrappers._throw_unsupported_ptr(V, T)
-    return dx
-end
-@inline function _arrayify_lane(x::SubArray, V::ImmutableDual, lane::Integer, d::Val)
-    return view(_arrayify_lane(x.parent, V.fields.parent, lane, d), x.indices...)
-end
-@inline function _arrayify_lane(
-    x::ReshapedArray{P,B,C,D}, V::ImmutableDual, lane::Integer, d::Val
-) where {P,B,C,D}
-    pp = _arrayify_lane(x.parent, V.fields.parent, lane, d)
-    return ReshapedArray{P,B,typeof(pp),D}(pp, x.dims, x.mi)
-end
-@inline function _arrayify_lane(
-    x::Base.ReinterpretArray{T,N,S,A,R}, V::ImmutableDual, lane::Integer, d::Val
-) where {T,N,S,A,R}
-    pp = _arrayify_lane(x.parent, V.fields.parent, lane, d)
-    return R ? reinterpret(reshape, T, pp) : reinterpret(T, pp)
-end
-@inline _arrayify_lane(x::Adjoint, V::ImmutableDual, lane::Integer, d::Val) = adjoint(
-    _arrayify_lane(x.parent, V.fields.parent, lane, d)
-)
-@inline _arrayify_lane(x::Transpose, V::ImmutableDual, lane::Integer, d::Val) = transpose(
-    _arrayify_lane(x.parent, V.fields.parent, lane, d)
-)
-@inline _arrayify_lane(x::Diagonal, V::ImmutableDual, lane::Integer, d::Val) = Diagonal(
-    _arrayify_lane(x.diag, V.fields.diag, lane, d)
-)
-@inline _arrayify_lane(x::Symmetric, V::ImmutableDual, lane::Integer, d::Val) = Symmetric(
-    _arrayify_lane(x.data, V.fields.data, lane, d), Symbol(x.uplo)
-)
-@inline _arrayify_lane(x::Hermitian, V::ImmutableDual, lane::Integer, d::Val) = Hermitian(
-    _arrayify_lane(x.data, V.fields.data, lane, d), Symbol(x.uplo)
-)
-for W in (UpperTriangular, LowerTriangular)
-    @eval @inline _arrayify_lane(x::$W, V::ImmutableDual, lane::Integer, d::Val) = $W(
-        _arrayify_lane(x.data, V.fields.data, lane, d)
-    )
-end
-# The unit diagonal is constant, so its lane is zero: `$W(lane)` would read it as one.
-for (W, upper) in ((UnitUpperTriangular, true), (UnitLowerTriangular, false))
-    @eval @inline _arrayify_lane(x::$W, V::ImmutableDual, lane::Integer, d::Val) = StrictTriangle(
-        _arrayify_lane(x.data, V.fields.data, lane, d), Val($upper)
-    )
+@inline _map_leaf(f, x::Lifted) = f(x)
+@inline function _map_leaf(f, x::Lifted{P,N,<:ImmutableDual}) where {P,N}
+    return last(@inline arrayify(primal(x), LeafMap{N}(f, tangent(x))))
 end
 
-@inline _blas_lane_partial(x::Lifted, k::Integer) = _arrayify_lane(primal(x), tangent(x), k)
+"""
+    tangent_view(x::Lifted, k::Integer)
 
-# BLAS needs unit stride, which only width-1 lanes have; wider lanes go through dense
-# scratch of the whole leaf, since an `incx` walk can leave a view.
+Return a writable view of lane `k` of the array slot `x`, in the wrappers of `primal(x)`.
+
+Above width 1 a CPU lane has `N` times the primal's stride, which BLAS and LAPACK refuse
+for a matrix: use `lane_scratch` there. An array with a non-concrete element type gives a
+read-only copy.
+"""
+@inline function Nfwd.tangent_view(x::Lifted{P,N,<:ImmutableDual}, k::Integer) where {P,N}
+    return _map_leaf(l -> tangent_view(l, k), x)
+end
+# A `Ptr` has a lane pointer at width 1 only.
+@inline function Nfwd.tangent_view(
+    x::Lifted{Ptr{T},N,PointerDual{N}}, k::Integer
+) where {T,N}
+    N == 1 || IntrinsicsWrappers._throw_unsupported_ptr(tangent(x), T)
+    return IntrinsicsWrappers._lane_ptrs(T, primal(x), tangent(x))[k]
+end
+# A V of per-element lane tuples, as for BFloat16.
+@inline function Nfwd.tangent_view(
+    x::Lifted{P,N,<:DenseArray{NTuple{N,E}}}, k::Integer
+) where {E,N,P<:DenseArray{E}}
+    block = reshape(reinterpret(E, vec(tangent(x))), N, size(primal(x))...)
+    return selectdim(block, 1, k)
+end
+# With a non-concrete element type, such as `Union{Float32,Float64}`, V is an array of
+# `NDual`s, whose lanes have no storage to view. `Const` makes a store into the copy throw.
+@inline function Nfwd.tangent_view(
+    x::Lifted{Array{E,D},N,Array{Any,D}}, k::Integer
+) where {E<:IEEEFloat,D,N}
+    return Base.Experimental.Const(E[v.partials[k] for v in tangent(x)])
+end
+
+# BLAS needs unit stride, which only width-1 lanes have, so wider lanes go through one dense
+# copy of the innermost array: `lane_gather!` fills it and wraps it as the primal is wrapped,
+# and `lane_scatter!` writes it back. An `incx` walk can leave a view, hence the whole array.
+# At width 1 the scratch is `nothing` and `lane_gather!` gives `tangent_view(x, 1)`.
 @inline function lane_scratch(x::Lifted{P,N}) where {P,N}
-    return N == 1 ? nothing : _arrayify_lane(primal(x), tangent(x), 1, Val(true))
+    return N == 1 ? nothing : similar(_leaf(primal(x)))
 end
-@inline lane_gather!(::Nothing, x::Lifted, k::Integer) = _blas_lane_partial(x, k)
+@inline lane_scratch(x::Lifted{<:Ptr}) = (tangent_view(x, 1); nothing)
+@inline lane_gather!(::Nothing, x::Lifted, k::Integer) = tangent_view(x, k)
 @inline function lane_gather!(s, x::Lifted, k::Integer)
-    copyto!(_dense_leaf(s), _arrayify_lane(_dual_leaf(primal(x), tangent(x))..., k))
-    return s
+    return _map_leaf(l -> copyto!(s, tangent_view(l, k)), x)
 end
 @inline lane_scatter!(::Nothing, ::Lifted, ::Integer) = nothing
 @inline function lane_scatter!(s, x::Lifted, k::Integer)
-    copyto!(_arrayify_lane(_dual_leaf(primal(x), tangent(x))..., k), _dense_leaf(s))
+    _map_leaf(l -> copyto!(tangent_view(l, k), s), x)
     return nothing
 end
-_dense_leaf(s::DenseArray) = s
-_dense_leaf(s) = _dense_leaf(parent(s))
-# Lanes go through `_arrayify_lane`, not `tangent_view`: an element-wise V, as for BFloat16,
-# has no `tangent_view`.
-_dual_leaf(x::DenseArray, V::Union{NDualArray,DenseArray}) = (x, V)
-_dual_leaf(x::Diagonal, V::ImmutableDual) = _dual_leaf(x.diag, V.fields.diag)
-function _dual_leaf(
-    x::Union{Symmetric,Hermitian,LinearAlgebra.AbstractTriangular}, V::ImmutableDual
-)
-    return _dual_leaf(x.data, V.fields.data)
-end
-_dual_leaf(x, V::ImmutableDual) = _dual_leaf(parent(x), V.fields.parent)
+_leaf(x::DenseArray) = x
+_leaf(x) = parent(x) === x ? arrayify(x, NoTangent()) : _leaf(parent(x))
 
-# Dense `(rows, N, cols)` scratch with `f!(op(lane k))` at `S[:, k, :]`: one call applies a
-# factor to all lanes, on `_flat(S, 'L')` from the left or `_flat(S, 'R')` from the right.
-function _lanes(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
+"""
+    laneify(x::Lifted, t='N')
+    laneify(f!, x::Lifted, t='N')
+
+Copy the derivative lanes of `x` into one dense `(rows, N, cols)` array, with lane `k` at
+`[:, k, :]`, so that one BLAS call can act on all of them. `t` transposes (`'T'`) or
+adjoints (`'C'`) each lane; `f!` then modifies each copy. See also [`unlaneify!`](@ref).
+"""
+laneify(x::Lifted, t::Char='N') = laneify(identity, x, t)
+function laneify(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
     p = primal(x)
     r, c = t == 'N' ? (size(p, 1), size(p, 2)) : (size(p, 2), size(p, 1))
     S = Array{T,3}(undef, r, N, c)
     for k in 1:N
-        l, Sk = _blas_lane_partial(x, k), view(S,:,k,:)
+        l, Sk = tangent_view(x, k), view(S,:,k,:)
         if t == 'N'
             copyto!(Sk, l)
         elseif t == 'T'
@@ -297,49 +273,90 @@ function _lanes(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
     end
     return S
 end
-_lanes(x::Lifted, t::Char='N') = _lanes(identity, x, t)
-# Not `reshape(S, r, :)`: with `r == 0`, `:` resolves to 0 rather than `N * c`.
-function _flat(S, side::Char)
-    r, N, c = size(S)
-    return side == 'L' ? reshape(S, r, N * c) : reshape(S, r * N, c)
-end
-function _scatter_lanes!(x::Lifted{<:AbstractArray,N}, S) where {N}
+
+"""
+    unlaneify!(x::Lifted, S)
+
+Copy the lanes in `S`, laid out as by [`laneify`](@ref), back into the derivative of `x`.
+Return `x`.
+"""
+function unlaneify!(x::Lifted{<:AbstractArray,N}, S) where {N}
     for k in 1:N
-        copyto!(_blas_lane_partial(x, k), view(S,:,k,:))
+        copyto!(tangent_view(x, k), view(S,:,k,:))
     end
     return x
 end
-# `S[:, k, :] += dc * g()` for each lane `dc` of the scalar `c`; `g` runs at most once.
-function _axpy_lanes!(S, c::Lifted{<:Any,N}, g) where {N}
-    dcs = ntuple(k -> tangent(c, k), Val(N))
-    all(iszero, dcs) && return S
-    X = g()
-    for k in 1:N
-        iszero(dcs[k]) || (view(S,:,k,:) .+= dcs[k] .* X)
+
+"""
+    matrixify(S, side)
+
+View the lane array `S` as one matrix, without copying, so that one call applies a factor
+common to all lanes: from the left for `side == 'L'`, from the right for `'R'`. Unlike the
+methods for a primal and its tangent, this returns one matrix.
+"""
+function matrixify(S::Array{<:Any,3}, side::Char)
+    # Not `reshape(S, r, :)`: with `r == 0`, `:` resolves to 0 rather than `N * c`.
+    r, N, c = size(S)
+    return side == 'L' ? reshape(S, r, N * c) : reshape(S, r * N, c)
+end
+
+"""
+    _add_product!(S, side, s, dA, Y)
+
+Add `s * dA * Y` to every lane of `S`, or `s * Y * dA` for `side == 'R'`, in a single matrix
+product. `dA` is a lane array like `S`; `Y`, a vector or matrix, is common to all lanes.
+"""
+function _add_product!(S, side::Char, s, dA, Y)
+    # `mul!` into a matrix takes no vector. Not `reshape`: on Julia 1.10 that leaves the
+    # user's vector unable to grow.
+    M = Y isa AbstractVector ? ReshapedArray(Y, (length(Y), 1), ()) : Y
+    if side == 'L'
+        mul!(matrixify(S, 'R'), matrixify(dA, 'R'), M, s, true)
+    else
+        mul!(matrixify(S, 'L'), M, matrixify(dA, 'L'), s, true)
     end
     return S
 end
-# In each lane, `S += s * D * op(Y)`, or `S += s * op(Y) * D` for side `'R'`.
-function _lanemul!(side::Char, s, D, Y, S, tY::Char='N')
-    o = one(eltype(S))
-    side == 'L' && return BLAS.gemm!('N', tY, s, _flat(D, 'R'), Y, o, _flat(S, 'R'))
-    return BLAS.gemm!(tY, 'N', s, Y, _flat(D, 'L'), o, _flat(S, 'L'))
-end
 
-# As `_lanemul!` for the triangle of each lane of `dA`, strict if `diag == 'U'`. A dense
-# product, or `trmm!` on a vector, would multiply structural zeros by an infinite `Y`.
-function _trimul!(side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y, S)
+"""
+    _add_triangular_product!(S, side, uplo, t, diag, s, dA::Lifted, Y)
+
+Add `s * op(dA) * Y` to every lane of `S`, or `s * Y * op(dA)` for `side == 'R'`, one lane
+at a time. `uplo`, `t` and `diag` describe `dA` as in `BLAS.trmm!`, except that a unit
+diagonal contributes nothing.
+"""
+function _add_triangular_product!(
+    S, side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y
+)
     D, W = lane_scratch(dA), similar(Y)
     for k in axes(S, 2)
         dAk = lane_gather!(D, dA, k)
         W .= s .* Y
         if Y isa AbstractVector
+            # `trmm!` can multiply zeros outside the triangle by an infinite `Y`.
             BLAS.trmv!(uplo, t, diag, dAk, W)
         else
             BLAS.trmm!(side, uplo, t, diag, one(eltype(W)), dAk, W)
         end
         diag == 'U' && (W .-= s .* Y)
         view(S,:,k,:) .+= W
+    end
+    return S
+end
+
+"""
+    _add_multiples!(S, c::Lifted, g)
+
+Add a different multiple of the matrix `g()` to each lane of `S`: `dc * g()`, where `dc` is
+that lane's derivative of the scalar `c`. `g()` is computed once, or not at all if every
+`dc` is zero.
+"""
+function _add_multiples!(S, c::Lifted{<:Any,N}, g) where {N}
+    dcs = ntuple(k -> tangent(c, k), Val(N))
+    all(iszero, dcs) && return S
+    X = g()
+    for k in 1:N
+        iszero(dcs[k]) || (view(S,:,k,:) .+= dcs[k] .* X)
     end
     return S
 end
@@ -664,7 +681,7 @@ function frule!!(
     _n, _incx, X = primal(n), primal(incx), primal(X_dX)
     y = BLAS.nrm2(_n, X, _incx)
     dys = ntuple(
-        k -> _nrm2_lane(y, viewify(_n, X, _blas_lane_partial(X_dX, k), _incx)...), Val(N)
+        k -> _nrm2_lane(y, viewify(_n, X, tangent_view(X_dX, k), _incx)...), Val(N)
     )
     return _lift_from_lanes(y, dys)
 end
@@ -1382,9 +1399,9 @@ end
     # Tangents (product rule)
     # d(α*op(A)*op(B) + β*C) = dα*op(A)*op(B) + α*op(dA)*op(B) + α*op(A)*op(dB) + dβ*C + β*dC
     if N == 1
-        mA, dA = matrixify(A, _blas_lane_partial(A_dA, 1))
-        mB, dB = matrixify(B, _blas_lane_partial(B_dB, 1))
-        dC = _blas_lane_partial(C_dC, 1)
+        mA, dA = matrixify(A, tangent_view(A_dA, 1))
+        mB, dB = matrixify(B, tangent_view(B_dB, 1))
+        dC = tangent_view(C_dC, 1)
         dα, dβ = tangent(alpha, 1), tangent(beta, 1)
         BLAS.gemm!(tA, tB, α, dA, mB, β, dC)      # α*op(dA)*op(B) + β*dC
         BLAS.gemm!(tA, tB, α, mA, dB, one(T), dC) # α*op(A)*op(dB) + 1*dC
@@ -1399,12 +1416,16 @@ end
             end
         end
     else
-        dC = _lanes(C_dC)
-        BLAS.gemm!(tA, 'N', α, A, _flat(_lanes(B_dB, tB), 'L'), β, _flat(dC, 'L'))
-        _lanemul!('L', α, _lanes(A_dA, tA), B, dC, tB)
-        _axpy_lanes!(dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C)))
-        _axpy_lanes!(dC, beta, () -> C)
-        _scatter_lanes!(C_dC, dC)
+        dC = laneify(C_dC)
+        BLAS.gemm!(tA, 'N', α, A, matrixify(laneify(B_dB, tB), 'L'), β, matrixify(dC, 'L'))
+        BLAS.gemm!(
+            'N', tB, α, matrixify(laneify(A_dA, tA), 'R'), B, one(T), matrixify(dC, 'R')
+        )
+        _add_multiples!(
+            dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C))
+        )
+        _add_multiples!(dC, beta, () -> C)
+        unlaneify!(C_dC, dC)
     end
 
     # Primal
@@ -1539,9 +1560,9 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
 
         # Compute Fréchet derivative.
         if N == 1
-            dA = _blas_lane_partial(A_dA, 1)
-            dB = _blas_lane_partial(B_dB, 1)
-            dC = _blas_lane_partial(C_dC, 1)
+            dA = tangent_view(A_dA, 1)
+            dB = tangent_view(B_dB, 1)
+            dC = tangent_view(C_dC, 1)
             dα, dβ = tangent(alpha, 1), tangent(beta, 1)
             BLAS.$fname(s, ul, α, A, dB, β, dC)
             BLAS.$fname(s, ul, α, dA, B, one(T), dC)
@@ -1554,20 +1575,20 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
                 end
             end
         else
-            dC = _lanes(C_dC)
-            BLAS.$fname(s, ul, α, A, _flat(_lanes(B_dB), s), β, _flat(dC, s))
+            dC = laneify(C_dC)
+            BLAS.$fname(s, ul, α, A, matrixify(laneify(B_dB), s), β, matrixify(dC, s))
             if !iszero(α)
-                dA = _lanes(A_dA) do S
+                dA = laneify(A_dA) do S
                     LinearAlgebra.copytri!(S, ul, $isherm)
                     $(isherm ? :(real_diag!(S)) : nothing)
                 end
-                _lanemul!(s, α, dA, B, dC)
+                _add_product!(dC, s, α, dA, B)
             end
-            _axpy_lanes!(
+            _add_multiples!(
                 dC, alpha, () -> BLAS.$fname(s, ul, one(T), A, B, zero(T), similar(C))
             )
-            _axpy_lanes!(dC, beta, () -> C)
-            _scatter_lanes!(C_dC, dC)
+            _add_multiples!(dC, beta, () -> C)
+            unlaneify!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1689,8 +1710,8 @@ for (fname, elty, relty) in (
 
         # Compute Fréchet derivative.
         if N == 1
-            mA, dA = matrixify(A, _blas_lane_partial(A_dA, 1))
-            dC = _blas_lane_partial(C_dC, 1)
+            mA, dA = matrixify(A, tangent_view(A_dA, 1))
+            dC = tangent_view(C_dC, 1)
             dα, dβ = tangent(α_dα, 1), tangent(β_dβ, 1)
             BLAS.$(isherm ? :her2k! : :syr2k!)(uplo, t, $elty(α), mA, dA, β, dC)
             iszero(dα) || BLAS.$fname(uplo, t, dα, mA, one($relty), dC)
@@ -1703,17 +1724,17 @@ for (fname, elty, relty) in (
         else
             # On the `uplo` triangle, dC = G + Gᴴ + β dC + dβ C + dα X with
             # G = α op(dA) op(A)ᴴ, X = op(A) op(A)ᴴ (ᵀ for syrk).
-            dC = _lanes(C_dC)
+            dC = laneify(C_dC)
             G = similar(dC)
             tA = t == 'N' ? $(isherm ? 'C' : 'T') : 'N'
             BLAS.gemm!(
                 'N',
                 tA,
                 $elty(α),
-                _flat(_lanes(A_dA, t), 'R'),
+                matrixify(laneify(A_dA, t), 'R'),
                 A,
                 zero($elty),
-                _flat(G, 'R'),
+                matrixify(G, 'R'),
             )
             iszero(α) && fill!(G, zero($elty))
             X, n = similar(C), size(C, 1)
@@ -1727,7 +1748,7 @@ for (fname, elty, relty) in (
                 iszero(dβ) || (v += dβ * C[i, j])
                 dC[i, k, j] = $(isherm ? :(i == j ? real(v) : v) : :v)
             end
-            _scatter_lanes!(C_dC, dC)
+            unlaneify!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1821,16 +1842,16 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # For side 'L', dB := op(A) (α dB + dα B) + α op(dA) B.
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
-    _axpy_lanes!(dB, α_dα, () -> B)
-    BLAS.trmm!(side, uplo, ta, diag, one(P), A, _flat(dB, side))
-    iszero(α) || _trimul!(side, uplo, ta, diag, α, A_dA, B, dB)
+    _add_multiples!(dB, α_dα, () -> B)
+    BLAS.trmm!(side, uplo, ta, diag, one(P), A, matrixify(dB, side))
+    iszero(α) || _add_triangular_product!(dB, side, uplo, ta, diag, α, A_dA, B)
     for k in 1:N
         # As with a zero scale in BLAS, a non-finite `A` does not reach these lanes.
         iszero(α) && iszero(tangent(α_dα, k)) && fill!(view(dB,:,k,:), zero(P))
     end
-    _scatter_lanes!(B_dB, dB)
+    unlaneify!(B_dB, dB)
 
     # Compute primal.
     BLAS.trmm!(side, uplo, ta, diag, α, A, B)
@@ -1928,13 +1949,13 @@ function frule!!(
     A, B = primal(A_dA), primal(B_dB)
 
     # With Y = op(A) \ B (side 'L'), dB := dα Y + op(A) \ (α dB - α op(dA) Y).
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
     iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
     Y = BLAS.trsm(side, uplo, trans, diag, one(P), A, B)
-    iszero(α) || _trimul!(side, uplo, trans, diag, -α, A_dA, Y, dB)
-    BLAS.trsm!(side, uplo, trans, diag, one(P), A, _flat(dB, side))
-    _axpy_lanes!(dB, α_dα, () -> Y)
-    _scatter_lanes!(B_dB, dB)
+    iszero(α) || _add_triangular_product!(dB, side, uplo, trans, diag, -α, A_dA, Y)
+    BLAS.trsm!(side, uplo, trans, diag, one(P), A, matrixify(dB, side))
+    _add_multiples!(dB, α_dα, () -> Y)
+    unlaneify!(B_dB, dB)
 
     # Run primal computation.
     BLAS.trsm!(side, uplo, trans, diag, α, A, B)

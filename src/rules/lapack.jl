@@ -73,21 +73,21 @@ function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
     if N == 1
         L = UnitLowerTriangular(A)
         U = UpperTriangular(A)
-        dA = _blas_lane_partial(A_dA, 1)
+        dA = tangent_view(A_dA, 1)
         F = rdiv!(ldiv!(L, dA[p, :]), U)
         dA .= L * tril(F, -1) + triu(F) * U
     else
-        F = _lanes(A_dA)[p, :, :]
-        BLAS.trsm!('L', 'L', 'N', 'U', one(T), A, _flat(F, 'L'))
-        BLAS.trsm!('R', 'U', 'N', 'N', one(T), A, _flat(F, 'R'))
+        F = laneify(A_dA)[p, :, :]
+        BLAS.trsm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
+        BLAS.trsm!('R', 'U', 'N', 'N', one(T), A, matrixify(F, 'R'))
         FU = copy(F)
         for k in 1:N
             triu!(view(FU,:,k,:))
             tril!(view(F,:,k,:), -1)
         end
-        BLAS.trmm!('L', 'L', 'N', 'U', one(T), A, _flat(F, 'L'))
-        BLAS.trmm!('R', 'U', 'N', 'N', one(T), A, _flat(FU, 'R'))
-        _scatter_lanes!(A_dA, F .+= FU)
+        BLAS.trmm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
+        BLAS.trmm!('R', 'U', 'N', 'N', one(T), A, matrixify(FU, 'R'))
+        unlaneify!(A_dA, F .+= FU)
     end
 
     y = (A, ipiv, info)
@@ -135,15 +135,15 @@ function frule!!(
     trans = primal(_trans)
     diag = primal(_diag)
     A, B = primal(A_dA), primal(B_dB)
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
 
     # Run primal computation.
     LAPACK.trtrs!(uplo, trans, diag, A, B)
 
     # Compute Fréchet derivative: dB := op(A) \ (dB - op(dA) B), one solve for every lane.
-    _trimul!('L', uplo, trans, diag, -one(P), A_dA, B, dB)
-    LAPACK.trtrs!(uplo, trans, diag, A, _flat(dB, 'L'))
-    _scatter_lanes!(B_dB, dB)
+    _add_triangular_product!(dB, 'L', uplo, trans, diag, -one(P), A_dA, B)
+    LAPACK.trtrs!(uplo, trans, diag, A, matrixify(dB, 'L'))
+    unlaneify!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -201,7 +201,7 @@ function frule!!(
     trans = primal(_trans)
     A, B = primal(A_dA), primal(B_dB)
     ipiv = primal(_ipiv)
-    dB = _lanes(B_dB)
+    dB = laneify(B_dB)
     D = _lu_lanes(A_dA, ipiv)
     trans == 'N' || (D = permutedims(D, (3, 2, 1)))
 
@@ -209,9 +209,9 @@ function frule!!(
     LAPACK.getrs!(trans, A, ipiv, B)
 
     # Compute Fréchet derivative.
-    _lanemul!('L', -one(P), D, B, dB)
-    LAPACK.getrs!(trans, A, ipiv, _flat(dB, 'L'))
-    _scatter_lanes!(B_dB, dB)
+    _add_product!(dB, 'L', -one(P), D, B)
+    LAPACK.getrs!(trans, A, ipiv, matrixify(dB, 'L'))
+    unlaneify!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -312,19 +312,19 @@ function frule!!(
 
     # Compute Fréchet derivative: dA := -A D A, `A` now holding the inverse.
     W = similar(D)
-    BLAS.gemm!('N', 'N', one(P), _flat(D, 'R'), A, zero(P), _flat(W, 'R'))
-    BLAS.gemm!('N', 'N', -one(P), A, _flat(W, 'L'), zero(P), _flat(D, 'L'))
-    _scatter_lanes!(A_dA, D)
+    BLAS.gemm!('N', 'N', one(P), matrixify(D, 'R'), A, zero(P), matrixify(W, 'R'))
+    BLAS.gemm!('N', 'N', -one(P), A, matrixify(W, 'L'), zero(P), matrixify(D, 'L'))
+    unlaneify!(A_dA, D)
     return A_dA
 end
 
 # Lanes of P⁻¹(dL U + L dU), the change in the matrix whose LU factors `A_dA` holds.
 function _lu_lanes(A_dA::Lifted{<:AbstractMatrix{P}}, ipiv) where {P}
     A = primal(A_dA)
-    dLU = _lanes(S -> tril!(S, -1), A_dA)
-    LdU = _lanes(triu!, A_dA)
-    BLAS.trmm!('R', 'U', 'N', 'N', one(P), A, _flat(dLU, 'R'))
-    BLAS.trmm!('L', 'L', 'N', 'U', one(P), A, _flat(LdU, 'L'))
+    dLU = laneify(S -> tril!(S, -1), A_dA)
+    LdU = laneify(triu!, A_dA)
+    BLAS.trmm!('R', 'U', 'N', 'N', one(P), A, matrixify(dLU, 'R'))
+    BLAS.trmm!('L', 'L', 'N', 'U', one(P), A, matrixify(LdU, 'L'))
     return (dLU .+= LdU)[invperm(LinearAlgebra.ipiv2perm(ipiv, size(A, 1))), :, :]
 end
 function rrule!!(
@@ -379,16 +379,16 @@ function frule!!(
     # Compute Fréchet derivative: for `uplo == 'L'`, dL := L Φ(L \ dA / Lᵀ), where Φ takes
     # the lower triangle and halves the diagonal.
     T, lo = eltype(A), uplo == 'L'
-    F = _lanes(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
-    BLAS.trsm!('L', uplo, lo ? 'N' : 'T', 'N', one(T), A, _flat(F, 'L'))
-    BLAS.trsm!('R', uplo, lo ? 'T' : 'N', 'N', one(T), A, _flat(F, 'R'))
+    F = laneify(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
+    BLAS.trsm!('L', uplo, lo ? 'N' : 'T', 'N', one(T), A, matrixify(F, 'L'))
+    BLAS.trsm!('R', uplo, lo ? 'T' : 'N', 'N', one(T), A, matrixify(F, 'R'))
     for k in 1:N
         Fk = tri!(view(F,:,k,:), uplo, 'N')
         Fk[diagind(Fk)] ./= 2
     end
-    BLAS.trmm!(lo ? 'L' : 'R', uplo, 'N', 'N', one(T), A, _flat(F, lo ? 'L' : 'R'))
+    BLAS.trmm!(lo ? 'L' : 'R', uplo, 'N', 'N', one(T), A, matrixify(F, lo ? 'L' : 'R'))
     for k in 1:N
-        dA = _blas_lane_partial(A_dA, k)
+        dA = tangent_view(A_dA, k)
         @inbounds for j in axes(A, 2), i in (lo ? (j:size(A, 1)) : (1:j))
             dA[i, j] = F[i, k, j]
         end
@@ -482,8 +482,8 @@ function frule!!(
 
     # Compute Fréchet derivative.
     if N == 1
-        dA = _blas_lane_partial(A_dA, 1)
-        dB = _blas_lane_partial(B_dB, 1)
+        dA = tangent_view(A_dA, 1)
+        dB = tangent_view(B_dB, 1)
         if uplo == 'L'
             L = LowerTriangular(A)
             dL = LowerTriangular(dA)
@@ -497,13 +497,13 @@ function frule!!(
         end
     else
         # dB := A \ (dB - (W + Wᵀ) B), W = dL Lᵀ or Uᵀ dU.
-        dB = _lanes(B_dB)
+        dB = laneify(B_dB)
         lo = uplo == 'L'
-        W = _lanes(S -> tri!(S, uplo, 'N'), A_dA)
-        BLAS.trmm!(lo ? 'R' : 'L', uplo, 'T', 'N', one(P), A, _flat(W, lo ? 'R' : 'L'))
-        _lanemul!('L', -one(P), W .+ PermutedDimsArray(W, (3, 2, 1)), B, dB)
-        LAPACK.potrs!(uplo, A, _flat(dB, 'L'))
-        _scatter_lanes!(B_dB, dB)
+        W = laneify(S -> tri!(S, uplo, 'N'), A_dA)
+        BLAS.trmm!(lo ? 'R' : 'L', uplo, 'T', 'N', one(P), A, matrixify(W, lo ? 'R' : 'L'))
+        _add_product!(dB, 'L', -one(P), W .+ PermutedDimsArray(W, (3, 2, 1)), B)
+        LAPACK.potrs!(uplo, A, matrixify(dB, 'L'))
+        unlaneify!(B_dB, dB)
     end
     return B_dB
 end
@@ -1023,6 +1023,15 @@ function derived_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, getrf_wrapper!, A, check)
             end
         end...,
+
+        # `b` can still grow after a rule has used it
+        (
+            false,
+            :none,
+            nothing,
+            x -> (b=[x, 2x]; getrs!('N', [2.0 1; 1 3], [1, 2], b); push!(b, x); sum(b)),
+            1.5,
+        ),
 
         # real logdet
         map([Float64, Float32]) do P

@@ -147,9 +147,6 @@ an unimplemented partial is mathematically required.
     typeof(expintx),Union{IEEEFloat,<:Complex},Union{IEEEFloat,<:Complex}
 }
 
-# Pack per-lane derivatives at the primal's precision; real arguments give real results.
-_lift_scalar(y, dys) = _lift_from_lanes(y, map(d -> oftype(y, d), dys))
-
 # Both partials are supported for finite positive shapes and positive x. At a=0 or
 # x=0, use one-sided first derivatives; at x=Inf, both partials are zero. Infinite
 # shapes are unsupported. The series and continued fraction have a 100,000-iteration
@@ -504,7 +501,7 @@ for (f, derivative) in (
             dys = ntuple(Val(Nw)) do k
                 notimplemented_tangent_guard(tangent(_a, k)) + ∂x * tangent(_x, k)
             end
-            return _lift_scalar(y, dys)
+            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -534,7 +531,7 @@ for (f, derivative) in (
             dys = ntuple(Val(Nw)) do k
                 notimplemented_tangent_guard(tangent(_v, k)) + ∂x * tangent(_x, k)
             end
-            return _lift_scalar(y, dys)
+            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -562,7 +559,7 @@ for (f, op, part) in
                 dx = tangent(_x, k)
                 notimplemented_tangent_guard(tangent(_v, k)) + ∂x_1 * dx + ∂x_2 * $part(dx)
             end
-            return _lift_scalar(y, dys)
+            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end

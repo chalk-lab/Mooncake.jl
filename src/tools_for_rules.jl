@@ -675,90 +675,64 @@ end
     return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
 end
 
-# Pack the supported ChainRules result shapes into canonical width-Nw slots.
-@inline function _lift_from_lanes(y::T, dys::NTuple{Nw,T}) where {T<:IEEEFloat,Nw}
-    return Lifted{T,Nw}(y, NDual{T,Nw}(y, dys))
+"""
+    _lift_from_lanes(y, dys::NTuple{N})
+
+Return the width-`N` slot of `y` whose lane `k` is `dys[k]`, a reverse-mode tangent of `y`.
+
+So `tangent(slot, k) == dys[k]`; `NoTangent()` in every lane is a zero direction. The slot
+aliases `y` and copies the lanes. `y` is a real or complex number, a dense array of them, or
+a tuple of these; [`lift`](@ref) accepts more types, at width 1.
+"""
+@inline function _lift_from_lanes(y::P, dys::NTuple{N,Any}) where {P,N}
+    return Lifted{P,N}(y, _dual_from_lanes(dual_type(Val(N), P), y, dys))
 end
-@inline function _lift_from_lanes(
-    y::Complex{R}, dys::NTuple{Nw,Complex{R}}
-) where {R<:IEEEFloat,Nw}
-    re_nd = NDual{R,Nw}(real(y), map(real, dys))
-    im_nd = NDual{R,Nw}(imag(y), map(imag, dys))
-    return Lifted{Complex{R},Nw}(y, Complex{NDual{R,Nw}}(re_nd, im_nd))
+
+function _dual_from_lanes(
+    ::Type{<:Number}, y::T, dys::NTuple{N,T}
+) where {T<:FloatOrComplex,N}
+    return _scalar_ndual(y, dys)
 end
-# Accept lanes of any `Array` type: for an `Array{<:FloatOrComplex}` result, a lane of the
-# wrong shape or element type then raises as `lift` does at width 1.
-@inline function _lift_from_lanes(
-    y::A, dys::NTuple{Nw,Array}
-) where {E,A<:AbstractArray{E},Nw}
-    return _lift_from_lanes(_storage_kind(E), y, dys)
+# As for BFloat16, whose V is the lanes themselves.
+function _dual_from_lanes(
+    ::Type{NTuple{N,T}}, ::T, dys::NTuple{N,T}
+) where {T<:AbstractFloat,N}
+    return dys
 end
-@inline function _lift_from_lanes(
-    ::NumericStorage, y::A, dys::NTuple{Nw,Array}
-) where {E<:FloatOrComplex,D,A<:Array{E,D},Nw}
-    # `NDualArray` checks axes too, but lanes of mixed types match none of its methods.
+# Check axes first, so that a lane of the wrong shape raises whatever its element type.
+function _dual_from_lanes(
+    ::Type{V}, y::AbstractArray, dys::NTuple{N,AbstractArray}
+) where {V<:NDualArray,N}
     Nfwd._check_seed_axes(y, dys)
-    return Lifted{A,Nw}(y, NDualArray{E,Nw,D,A}(y, dys))
+    return V(y, dys)
 end
-# Bottom storage has no partials to preserve.
-@inline function _lift_from_lanes(
-    ::StructuralStorage, y::A, dys::NTuple{Nw,A}
-) where {A<:AbstractArray{Union{}},Nw}
-    return zero_lifted(Val(Nw), y)
-end
-# CRC.NoTangent can accompany a differentiable result (floor/round/sign): use its
-# canonical zero V, as width 1 does via `lift`, rather than assuming `NoDual`.
-# A non-empty lane tuple keeps this method disjoint from the typed ones at zero lanes.
-@inline function _lift_from_lanes(y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) where {M}
-    return zero_lifted(Val(M + 1), y)
-end
-# Seed one zero V over the whole tuple and copy the lanes in: an array reached twice, or
-# two headers over one buffer, must share one partials buffer, as with `lift` at width 1.
-@inline function _lift_from_lanes(y::Tuple, dys::NTuple{Nw,Tuple}) where {Nw}
-    # A bits V holds no storage to share, and building the cache allocates.
-    c = isbitstype(dual_type(Val(Nw), typeof(y))) ? NoCache() : IdDict{Any,Any}()
-    v = _fill_lanes!(tangent(zero_lifted(Val(Nw), y)), y, dys, c)
-    # `_fill_lanes!` does not walk a zero subtree, which may hold storage a sibling also
-    # reaches; `lift` walks every lane and refuses the conflict there.
-    haskey(c, Val(:zero_lanes)) && foreach(dy -> lift(y, dy), dys)
-    return Lifted{typeof(y),Nw}(y, v)
-end
-# Generate static arity to avoid generic `ntuple(length(y))` overhead for imported
-# tuple-returning rules.
-@generated function _fill_lanes!(v::Tuple, y::Tuple, dys::NTuple{Nw,Tuple}, c) where {Nw}
-    L = length(y.parameters)
-    elems = Any[]
-    for i in 1:L
-        lane_tuple = Expr(:tuple, (:(dys[$k][$i]) for k in 1:Nw)...)
-        push!(elems, :(_fill_lanes!(v[$i], y[$i], $lane_tuple, c)))
-    end
-    return Expr(:tuple, elems...)
-end
-# A later write to shared storage overwrites an earlier one, so refuse lanes that differ.
-@inline function _fill_lanes!(
-    v::NDualArray, y::A, dys::NTuple{Nw,A}, c::IdDict
-) where {E<:FloatOrComplex,A<:Array{E},Nw}
+function _dual_from_lanes(
+    ::Type{<:DenseArray{NTuple{N,T}}}, y::AbstractArray{T}, dys::NTuple{N,AbstractArray{T}}
+) where {T,N}
     Nfwd._check_seed_axes(y, dys)
-    foreach(1:Nw) do k
-        _check_seed!(c, (_storage_id(y), k), _storage_offset(y), dys[k])
-        copyto!(tangent_view(v, k), dys[k])
-    end
-    return v
+    return map(tuple, dys...)
 end
-@inline function _fill_lanes!(v, y, ::Tuple{NoTangent,Vararg{NoTangent}}, c)
-    isbits(y) || (c[Val(:zero_lanes)] = nothing)
-    return v
+# Bottom storage has no partials to preserve. A `NoTangent` may accompany a differentiable
+# result (floor, round, sign), so take the canonical zero V rather than assume `NoDual`.
+function _dual_from_lanes(
+    ::Type, y::AbstractArray{Union{}}, dys::NTuple{N,AbstractArray{Union{}}}
+) where {N}
+    return zero_dual(Val(N), y)
 end
-# A non-differentiable tuple's V is one `NoDual`, which holds no lanes to fill.
-@inline _fill_lanes!(v::NoDual, _, ::NTuple{Nw,Tuple}, _) where {Nw} = v
-# Leaves that cannot alias; `_lift_from_lanes` refuses unsupported results and bad lanes.
-@inline _fill_lanes!(_, y, dys, _) = tangent(_lift_from_lanes(y, dys))
-# Width 1's generic `lift` accepts more shapes; unsupported wider results must raise
-# a clear ArgumentError instead of a MethodError.
-@noinline _lift_from_lanes(y, dys::Tuple) = _lift_from_lanes(StructuralStorage(), y, dys)
-@noinline function _lift_from_lanes(
-    ::Union{NumericStorage,StructuralStorage}, y, dys::Tuple
-)
+function _dual_from_lanes(::Type, y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) where {M}
+    return tangent(zero_lifted(Val(M + 1), y))
+end
+_dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
+function _dual_from_lanes(::Type, y::P, dys::NTuple{N,Tuple}) where {P<:Tuple,N}
+    v = map((yi, lanes...) -> tangent(_lift_from_lanes(yi, lanes)), y, dys...)
+    (_max_array_headers(P) < 2 || _separate_storage(y)) && return v
+    # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
+    # `lift` refuses lanes that differ there.
+    foreach(dy -> lift(y, dy), dys)
+    return _copy_lanes!(tangent(zero_lifted(Val(N), y)), v)
+end
+# Width 1's `lift` accepts more shapes, so say which ones a wider result may have.
+@noinline function _dual_from_lanes(::Type, y, ::Tuple)
     msg =
         "`_lift_from_lanes` supports results that are " *
         "real or complex IEEE-float scalars, dense `Array`s of those, tuples of those, " *
@@ -767,6 +741,25 @@ end
         "Restrict the rule to those result types."
     return throw(ArgumentError(msg))
 end
+
+# Whether no two positions of `y` can share storage. A value that might hold an array
+# elsewhere, such as a `Ref` or a `CuArray`, gives `false`.
+function _separate_storage(y::Tuple)
+    all(yi -> isbits(yi) || yi isa Array{<:FloatOrComplex}, y) || return false
+    owners = map(yi -> yi isa Array ? _storage_id(yi) : nothing, y)
+    return all(eachindex(y)) do i
+        owners[i] === nothing || all(j -> owners[i] !== owners[j], 1:(i - 1))
+    end
+end
+# Copy the partials of `v` into the storage of `z`, a zero V of the same value. Only a value
+# whose lanes are all `NoTangent` reaches the last method without being isbits.
+_copy_lanes!(z::Tuple, v::Tuple) = map(_copy_lanes!, z, v)
+function _copy_lanes!(z::NDualArray, v::NDualArray)
+    copyto!(getfield(z, :partials_block), getfield(v, :partials_block))
+    return z
+end
+_copy_lanes!(z::DenseArray{<:NTuple}, v::DenseArray{<:NTuple}) = copyto!(z, v)
+_copy_lanes!(z, v) = isbits(v) ? v : z
 
 function construct_frule_wrapper_def(arg_names, arg_types, where_params)
     body = Expr(:call, frule_wrapper, arg_names...)

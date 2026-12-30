@@ -1770,7 +1770,7 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
                 Base.mightalias(y, x) && (y = copy(y))
                 J = zeros(Ty, length(y), total_dof)
             end
-            _, chunk_dy = arrayify(output, Val(:read))
+            _, chunk_dy = arrayify(output)
             for lane in 1:min(W, total_dof - start_col + 1)
                 copyto!(J, (cols[lane] - 1) * length(y) + 1, chunk_dy[lane], 1, length(y))
             end
