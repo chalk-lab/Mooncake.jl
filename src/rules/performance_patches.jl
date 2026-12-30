@@ -102,26 +102,6 @@ function rrule!!(
     return CoDual(C, dC), matmul_pb!!
 end
 
-# `StridedArray` admits `AbstractGPUArray <: DenseArray`; the scalar loops and `arrayify`
-# need `Array` or `Memory` storage, so other dense arrays fall back to stdlib `mul!`.
-const _CPUDenseArray = @static VERSION < v"1.11-" ? Array : Union{Array,Memory}
-const _CPUContiguousArray = Union{
-    _CPUDenseArray,Base.StridedFastContiguousSubArray{T,N,<:_CPUDenseArray} where {T,N}
-}
-const _CPUReinterpretArray =
-    Base.StridedReinterpretArray{T,N,<:_CPUContiguousArray} where {T,N}
-const _CPUReshapedArray = Base.StridedReshapedArray{
-    T,N,<:Union{_CPUContiguousArray,_CPUReinterpretArray}
-} where {T,N}
-const _CPUStridedArray{T,N} = Union{
-    Array{T,N},
-    Base.StridedSubArray{
-        T,N,<:Union{_CPUDenseArray,_CPUReinterpretArray,_CPUReshapedArray}
-    },
-    _CPUReinterpretArray{T,N},
-    _CPUReshapedArray{T,N},
-}
-
 const _CPUStridedOrAdjTransMatrix{T} = Union{
     _CPUStridedArray{T,2},
     Adjoint{T,<:_CPUStridedArray{T,2}},

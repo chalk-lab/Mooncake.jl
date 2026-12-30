@@ -29,6 +29,26 @@ const BlasComplexFloat = Union{ComplexF32,ComplexF64}
 # its parent, and reshaping an `Array` yields an `Array`.
 const ContiguousSubVector{P} = SubArray{P,1,Vector{P},Tuple{UnitRange{Int}},true}
 
+# `StridedArray` admits `AbstractGPUArray <: DenseArray`; scalar loops and `arrayify` need
+# `Array` or `Memory` storage, so rules on this type leave other dense arrays to the stdlib.
+const _CPUDenseArray = @static VERSION < v"1.11-" ? Array : Union{Array,Memory}
+const _CPUContiguousArray = Union{
+    _CPUDenseArray,Base.StridedFastContiguousSubArray{T,N,<:_CPUDenseArray} where {T,N}
+}
+const _CPUReinterpretArray =
+    Base.StridedReinterpretArray{T,N,<:_CPUContiguousArray} where {T,N}
+const _CPUReshapedArray = Base.StridedReshapedArray{
+    T,N,<:Union{_CPUContiguousArray,_CPUReinterpretArray}
+} where {T,N}
+const _CPUStridedArray{T,N} = Union{
+    Array{T,N},
+    Base.StridedSubArray{
+        T,N,<:Union{_CPUDenseArray,_CPUReinterpretArray,_CPUReshapedArray}
+    },
+    _CPUReinterpretArray{T,N},
+    _CPUReshapedArray{T,N},
+}
+
 _fields(x::Tangent) = x.fields
 _fields(x::FData) = x.data
 
@@ -538,6 +558,29 @@ end
 # LEVEL 1
 #
 
+# Rules on arrays keep the arrays. Those on pointers give a wrong gradient if a vector grows
+# later: on Julia 1.10, undoing the growth does not move its data back.
+
+@inline function _rvs_dot!(f, X, dX, Y, dY, dz)
+    c, dz_x = f === BLAS.dotu ? (conj, dz) : (identity, dz')
+    dX .+= c.(Y) .* dz_x
+    dY .+= c.(X) .* dz
+    return nothing
+end
+for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasComplexFloat))
+    @eval @is_primitive(
+        MinimalCtx,
+        ReverseMode,
+        Tuple{typeof(BLAS.$f),_CPUStridedArray{P},_CPUStridedArray{P}} where {P<:$T},
+    )
+    @eval function rrule!!(::CoDual{typeof(BLAS.$f)}, x::CoDual, y::CoDual)
+        # The operands may differ in shape.
+        (X, dX), (Y, dY) = map(vec, arrayify(x)), map(vec, arrayify(y))
+        dot_pb!!(dz) = (_rvs_dot!(BLAS.$f, X, dX, Y, dY, dz); tuple_fill(NoRData(), Val(3)))
+        return zero_fcodual(BLAS.$f(X, Y)), dot_pb!!
+    end
+end
+
 for (fname, jlfname, elty) in (
     (:cblas_ddot, :dot, :Float64),
     (:cblas_sdot, :dot, :Float32),
@@ -582,48 +625,20 @@ for (fname, jlfname, elty) in (
             end)
         end
 
-        $(
-            if jlfname == :dot
-                quote
-                    function dot_pb!!(dv)
-                        GC.@preserve args begin
-                            _dDX .+= DY .* dv
-                            _dDY .+= DX .* dv
-                        end
-                        return tuple_fill(NoRData(), Val(N + 11))
-                    end
-                end
-            elseif jlfname == :dotc
-                quote
-                    function dot_pb!!(::NoRData)
-                        GC.@preserve args begin
-                            dv = Base.unsafe_load(_dpresult)
-                            _dDX .+= DY .* dv'
-                            _dDY .+= DX .* dv
-                        end
-                        return tuple_fill(NoRData(), Val(N + 12))
-                    end
-                end
-            else
-                quote
-                    function dot_pb!!(::NoRData)
-                        GC.@preserve args begin
-                            dv = Base.unsafe_load(_dpresult)
-                            _dDX .+= conj.(DY) .* dv
-                            _dDY .+= conj.(DX) .* dv
-                        end
-                        return tuple_fill(NoRData(), Val(N + 12))
-                    end
-                end
+        function dot_pb!!(dv)
+            GC.@preserve args begin
+                dz = $(isreal ? :dv : :(Base.unsafe_load(_dpresult)))
+                _rvs_dot!(BLAS.$jlfname, DX, _dDX, DY, _dDY, dz)
             end
-        )
+            return tuple_fill(NoRData(), Val(N + $(isreal ? 11 : 12)))
+        end
 
         return CoDual(result, NoFData()), dot_pb!!
     end
 end
 
 # Forward `dot` is differentiated at array level: the pointers it lowers to have no dense
-# lanes above width 1. Reverse keeps the pointer rule above.
+# lanes above width 1.
 for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasComplexFloat))
     @eval @is_primitive(
         MinimalCtx,
@@ -702,20 +717,24 @@ function _nrm2_lane(y, X, dX)
     end
     return iszero(y) ? zero(y) : dy / (y * r)
 end
+function _rvs_nrm2(X, dX)
+    y = BLAS.nrm2(X)
+    # Choose the zero subgradient at the zero vector.
+    return y, dy -> (iszero(y) || (dX .+= X .* (dy / y)); nothing)
+end
 function rrule!!(
     ::CoDual{typeof(BLAS.nrm2)},
     n::CoDual{<:Integer},
     X_dX::CoDual{<:Union{Ptr{T},AbstractArray{T}} where {T<:BlasFloat}},
     incx::CoDual{<:Integer},
 )
-    y = BLAS.nrm2(primal(n), primal(X_dX), primal(incx))
-    X, dX = viewify(primal(n), X_dX, primal(incx))
-    function nrm2_pb!!(dy)
-        # Choose the zero subgradient at the zero vector.
-        iszero(y) || (dX .+= X .* (dy / y))
-        return NoRData(), NoRData(), NoRData(), NoRData()
-    end
-    return CoDual(y, NoFData()), nrm2_pb!!
+    y, pb = _rvs_nrm2(viewify(primal(n), X_dX, primal(incx))...)
+    return zero_fcodual(y), dy -> (pb(dy); tuple_fill(NoRData(), Val(4)))
+end
+@is_primitive MinimalCtx ReverseMode Tuple{typeof(BLAS.nrm2),_CPUStridedArray{<:BlasFloat}}
+function rrule!!(::CoDual{typeof(BLAS.nrm2)}, x::CoDual)
+    y, pb = _rvs_nrm2(arrayify(x)...)
+    return zero_fcodual(y), dy -> (pb(dy); tuple_fill(NoRData(), Val(2)))
 end
 
 # `nrm2(x)` lowers to raw pointers, which have no dense lanes above width 1.
@@ -761,40 +780,35 @@ function frule!!(
     BLAS.scal!(n, a, X, incx)
     return X_dX
 end
+function _rvs_scal!(a, X, dX)
+    X_copy = copy(X)
+    BLAS.scal!(a, X)
+    function scal_adjoint()
+        X .= X_copy
+        ∇a = dot(X, dX)
+        BLAS.scal!(a', dX)
+        return ∇a
+    end
+    return scal_adjoint
+end
 function rrule!!(
     ::CoDual{typeof(BLAS.scal!)},
-    _n::CoDual{<:Integer},
-    a_da::CoDual{P},
+    n::CoDual{<:Integer},
+    a::CoDual{P},
     X_dX::CoDual{<:Union{Ptr{P},AbstractArray{P}}},
-    _incx::CoDual{<:Integer},
+    incx::CoDual{<:Integer},
 ) where {P<:BlasFloat}
-
-    # Extract params.
-    n = primal(_n)
-    incx = primal(_incx)
-    a = primal(a_da)
-    X, dX = viewify(n, X_dX, incx)
-
-    # Take a copy of previous state in order to recover it on the reverse pass.
-    X_copy = copy(X)
-
-    # Run primal computation.
-    BLAS.scal!(n, a, primal(X_dX), incx)
-
-    function scal_adjoint(::NoRData)
-
-        # Set primal to previous state.
-        X .= X_copy
-
-        # Compute gradient w.r.t. scaling.
-        ∇a = dot(X, dX)
-
-        # Compute gradient w.r.t. DX.
-        BLAS.scal!(a', dX)
-
-        return NoRData(), NoRData(), ∇a, NoRData(), NoRData()
-    end
-    return X_dX, scal_adjoint
+    pb = _rvs_scal!(primal(a), viewify(primal(n), X_dX, primal(incx))...)
+    return X_dX, (::NoRData) -> (NoRData(), NoRData(), pb(), NoRData(), NoRData())
+end
+@is_primitive(
+    MinimalCtx,
+    ReverseMode,
+    Tuple{typeof(BLAS.scal!),P,_CPUStridedArray{P}} where {P<:BlasFloat},
+)
+function rrule!!(::CoDual{typeof(BLAS.scal!)}, a::CoDual, x::CoDual)
+    pb = _rvs_scal!(primal(a), arrayify(x)...)
+    return x, (::NoRData) -> (NoRData(), pb(), NoRData())
 end
 
 # `BLAS.axpy!` ends at a BLAS foreign call with no Mooncake derivative rule in either mode;
@@ -831,15 +845,17 @@ function frule!!(
         dX = lane_gather!(sX, X_dX, k)
         dY = lane_gather!(sY, Y_dY, k)
 
-        # `axpy!(n, a, x, incx, x, incy)` is a legal call with `X === Y`, in which case
-        # Mooncake's aliasing invariant guarantees `dX === dY`. Accumulating `da*X` into
-        # `dY` first would then corrupt the value the second call below reads as `dX`, so
-        # copy the source tangent first whenever that's the case.
-        dX_source = X === Y ? copy(dX) : dX
+        # The first call below overwrites `dY`: if `dX` is `dY`, copy the elements `axpy!`
+        # reads, in its order, so that pointers and negative increments work.
+        dX_source, inc = if dX === dY
+            BLAS.blascopy!(n, dX, incx, Vector{P}(undef, max(n, 0)), 1), 1
+        else
+            dX, incx
+        end
 
         # Fréchet derivative of Y_new = a*X + Y: dY_new = da*X + a*dX + dY.
         BLAS.axpy!(n, tangent(a_da, k), X, incx, dY, incy)
-        BLAS.axpy!(n, a, dX_source, incx, dY, incy)
+        BLAS.axpy!(n, a, dX_source, inc, dY, incy)
         lane_scatter!(Y_dY, sY, k)
     end
 
@@ -847,43 +863,49 @@ function frule!!(
     BLAS.axpy!(n, a, X, incx, Y, incy)
     return Y_dY
 end
-function rrule!!(
-    ::CoDual{typeof(BLAS.axpy!)},
-    _n::CoDual{<:Integer},
-    a_da::CoDual{P},
-    X_dX::CoDual{<:Union{Ptr{P},AbstractArray{P}}},
-    _incx::CoDual{<:Integer},
-    Y_dY::CoDual{<:Union{Ptr{P},AbstractArray{P}}},
-    _incy::CoDual{<:Integer},
-) where {P<:BlasFloat}
-
-    # Extract params.
-    n = primal(_n)
-    incx = primal(_incx)
-    incy = primal(_incy)
-    a = primal(a_da)
-    X, dX = viewify(n, X_dX, incx)
-    Y, dY = viewify(n, Y_dY, incy)
-
-    # Take a copy of previous state in order to recover it on the reverse pass.
+function _rvs_axpy!(a, X, dX, Y, dY)
     Y_copy = copy(Y)
-
-    # Run primal computation.
-    BLAS.axpy!(n, a, primal(X_dX), incx, primal(Y_dY), incy)
-
-    function axpy_adjoint(::NoRData)
-
-        # Set primal to previous state.
+    BLAS.axpy!(a, X, Y)
+    function axpy_adjoint()
         Y .= Y_copy
-
-        # Compute gradient w.r.t. the scaling and w.r.t. DX; DY's own cotangent is already
-        # `dY`, unchanged, since `Y_new` aliases it and the identity term needs no action.
+        # `dY` is already the cotangent of the old `Y`.
         ∇a = dot(X, dY)
         dX .+= a' .* dY
-
-        return NoRData(), NoRData(), ∇a, NoRData(), NoRData(), NoRData(), NoRData()
+        return ∇a
     end
-    return Y_dY, axpy_adjoint
+    return axpy_adjoint
+end
+function rrule!!(
+    ::CoDual{typeof(BLAS.axpy!)},
+    n::CoDual{<:Integer},
+    a::CoDual{P},
+    X_dX::CoDual{<:Union{Ptr{P},AbstractArray{P}}},
+    incx::CoDual{<:Integer},
+    Y_dY::CoDual{<:Union{Ptr{P},AbstractArray{P}}},
+    incy::CoDual{<:Integer},
+) where {P<:BlasFloat}
+    X, dX = viewify(primal(n), X_dX, primal(incx))
+    Y, dY = viewify(primal(n), Y_dY, primal(incy))
+    pb = _rvs_axpy!(primal(a), X, dX, Y, dY)
+    no = NoRData()
+    return Y_dY, (::NoRData) -> (no, no, pb(), no, no, no, no)
+end
+@is_primitive(
+    MinimalCtx,
+    ReverseMode,
+    Tuple{
+        typeof(BLAS.axpy!),
+        Union{Integer,IEEEFloat,Complex{<:IEEEFloat}},
+        _CPUStridedArray{P},
+        _CPUStridedArray{P},
+    } where {P<:BlasFloat},
+)
+function rrule!!(
+    ::CoDual{typeof(BLAS.axpy!)}, a::CoDual, x::CoDual{<:AbstractArray{P}}, y::CoDual
+) where {P}
+    # The operands may differ in shape.
+    pb = _rvs_axpy!(P(primal(a)), map(vec, arrayify(x))..., map(vec, arrayify(y))...)
+    return y, (::NoRData) -> (NoRData(), _coef_rdata(primal(a), pb()), NoRData(), NoRData())
 end
 
 #
@@ -2551,6 +2573,32 @@ function derived_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloat})
             randn(rng, P, 8),
         ),
     )
+
+    # Hessians reach `axpy!` with `x === y` as pointers. OpenBLAS returns a wrong complex
+    # result for it on x86_64.
+    if P <: BlasRealFloat
+        self_axpy!(a, x) = (y=view(x, 2:-1:1); BLAS.axpy!(a, y, y); x)
+        opts = (mode=ForwardMode, chunk_size=1)
+        push!(test_cases, (false, :none, opts, self_axpy!, P(2), P[3, 4]))
+    end
+
+    # A vector may grow between a level-1 call and its pullback. The operands of `dot` may
+    # differ in shape, and the coefficient of `axpy!` may be of another type.
+    grow_after(f, x) = (b=2 .* x; y=f(b); append!(b, x); (y, b))
+    dot1, dot2 = P <: BlasRealFloat ? (BLAS.dot, BLAS.dot) : (BLAS.dotc, BLAS.dotu)
+    M(b) = [b[1] b[3]; b[2] b[4]]
+    for f in (
+        b -> dot1(b, M(b)) * dot2(view(b, 1:2), view(M(b), 1, :)),
+        b -> BLAS.nrm2(b) * BLAS.nrm2(view(b, 3:-2:1)),
+        function (b)
+            BLAS.scal!(b[1], b)
+            BLAS.axpy!(real(b[2]), view(b, 1:1), view(b, 3:3))
+            BLAS.axpy!(2, view(b, 1:1), view(b, 4:4))
+            return nothing
+        end,
+    )
+        push!(test_cases, (false, :none, (mode=ReverseMode,), grow_after, f, P[3, 4, 5, 6]))
+    end
 
     #
     # BLAS LEVEL 3
