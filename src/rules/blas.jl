@@ -278,6 +278,72 @@ function _dual_leaf(
 end
 _dual_leaf(x, V::ImmutableDual) = _dual_leaf(parent(x), V.fields.parent)
 
+# Dense `(rows, N, cols)` scratch with `f!(op(lane k))` at `S[:, k, :]`: one call applies a
+# factor to all lanes, on `_flat(S, 'L')` from the left or `_flat(S, 'R')` from the right.
+function _lanes(f!, x::Lifted{<:AbstractVecOrMat{T},N}, t::Char='N') where {T,N}
+    p = primal(x)
+    r, c = t == 'N' ? (size(p, 1), size(p, 2)) : (size(p, 2), size(p, 1))
+    S = Array{T,3}(undef, r, N, c)
+    for k in 1:N
+        l, Sk = _blas_lane_partial(x, k), view(S,:,k,:)
+        if t == 'N'
+            copyto!(Sk, l)
+        elseif t == 'T'
+            transpose!(Sk, l)
+        else
+            adjoint!(Sk, l)
+        end
+        f!(Sk)
+    end
+    return S
+end
+_lanes(x::Lifted, t::Char='N') = _lanes(identity, x, t)
+# Not `reshape(S, r, :)`: with `r == 0`, `:` resolves to 0 rather than `N * c`.
+function _flat(S, side::Char)
+    r, N, c = size(S)
+    return side == 'L' ? reshape(S, r, N * c) : reshape(S, r * N, c)
+end
+function _scatter_lanes!(x::Lifted{<:AbstractArray,N}, S) where {N}
+    for k in 1:N
+        copyto!(_blas_lane_partial(x, k), view(S,:,k,:))
+    end
+    return x
+end
+# `S[:, k, :] += dc * g()` for each lane `dc` of the scalar `c`; `g` runs at most once.
+function _axpy_lanes!(S, c::Lifted{<:Any,N}, g) where {N}
+    dcs = ntuple(k -> tangent(c, k), Val(N))
+    all(iszero, dcs) && return S
+    X = g()
+    for k in 1:N
+        iszero(dcs[k]) || (view(S,:,k,:) .+= dcs[k] .* X)
+    end
+    return S
+end
+# In each lane, `S += s * D * op(Y)`, or `S += s * op(Y) * D` for side `'R'`.
+function _lanemul!(side::Char, s, D, Y, S, tY::Char='N')
+    o = one(eltype(S))
+    side == 'L' && return BLAS.gemm!('N', tY, s, _flat(D, 'R'), Y, o, _flat(S, 'R'))
+    return BLAS.gemm!(tY, 'N', s, Y, _flat(D, 'L'), o, _flat(S, 'L'))
+end
+
+# As `_lanemul!` for the triangle of each lane of `dA`, strict if `diag == 'U'`. A dense
+# product, or `trmm!` on a vector, would multiply structural zeros by an infinite `Y`.
+function _trimul!(side::Char, uplo::Char, t::Char, diag::Char, s, dA::Lifted, Y, S)
+    D, W = lane_scratch(dA), similar(Y)
+    for k in axes(S, 2)
+        dAk = lane_gather!(D, dA, k)
+        W .= s .* Y
+        if Y isa AbstractVector
+            BLAS.trmv!(uplo, t, diag, dAk, W)
+        else
+            BLAS.trmm!(side, uplo, t, diag, one(eltype(W)), dAk, W)
+        end
+        diag == 'U' && (W .-= s .* Y)
+        view(S,:,k,:) .+= W
+    end
+    return S
+end
+
 """
     densify_tangent(dx)
 
@@ -1312,15 +1378,14 @@ end
     tB = _blas_flag(transB)
     α, β = primal(alpha), primal(beta)
     A, B, C = primal(A_dA), primal(B_dB), primal(C_dC)
-    sA, sB, sC = lane_scratch(A_dA), lane_scratch(B_dB), lane_scratch(C_dC)
 
     # Tangents (product rule)
     # d(α*op(A)*op(B) + β*C) = dα*op(A)*op(B) + α*op(dA)*op(B) + α*op(A)*op(dB) + dβ*C + β*dC
-    for k in 1:N
-        mA, dA = matrixify(A, lane_gather!(sA, A_dA, k))
-        mB, dB = matrixify(B, lane_gather!(sB, B_dB, k))
-        dC = lane_gather!(sC, C_dC, k)
-        dα, dβ = tangent(alpha, k), tangent(beta, k)
+    if N == 1
+        mA, dA = matrixify(A, _blas_lane_partial(A_dA, 1))
+        mB, dB = matrixify(B, _blas_lane_partial(B_dB, 1))
+        dC = _blas_lane_partial(C_dC, 1)
+        dα, dβ = tangent(alpha, 1), tangent(beta, 1)
         BLAS.gemm!(tA, tB, α, dA, mB, β, dC)      # α*op(dA)*op(B) + β*dC
         BLAS.gemm!(tA, tB, α, mA, dB, one(T), dC) # α*op(A)*op(dB) + 1*dC
 
@@ -1333,7 +1398,13 @@ end
                 dC[n] += dβ * C[n]
             end
         end
-        lane_scatter!(sC, C_dC, k)
+    else
+        dC = _lanes(C_dC)
+        BLAS.gemm!(tA, 'N', α, A, _flat(_lanes(B_dB, tB), 'L'), β, _flat(dC, 'L'))
+        _lanemul!('L', α, _lanes(A_dA, tA), B, dC, tB)
+        _axpy_lanes!(dC, alpha, () -> BLAS.gemm!(tA, tB, one(T), A, B, zero(T), similar(C)))
+        _axpy_lanes!(dC, beta, () -> C)
+        _scatter_lanes!(C_dC, dC)
     end
 
     # Primal
@@ -1465,14 +1536,13 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
         ul = primal(uplo)
         α, β = primal(alpha), primal(beta)
         A, B, C = primal(A_dA), primal(B_dB), primal(C_dC)
-        sA, sB, sC = lane_scratch(A_dA), lane_scratch(B_dB), lane_scratch(C_dC)
 
         # Compute Fréchet derivative.
-        for k in 1:N
-            dA = lane_gather!(sA, A_dA, k)
-            dB = lane_gather!(sB, B_dB, k)
-            dC = lane_gather!(sC, C_dC, k)
-            dα, dβ = tangent(alpha, k), tangent(beta, k)
+        if N == 1
+            dA = _blas_lane_partial(A_dA, 1)
+            dB = _blas_lane_partial(B_dB, 1)
+            dC = _blas_lane_partial(C_dC, 1)
+            dα, dβ = tangent(alpha, 1), tangent(beta, 1)
             BLAS.$fname(s, ul, α, A, dB, β, dC)
             BLAS.$fname(s, ul, α, dA, B, one(T), dC)
             if !iszero(dα)
@@ -1483,7 +1553,21 @@ for (fname, elty) in ((:(symm!), BlasFloat), (:(hemm!), BlasComplexFloat))
                     dC[n] += dβ * C[n]
                 end
             end
-            lane_scatter!(sC, C_dC, k)
+        else
+            dC = _lanes(C_dC)
+            BLAS.$fname(s, ul, α, A, _flat(_lanes(B_dB), s), β, _flat(dC, s))
+            if !iszero(α)
+                dA = _lanes(A_dA) do S
+                    LinearAlgebra.copytri!(S, ul, $isherm)
+                    $(isherm ? :(real_diag!(S)) : nothing)
+                end
+                _lanemul!(s, α, dA, B, dC)
+            end
+            _axpy_lanes!(
+                dC, alpha, () -> BLAS.$fname(s, ul, one(T), A, B, zero(T), similar(C))
+            )
+            _axpy_lanes!(dC, beta, () -> C)
+            _scatter_lanes!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1602,13 +1686,12 @@ for (fname, elty, relty) in (
         t = _blas_flag(_t)
         α, β = primal(α_dα), primal(β_dβ)
         A, C = primal(A_dA), primal(C_dC)
-        sA, sC = lane_scratch(A_dA), lane_scratch(C_dC)
 
         # Compute Fréchet derivative.
-        for k in 1:N
-            mA, dA = matrixify(A, lane_gather!(sA, A_dA, k))
-            dC = lane_gather!(sC, C_dC, k)
-            dα, dβ = tangent(α_dα, k), tangent(β_dβ, k)
+        if N == 1
+            mA, dA = matrixify(A, _blas_lane_partial(A_dA, 1))
+            dC = _blas_lane_partial(C_dC, 1)
+            dα, dβ = tangent(α_dα, 1), tangent(β_dβ, 1)
             BLAS.$(isherm ? :her2k! : :syr2k!)(uplo, t, $elty(α), mA, dA, β, dC)
             iszero(dα) || BLAS.$fname(uplo, t, dα, mA, one($relty), dC)
             if !iszero(dβ)
@@ -1617,7 +1700,34 @@ for (fname, elty, relty) in (
             # BLAS will zero out the imaginary parts on the diagonal of C,
             # do the same on the tangent
             $(isherm ? :(real_diag!(dC)) : :())
-            lane_scatter!(sC, C_dC, k)
+        else
+            # On the `uplo` triangle, dC = G + Gᴴ + β dC + dβ C + dα X with
+            # G = α op(dA) op(A)ᴴ, X = op(A) op(A)ᴴ (ᵀ for syrk).
+            dC = _lanes(C_dC)
+            G = similar(dC)
+            tA = t == 'N' ? $(isherm ? 'C' : 'T') : 'N'
+            BLAS.gemm!(
+                'N',
+                tA,
+                $elty(α),
+                _flat(_lanes(A_dA, t), 'R'),
+                A,
+                zero($elty),
+                _flat(G, 'R'),
+            )
+            iszero(α) && fill!(G, zero($elty))
+            X, n = similar(C), size(C, 1)
+            all(k -> iszero(tangent(α_dα, k)), 1:N) ||
+                BLAS.$fname(uplo, t, one($relty), A, zero($relty), X)
+            @inbounds for j in 1:n, k in 1:N, i in (uplo == 'U' ? (1:j) : (j:n))
+                v = G[i, k, j] + $(isherm ? :(conj(G[j, k, i])) : :(G[j, k, i]))
+                iszero(β) || (v += β * dC[i, k, j])
+                dα, dβ = tangent(α_dα, k), tangent(β_dβ, k)
+                iszero(dα) || (v += dα * X[i, j])
+                iszero(dβ) || (v += dβ * C[i, j])
+                dC[i, k, j] = $(isherm ? :(i == j ? real(v) : v) : :v)
+            end
+            _scatter_lanes!(C_dC, dC)
         end
 
         # Run primal computation.
@@ -1709,23 +1819,18 @@ function frule!!(
     diag = _blas_flag(_diag)
     α = primal(α_dα)
     A, B = primal(A_dA), primal(B_dB)
-    sA, sB = lane_scratch(A_dA), lane_scratch(B_dB)
 
-    # Compute Fréchet derivative.
+    # For side 'L', dB := op(A) (α dB + dα B) + α op(dA) B.
+    dB = _lanes(B_dB)
+    iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
+    _axpy_lanes!(dB, α_dα, () -> B)
+    BLAS.trmm!(side, uplo, ta, diag, one(P), A, _flat(dB, side))
+    iszero(α) || _trimul!(side, uplo, ta, diag, α, A_dA, B, dB)
     for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        dB = lane_gather!(sB, B_dB, k)
-        dα = tangent(α_dα, k)
-        BLAS.trmm!(side, uplo, ta, diag, α, A, dB)
-        dB .+= BLAS.trmm!(side, uplo, ta, diag, α, dA, copy(B))
-        if diag == 'U'
-            dB .-= α .* B
-        end
-        if !iszero(dα)
-            dB .+= BLAS.trmm!(side, uplo, ta, diag, dα, A, copy(B))
-        end
-        lane_scatter!(sB, B_dB, k)
+        # As with a zero scale in BLAS, a non-finite `A` does not reach these lanes.
+        iszero(α) && iszero(tangent(α_dα, k)) && fill!(view(dB,:,k,:), zero(P))
     end
+    _scatter_lanes!(B_dB, dB)
 
     # Compute primal.
     BLAS.trmm!(side, uplo, ta, diag, α, A, B)
@@ -1821,26 +1926,15 @@ function frule!!(
     diag = _blas_flag(_diag)
     α = primal(α_dα)
     A, B = primal(A_dA), primal(B_dB)
-    sA, sB = lane_scratch(A_dA), lane_scratch(B_dB)
 
-    # Compute Fréchet derivative.
-    for k in 1:N
-        dA = lane_gather!(sA, A_dA, k)
-        dB = lane_gather!(sB, B_dB, k)
-        BLAS.trsm!(side, uplo, trans, diag, α, A, dB)
-        tmp = copy(B)
-        trsm!(side, uplo, trans, diag, one(P), A, tmp) # tmp now contains inv(A) B.
-        dB .+= tangent(α_dα, k) .* tmp
-
-        tmp2 = copy(tmp)
-        BLAS.trmm!(side, uplo, trans, diag, α, dA, tmp) # tmp now contains α dA inv(A) B.
-        if diag == 'U'
-            tmp .-= α .* tmp2
-        end
-        BLAS.trsm!(side, uplo, trans, diag, one(P), A, tmp) # tmp is now α inv(A) dA inv(A) B.
-        dB .-= tmp
-        lane_scatter!(sB, B_dB, k)
-    end
+    # With Y = op(A) \ B (side 'L'), dB := dα Y + op(A) \ (α dB - α op(dA) Y).
+    dB = _lanes(B_dB)
+    iszero(α) ? fill!(dB, zero(P)) : isone(α) || (dB .*= α)
+    Y = BLAS.trsm(side, uplo, trans, diag, one(P), A, B)
+    iszero(α) || _trimul!(side, uplo, trans, diag, -α, A_dA, Y, dB)
+    BLAS.trsm!(side, uplo, trans, diag, one(P), A, _flat(dB, side))
+    _axpy_lanes!(dB, α_dα, () -> Y)
+    _scatter_lanes!(B_dB, dB)
 
     # Run primal computation.
     BLAS.trsm!(side, uplo, trans, diag, α, A, B)
@@ -1969,6 +2063,13 @@ function blas_vectors(rng::AbstractRNG, P::Type{<:BlasFloat}, p::Int; only_conti
     return xs
 end
 
+# With an upper triangular `A`, an infinite `B[1, 1]` cannot reach row 3 of any lane of `B`.
+function _finite_row3_oracle(mode, f, x...)
+    s = map(z -> TestUtils._seed_lifted(Val(8), Xoshiro(1), z), (f, x...))
+    frule!!(s...)
+    return all(k -> all(isfinite, tangent(s[end], k)[3, :]), 1:8)
+end
+
 # BLAS tests are split by element type so that arrays for each precision can be GC'd
 # before the next precision's arrays are allocated.
 function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloat})
@@ -2026,6 +2127,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloa
                 2,
             ),
         )
+        # `A * B` overflows unless `α` or `dα` scales it first.
+        opts = (mode=ForwardMode, oracle=_finite_row3_oracle)
+        α, A, B = 1e-200, fill(1e10, 3, 3), [Inf; 1e300; 1e300;;]
+        args = ('L', 'U', 'N', 'N', CoDual(α, α), CoDual(A, A), B)
+        push!(regressions, (false, :none, opts, BLAS.trmm!, args...))
     end
     test_cases = vcat(
         regressions,
@@ -2239,6 +2345,23 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloa
                     (
                         false, perf_flag, nothing, BLAS.gemm!, tA, 'N', a_da, A, B, b_db, C
                     )
+                end
+            end
+        end...,
+    )
+
+    # symm! / hemm!
+    test_cases = append!(
+        test_cases,
+        let
+            rng = rng_ctor(123462)
+            fs = P <: BlasRealFloat ? [BLAS.symm!] : [BLAS.symm!, BLAS.hemm!]
+            map_prod(fs, ['L', 'R'], uplos) do (f, side, ul)
+                R = side == 'L' ? 3 : 2
+                As, Bs = blas_matrices(rng, P, R, R), blas_matrices(rng, P, 3, 2)
+                return map(As, Bs, blas_matrices(rng, P, 3, 2)) do A, B, C
+                    α, β = randn(rng, P, 2)
+                    (false, perf_flag, nothing, f, side, ul, α, A, B, β, C)
                 end
             end
         end...,
