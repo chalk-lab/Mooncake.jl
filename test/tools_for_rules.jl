@@ -109,7 +109,7 @@ end
 @from_chainrules DefaultCtx Tuple{typeof(test_nothing)} false
 
 # Unlike `nothing`, a float with a CRC.NoTangent result still needs a differentiable V
-# at both width 1 (`lift`) and wider widths (`_lift_from_lanes`).
+# at both width 1 (`lift`) and wider widths (`lift_lanes`).
 test_nondiff_float(x::Float64) = floor(x)
 
 CRC.frule((_, _), ::typeof(test_nondiff_float), x::Float64) = (floor(x), CRC.NoTangent())
@@ -427,31 +427,29 @@ end
 
         @testset "@from_chainrules width>1 unsupported result errors loudly" begin
             # NamedTuple works via width-1 `lift` but needs a clear wider-width error.
-            @test_throws ArgumentError Mooncake._lift_from_lanes(
+            @test_throws ArgumentError Mooncake.lift_lanes(
                 (a=1.0, b=2.0), ((a=0.1, b=0.2), (a=0.3, b=0.4))
             )
             # Conflicting lanes for one storage raise, as `lift` does at width 1.
             y = [2.0]
-            @test_throws "conflicting tangents" Mooncake._lift_from_lanes(
+            @test_throws "conflicting tangents" Mooncake.lift_lanes(
                 (y, y), (([1.0], [2.0]), ([1.0], [2.0]))
             )
             for wrap in (identity, tuple, Ref), order in (identity, reverse)
                 p = order((wrap(y), y))
                 lane = order((NoTangent(), [1.0]))
-                @test_throws "conflicting tangents" Mooncake._lift_from_lanes(
-                    p, (lane, lane)
-                )
+                @test_throws "conflicting tangents" Mooncake.lift_lanes(p, (lane, lane))
                 lane = order((NoTangent(), [0.0]))
-                z = Mooncake._lift_from_lanes(p, (lane, lane))
+                z = Mooncake.lift_lanes(p, (lane, lane))
                 @test has_equal_data(tangent(z, 1), zero_tangent(p))
             end
             # Positions over one array share partials, as after `lift`.
-            z = Mooncake._lift_from_lanes((y, y), (([1.0], [1.0]), ([3.0], [3.0])))
+            z = Mooncake.lift_lanes((y, y), (([1.0], [1.0]), ([3.0], [3.0])))
             Mooncake.tangent_view(tangent(z)[2], 2) .= 5.0
             @test tangent(z, 1) == ([1.0], [1.0]) && tangent(z, 2) == ([5.0], [5.0])
             # A float's `NoTangent` lane beside an array is zero, not a conflict.
             lanes = ((NoTangent(), [1.0]), (NoTangent(), [3.0]))
-            @test tangent(Mooncake._lift_from_lanes((1.0, [2.0]), lanes), 2) == (0.0, [3.0])
+            @test tangent(Mooncake.lift_lanes((1.0, [2.0]), lanes), 2) == (0.0, [3.0])
         end
 
         @testset "increment_and_get_rdata!(f, r, t) specialized dispatches" begin

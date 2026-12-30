@@ -105,7 +105,7 @@ function frule!!(
         dA = _dense(lane_gather!(sA, A_dA, k))
         mul!(similar(Y), Y, dA * Y, -one(P), zero(P))
     end
-    return _lift_from_lanes(Y, dYs)
+    return lift_lanes(Y, dYs)
 end
 function rrule!!(
     ::CoDual{typeof(inv)}, A_dA::CoDual{<:DenseMat{P}}
@@ -150,11 +150,11 @@ function frule!!(
     d, G = _det_and_grad(A)
     dds = map(dA -> dot(G, dA), dAs)
     F = lu(Matrix{P}(A); check=false)
-    issuccess(F) || return _lift_from_lanes(
+    issuccess(F) || return lift_lanes(
         (d, G), map((dd, dA) -> (dd, _cofactor_derivative(A, dA)), dds, dAs)
     )
     W = ldiv!(F', Matrix{P}(I, size(A)))
-    return _lift_from_lanes(
+    return lift_lanes(
         (d, G), map((dd, dA) -> (dd, dd .* W .- d .* (W * dA' * W)), dds, dAs)
     )
 end
@@ -180,7 +180,7 @@ function frule!!(
 ) where {P<:BlasRealFloat}
     A, dAs = arrayify(A_dA)
     d, G = _det_and_grad(A)
-    return _lift_from_lanes(d, map(dA -> dot(G, dA), dAs))
+    return lift_lanes(d, map(dA -> dot(G, dA), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -217,7 +217,7 @@ function frule!!(
 ) where {P<:BlasRealFloat}
     A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
-    return _lift_from_lanes((ld, s, G), map(dA -> (dot(G, dA), zero(s), -G * dA' * G), dAs))
+    return lift_lanes((ld, s, G), map(dA -> (dot(G, dA), zero(s), -G * dA' * G), dAs))
 end
 
 @is_primitive MinimalCtx Tuple{typeof(logabsdet),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
@@ -227,7 +227,7 @@ function frule!!(
     A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
     foreach(dA -> _check_logabsdet(s, dA), dAs)
-    return _lift_from_lanes((ld, s), map(dA -> (dot(G, dA), zero(s)), dAs))
+    return lift_lanes((ld, s), map(dA -> (dot(G, dA), zero(s)), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(logabsdet)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -313,7 +313,7 @@ function _ldiv_lift(F, A, B, A_dA::Lifted{<:Any,N}, B_dB) where {N}
         dA = _dense(lane_gather!(sA, A_dA, k))
         _like(Bp, _ldiv_jvp(F, A, B, X, dA, last(matrixify(Bp, lane_gather!(sB, B_dB, k)))))
     end
-    return _lift_from_lanes(_like(Bp, X), dXs)
+    return lift_lanes(_like(Bp, X), dXs)
 end
 function _ldiv_jvp(F, A, B, X, dA, dB)
     m, n = size(A)

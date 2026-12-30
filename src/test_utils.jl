@@ -632,7 +632,7 @@ function _seed_lifted(::Val{N}, rng::AbstractRNG, z) where {N}
     z isa Lifted && throw(ArgumentError("a `Lifted` argument needs `chunk_size=$N`"))
     z isa CoDual || return randn_lifted(Val(N), rng, z)
     N == 1 && return lift(primal(z), tangent(z))
-    return Mooncake._lift_from_lanes(primal(z), ntuple(k -> k * tangent(z), Val(N)))
+    return Mooncake.lift_lanes(primal(z), ntuple(k -> k * tangent(z), Val(N)))
 end
 
 # Recursive inner-value check; the `Lifted` constructor checks only the top level.

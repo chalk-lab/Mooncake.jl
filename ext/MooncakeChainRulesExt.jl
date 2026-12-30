@@ -20,7 +20,7 @@ import Mooncake:
     rrule!!,
     tangent,
     tangent_view,
-    _lift_from_lanes
+    lift_lanes
 
 @is_primitive MinimalCtx Tuple{typeof(exp),Matrix{<:IEEEFloat}}
 
@@ -47,7 +47,7 @@ function frule!!(
         )
     end
     Y = first(Ys[1])
-    return _lift_from_lanes(Y, map(last, Ys))
+    return lift_lanes(Y, map(last, Ys))
 end
 
 function rrule!!(::CoDual{typeof(exp)}, X::CoDual{Matrix{P}}) where {P<:IEEEFloat}

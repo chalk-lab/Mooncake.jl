@@ -562,7 +562,7 @@ function frule!!(
             tangent(t, k)
         end
     end
-    return _lift_from_lanes(nan_tangent_guard(primal(dy), primal(t)), dt)
+    return lift_lanes(nan_tangent_guard(primal(dy), primal(t)), dt)
 end
 
 """
@@ -654,7 +654,7 @@ end
         CRC.frule(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
     end
     Ω = lanes[1][1]
-    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
+    return lift_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
 end
 
 @inline function _frule_wrapper_kw(::Val{1}, fargs)
@@ -672,19 +672,21 @@ end
         Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
     end
     Ω = lanes[1][1]
-    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
+    return lift_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
 end
 
 """
-    _lift_from_lanes(y, dys::NTuple{N})
+    lift_lanes(y, dys::NTuple{N})
 
-Return the width-`N` slot of `y` whose lane `k` is `dys[k]`, a reverse-mode tangent of `y`.
+Return the width-`N` [`Lifted`](@ref) slot of `y`, where lane `k` is a copy of `dys[k]`, a
+reverse-mode tangent of `y`. The slot holds `y` itself, not a copy.
 
-So `tangent(slot, k) == dys[k]`; `NoTangent()` in every lane is a zero direction. The slot
-aliases `y` and copies the lanes. `y` is a real or complex number, a dense array of them, or
-a tuple of these; [`lift`](@ref) accepts more types, at width 1.
+`y` is an IEEE or BFloat16 number, a complex IEEE number, a dense array of these, or a
+(nested) tuple of them. Any `y` is allowed if every lane is `NoTangent()`, which gives a
+zero derivative. Other types, and lanes whose axes differ from those of `y`, throw. At
+width 1, [`lift`](@ref) accepts more types.
 """
-@inline function _lift_from_lanes(y::P, dys::NTuple{N,Any}) where {P,N}
+@inline function lift_lanes(y::P, dys::NTuple{N,Any}) where {P,N}
     return Lifted{P,N}(y, _dual_from_lanes(dual_type(Val(N), P), y, dys))
 end
 
@@ -724,7 +726,7 @@ function _dual_from_lanes(::Type, y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) whe
 end
 _dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
 function _dual_from_lanes(::Type, y::Tuple, dys::NTuple{N,Tuple}) where {N}
-    v = map((yi, lanes...) -> tangent(_lift_from_lanes(yi, lanes)), y, dys...)
+    v = map((yi, lanes...) -> tangent(lift_lanes(yi, lanes)), y, dys...)
     _may_share_storage(_tuple_leaves(y)) || return v
     # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
     # `lift` refuses lanes that differ there.
@@ -734,7 +736,7 @@ end
 # Width 1's `lift` accepts more shapes, so say which ones a wider result may have.
 @noinline function _dual_from_lanes(::Type, y, ::Tuple)
     msg =
-        "`_lift_from_lanes` supports results that are " *
+        "`lift_lanes` supports results that are " *
         "real or complex IEEE-float scalars, dense `Array`s of those, tuples of those, " *
         "or fully non-differentiable; got an unsupported result of type $(typeof(y)) " *
         "(`@from_chainrules` rules reach this at chunk width > 1). " *

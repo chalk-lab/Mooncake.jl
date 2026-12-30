@@ -93,7 +93,7 @@ import Mooncake:
     Nfwd,
     ImmutableDual,
     zero_lifted,
-    _lift_from_lanes,
+    lift_lanes,
     _typeof
 
 import Mooncake.TestUtils:
@@ -361,8 +361,8 @@ end
     x::A, ẋ::A, c::Union{Nothing,IdDict}
 ) where {A<:_CuDualArray}
     Mooncake._check_seed_size(x, ẋ)
-    c === nothing && return _lift_from_lanes(x, (ẋ,))
-    v = _cu_shared_dual(() -> tangent(_lift_from_lanes(x, (ẋ,))), Val(1), x, c)
+    c === nothing && return lift_lanes(x, (ẋ,))
+    v = _cu_shared_dual(() -> tangent(lift_lanes(x, (ẋ,))), Val(1), x, c)
     Mooncake._check_seed!(c, _cu_window(x), 0, ẋ)
     return Lifted{A,1}(x, v)
 end
@@ -1094,7 +1094,7 @@ function frule!!(
     y = px[pidx]
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> x_partials[k][pidx], Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(getindex)},
@@ -1135,7 +1135,7 @@ function frule!!(
     y = primal(x)[I...]
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> x_partials[k][I...], Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 
 function rrule!!(
@@ -1194,7 +1194,7 @@ function frule!!(
             return real(dot(px ./ y, Nfwd.tangent_view(tangent(x), k)))
         end
     end
-    return _lift_from_lanes(y, dy_lanes)
+    return lift_lanes(y, dy_lanes)
 end
 function rrule!!(::CoDual{typeof(norm)}, x::CoDual{<:CuMaybeComplexArray})
     px, dx = arrayify(x)
@@ -1225,7 +1225,7 @@ function frule!!(
         Array(transpose(dxs) * vec(py) + transpose(dys) * vec(px))
     end
     dz_lanes = ntuple(k -> dz[k], Val(Nw))
-    return _lift_from_lanes(z, dz_lanes)
+    return lift_lanes(z, dz_lanes)
 end
 function rrule!!(
     ::CoDual{typeof(dot)}, x::CoDual{<:CuFloatArray}, y::CoDual{<:CuFloatArray}
@@ -1357,7 +1357,7 @@ function frule!!(
     )
     y = (m, ind)
     return Lifted{typeof(y),Nw}(
-        y, (tangent(_lift_from_lanes(m, lanes)), tangent(zero_lifted(Val(Nw), ind)))
+        y, (tangent(lift_lanes(m, lanes)), tangent(zero_lifted(Val(Nw), ind)))
     )
 end
 
@@ -1374,13 +1374,13 @@ for (_fn, _find, _beat) in ((:maximum, :findmax, :<), (:minimum, :findmin, :>))
         if isempty(px)
             y_e = $_fn(px)
             zs = ntuple(_ -> zero(eltype(px)), Val(Nw))
-            return _lift_from_lanes(y_e, zs)
+            return lift_lanes(y_e, zs)
         end
         y, ind = $_find(px)
         dy_lanes = ntuple(
             k -> sum(x_partials[k] .* (CartesianIndices(px) .== _winner(ind))), Val(Nw)
         )
-        return _lift_from_lanes(y, dy_lanes)
+        return lift_lanes(y, dy_lanes)
     end
     @eval function rrule!!(::CoDual{typeof($_fn)}, x::CoDual{<:CuFloatArray})
         px, dx = arrayify(x)
@@ -1410,7 +1410,7 @@ for (_fn, _find, _beat) in ((:maximum, :findmax, :<), (:minimum, :findmin, :>))
                     _kw_init_jvp(zero_tangent(y_e), _kw_init_tangent(tangent(kw, k)), true),
                 Val(Nw),
             )
-            return _lift_from_lanes(y_e, lanes)
+            return lift_lanes(y_e, lanes)
         end
         m, ind = _minmax_find($_fn, $_find, px, dims)
         if _minmax_kw_is_plain(pkw)
@@ -1426,7 +1426,7 @@ for (_fn, _find, _beat) in ((:maximum, :findmax, :<), (:minimum, :findmin, :>))
                 ),
                 Val(Nw),
             )
-            return _lift_from_lanes(m, lanes)
+            return lift_lanes(m, lanes)
         end
         # Preserve init's value/type and unsupported-keyword errors.
         y = $_fn(px; pkw...)
@@ -1451,7 +1451,7 @@ for (_fn, _find, _beat) in ((:maximum, :findmax, :<), (:minimum, :findmin, :>))
             end
             _kw_init_jvp(masked, _kw_init_tangent(tangent(kw, k)), .!won)
         end
-        return _lift_from_lanes(y, lanes)
+        return lift_lanes(y, lanes)
     end
     @eval function rrule!!(
         ::CoDual{typeof(Core.kwcall)},
@@ -1552,7 +1552,7 @@ function frule!!(
     dxs = _lane_columns(x)
     dy = Nw == 1 ? (sum(vec(dxs) .* vec(excl)),) : Array(transpose(dxs) * vec(excl))
     dy_lanes = ntuple(k -> dy[k], Val(Nw))
-    return _lift_from_lanes(y, dy_lanes)
+    return lift_lanes(y, dy_lanes)
 end
 function rrule!!(::CoDual{typeof(prod)}, x::CoDual{<:CuMaybeComplexArray})
     px, dx = arrayify(x)
@@ -1599,7 +1599,7 @@ function frule!!(
         dy = _kw_init_jvp(dy, dinits[k], init_partial)
         dims isa Colon ? eltype(y)(dy) : broadcast!(identity, similar(y), dy)
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -1641,7 +1641,7 @@ function frule!!(
     y = cumsum(px; kw...)
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> cumsum(x_partials[k]; kw...), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(::CoDual{typeof(cumsum)}, x::CoDual{<:CuMaybeComplexArray}; kw...)
     px, dx = arrayify(x)
@@ -1700,7 +1700,7 @@ function frule!!(
             )
         return dy
     end
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(::CoDual{typeof(cumprod)}, x::CoDual{<:CuMaybeComplexArray}; kw...)
     px, dx = arrayify(x)
@@ -1795,7 +1795,7 @@ function frule!!(
     d = get(kw, :dims, nothing)
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> _scan_jvp(x_partials[k], d), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(accumulate)},
@@ -1855,7 +1855,7 @@ function frule!!(
         dy .= _scan_jvp(x_partials[k], d)
         return _kw_init_jvp(dy, _kw_init_tangent(tangent(kw, k)), applies)
     end
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -1909,7 +1909,7 @@ function frule!!(
     y = sum(px)
     # Reduce each lane on its own: `sum(_; dims=1)` over the block orders a column's sum by
     # the lane count, so its lanes would round differently from a width-1 run.
-    return _lift_from_lanes(y, map(sum, dxs))
+    return lift_lanes(y, map(sum, dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{<:Union{CuMaybeComplexArray,CuBFloatArray},<:CuArray}
@@ -2043,7 +2043,7 @@ for _n_args in (0, 1)
             ),
             Val(Nw),
         )
-        return _lift_from_lanes(y, lanes)
+        return lift_lanes(y, lanes)
     end
     @eval function rrule!!(
         ::CoDual{typeof(Core.kwcall)},
@@ -2131,7 +2131,7 @@ for _fn in (:sum, :prod, :diff, :sort)
         partial =
             $_fn === prod ? _prod_init_partial(primal(x), primal(kw), y) : _GPUARRAYS_12
         lanes = ntuple(k -> _kw_init_jvp(zero_tangent(y), dinits[k], partial), Val(Nw))
-        return _lift_from_lanes(y, lanes)
+        return lift_lanes(y, lanes)
     end
     @eval function rrule!!(
         ::CoDual{typeof(Core.kwcall)},
@@ -2181,7 +2181,7 @@ for (_fn, _beat) in ((:maximum, :<), (:minimum, :>))
         lanes = ntuple(
             k -> _kw_init_jvp(zero(y), _kw_init_tangent(tangent(kw, k)), .!won), Val(Nw)
         )
-        return _lift_from_lanes(y, lanes)
+        return lift_lanes(y, lanes)
     end
     @eval function rrule!!(
         ::CoDual{typeof(Core.kwcall)},
@@ -2534,7 +2534,7 @@ function frule!!(
     y = sum(primal(x))
     parent_partials = tangent(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> sum(parent_partials[k]), Val(Nw))
-    return _lift_from_lanes(y, dy_lanes)
+    return lift_lanes(y, dy_lanes)
 end
 function frule!!(
     ::Lifted{typeof(sum),Nw},
@@ -2543,7 +2543,7 @@ function frule!!(
     y = sum(primal(x))
     parent_partials = tangent(tangent(x).fields.parent)
     dy_lanes = ntuple(k -> conj(sum(parent_partials[k])), Val(Nw))
-    return _lift_from_lanes(y, dy_lanes)
+    return lift_lanes(y, dy_lanes)
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{<:Transpose{<:CuFloatOrComplex,<:CuMaybeComplexArray}}
@@ -2664,7 +2664,7 @@ function frule!!(
 ) where {Nw}
     px, dxs = arrayify(x)
     dys = map(dx -> _gpu_sum_abs2_jvp(px, dx), dxs)
-    return _lift_from_lanes(sum(abs2, px), dys)
+    return lift_lanes(sum(abs2, px), dys)
 end
 function rrule!!(::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:CuGpuSumFArray})
     px, dx = arrayify(x)
@@ -2700,7 +2700,7 @@ end
     decoded.is_diff || return zero_lifted(Val(Nw), y)
     dims = get(pkw, :dims, :)
     dy = ntuple(k -> _gpu_reduced_jvp(out, flat_px, x_partials[k], y, dims), Val(Nw))
-    return _lift_from_lanes(y, dy)
+    return lift_lanes(y, dy)
 end
 
 function frule!!(
@@ -2952,7 +2952,7 @@ function frule!!(
     c = map(primal, counts)
     y = repeat(px, c...)
     y_partials = ntuple(k -> repeat(x_partials[k], c...), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(repeat)},
@@ -2987,7 +2987,7 @@ function frule!!(
     px, x_partials = arrayify(x)
     y = repeat(px; pkw...)
     y_partials = ntuple(k -> repeat(x_partials[k]; pkw...), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -3041,7 +3041,7 @@ function frule!!(
         dy = sum(x_partials[k]; dims=dims, init=zero(eltype(y)))
         _kw_init_jvp(dy, _kw_init_tangent(tangent(kw, k)), _GPUARRAYS_12)
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -3085,7 +3085,7 @@ function frule!!(
     all(d -> d isa NoTangent || iszero(d), dinits) && return out
     y = primal(out)
     lanes = ntuple(k -> _kw_init_jvp(tangent(out, k), dinits[k], _GPUARRAYS_12), Val(Nw))
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -3180,7 +3180,7 @@ for f in (:vcat, :hcat)
         pairs = map(arrayify, args)
         y = $f(map(first, pairs)...)
         y_partials = ntuple(k -> $f(map(p -> p[2][k], pairs)...), Val(Nw))
-        return _lift_from_lanes(y, y_partials)
+        return lift_lanes(y, y_partials)
     end
 end
 function rrule!!(::CoDual{typeof(vcat)}, args::CoDual{<:CuMaybeWrappedArray}...)
@@ -3204,7 +3204,7 @@ function frule!!(
     y = reduce(vcat, primal(xs))
     vs = tangent(xs)
     y_partials = ntuple(k -> reduce(vcat, map(v -> Nfwd.tangent_view(v, k), vs)), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(reduce)},
@@ -3252,7 +3252,7 @@ function frule!!(
     pairs = map(arrayify, args)
     y = cat(map(first, pairs)...; pkw...)
     y_partials = ntuple(k -> cat(map(p -> p[2][k], pairs)...; pkw...), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},
@@ -3935,7 +3935,7 @@ function frule!!(
     y = cu(primal(x))
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> cu(x_partials[k]), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(::CoDual{typeof(cu)}, x::CoDual{<:_CuTransferable})
     dx = tangent(x)
@@ -3958,7 +3958,7 @@ function frule!!(
     y = Array(primal(x))
     x_partials = arrayify(x)[2]
     y_partials = ntuple(k -> Array(x_partials[k]), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{Type{Array{T,N}}}, x::CoDual{<:CuArray{T,N}}
@@ -4886,7 +4886,7 @@ function frule!!(
         _gpu_accumulate_jvp!(dy, flat_pargs, flat_ts_k, out)
         y isa Number ? sum(dy) : dy
     end
-    return _lift_from_lanes(y, dy_lanes)
+    return lift_lanes(y, dy_lanes)
 end
 
 function rrule!!(
@@ -5003,7 +5003,7 @@ function frule!!(
         dy = _kw_init_jvp(dy, _kw_init_tangent(tangent(kw, k)), _GPUARRAYS_12)
         y isa Number ? oftype(y, dy) : dy
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function frule!!(
     m::Lifted{typeof(mapreduce),Nw},
@@ -5192,7 +5192,7 @@ for f in (triu, tril)
             y = $f(primal(x), primal(k))
             tangent(x) isa NoDual && return zero_lifted(Val(N), y)
             _, dx = arrayify(x)
-            return _lift_from_lanes(y, map(d -> $f(d, primal(k)), dx))
+            return lift_lanes(y, map(d -> $f(d, primal(k)), dx))
         end
         function rrule!!(
             ::CoDual{typeof($f)},
@@ -5263,7 +5263,7 @@ function frule!!(
     pperm = primal(perm)
     y = permutedims(px, pperm)
     y_partials = ntuple(k -> permutedims(x_partials[k], pperm), Val(Nw))
-    return _lift_from_lanes(y, y_partials)
+    return lift_lanes(y, y_partials)
 end
 function rrule!!(
     ::CoDual{typeof(permutedims)}, x::CoDual{<:CuMaybeWrappedArray}, perm::CoDual
@@ -5337,7 +5337,7 @@ function frule!!(
         dσ²_lanes = ntuple(
             k -> sum((2λ) .* diff .* (x_partials[k] .- m_partials[k])), Val(Nw)
         )
-        return _lift_from_lanes(σ², dσ²_lanes)
+        return lift_lanes(σ², dσ²_lanes)
     end
     # The denominator mirrors GPUArrays' _mean_denom: a repeated dim (dims=(1,1))
     # counts once, and `init=1` keeps an empty dims=() from throwing on the empty
@@ -5366,7 +5366,7 @@ function frule!!(
         _GPU_VARM_PRESCALES || isempty(px) || (dσ² .*= λ)
         dσ²
     end
-    return _lift_from_lanes(σ², y_partials)
+    return lift_lanes(σ², y_partials)
 end
 
 function rrule!!(
@@ -5507,7 +5507,7 @@ function frule!!(
         k -> _varm_scalar_colon_tangent(px, x_partials[k], pm, tangent(m, k), corrected),
         Val(Nw),
     )
-    return _lift_from_lanes(σ², dσ²_lanes)
+    return lift_lanes(σ², dσ²_lanes)
 end
 
 function rrule!!(
@@ -5544,7 +5544,7 @@ function frule!!(
     dσ²_lanes = ntuple(
         k -> _varm_scalar_colon_tangent(px, x_partials[k], pm, tangent(m, k), true), Val(Nw)
     )
-    return _lift_from_lanes(σ², dσ²_lanes)
+    return lift_lanes(σ², dσ²_lanes)
 end
 function rrule!!(
     ::CoDual{typeof(varm)}, x::CoDual{<:CuMaybeComplexArray}, m::CoDual{<:CuFloatOrComplex}
@@ -5605,7 +5605,7 @@ end
             λ === nothing ? reduced / n : reduced
         end
     end
-    return _lift_from_lanes(μ, dμ)
+    return lift_lanes(μ, dμ)
 end
 
 @inline function _gpu_mean_rrule(f, x, pkw)
@@ -5776,7 +5776,7 @@ function Mooncake.tangent_dim(t::CuBFloatArray, seen::IdDict{Any,Any})
 end
 function Mooncake.randn_dual(w::Val{N}, rng::AbstractRNG, x::CuBFloatArray) where {N}
     lanes = ntuple(_ -> randn_tangent_internal(rng, x, IdDict()), Val(N))
-    return tangent(_lift_from_lanes(x, lanes))
+    return tangent(lift_lanes(x, lanes))
 end
 function Mooncake._tangent_internal(
     x::Lifted{<:CuBFloatArray,N,<:CuArray{NTuple{N,CUDACore.BFloat16}}},
@@ -5839,7 +5839,7 @@ for BDim in (1, 2)
             mul!(ds[k], dA, pB)
             mul!(ds[k], pA, dB, one(eltype(C)), one(eltype(C)))
         end
-        return _lift_from_lanes(C, ds)
+        return lift_lanes(C, ds)
     end
 end
 function frule!!(

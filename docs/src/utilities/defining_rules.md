@@ -117,7 +117,7 @@ A forward rule at width `N` reads each argument lane by lane and assembles its r
 - `lane_gather(x)` copies all lanes into one dense `(rows, N, cols)` array `S`.
   `matrixify(S, side)` views it as a matrix, so that one BLAS call acts on every lane, and
   `lane_scatter!(x, S)` writes the lanes back.
-- `_lift_from_lanes(y, dys)` builds the slot of a new result `y` from the tuple `dys` of
+- `lift_lanes(y, dys)` builds the slot of a new result `y` from the tuple `dys` of
   its `N` directional derivatives, each a tangent of `y`.
 
 ## Customising Friendly Gradients

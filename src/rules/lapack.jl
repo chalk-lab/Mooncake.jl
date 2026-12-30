@@ -736,7 +736,7 @@ function frule!!(
     S, d_datas = arrayify(_S)
     F = bunchkaufman(S)
     Sinv = inv(F)
-    return _lift_from_lanes(logdet(F), map(d_data -> dot(Sinv, d_data), d_datas))
+    return lift_lanes(logdet(F), map(d_data -> dot(Sinv, d_data), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(logdet)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
@@ -772,7 +772,7 @@ function frule!!(
 ) where {P<:BlasRealFloat}
     S, d_datas = arrayify(_S)
     d, G = _det_and_grad(S)
-    return _lift_from_lanes(d, map(d_data -> dot(G, d_data), d_datas))
+    return lift_lanes(d, map(d_data -> dot(G, d_data), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
@@ -824,7 +824,7 @@ function frule!!(
     foreach(d_data -> _check_logabsdet(s, d_data), d_datas)
     iszero(s) && return zero_lifted(Val(N), (ld, s))
     Sinv = inv(F)
-    return _lift_from_lanes((ld, s), map(d_data -> (dot(Sinv, d_data), zero(s)), d_datas))
+    return lift_lanes((ld, s), map(d_data -> (dot(Sinv, d_data), zero(s)), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(logabsdet)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}

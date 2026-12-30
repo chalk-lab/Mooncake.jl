@@ -531,7 +531,7 @@ function frule!!(
     dys = ntuple(
         k -> _guarded_mul(a, tangent(coef, k)) + _guarded_mul(tangent(x, k), b), Val(N)
     )
-    return _lift_from_lanes(_guarded_mul(a, b), dys)
+    return lift_lanes(_guarded_mul(a, b), dys)
 end
 
 #
@@ -640,7 +640,7 @@ for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasCom
         dzs = ntuple(Val(N)) do k
             BLAS.$f(lane_gather!(sx, x, k), Y) + BLAS.$f(X, lane_gather!(sy, y, k))
         end
-        return _lift_from_lanes(BLAS.$f(X, Y), dzs)
+        return lift_lanes(BLAS.$f(X, Y), dzs)
     end
 
     @eval @is_primitive(
@@ -665,7 +665,7 @@ for (f, T) in ((:dot, BlasRealFloat), (:dotc, BlasComplexFloat), (:dotu, BlasCom
             BLAS.$f(n, lane_gather!(sx, x, k), incx, Y, incy) +
             BLAS.$f(n, X, incx, lane_gather!(sy, y, k), incy)
         end
-        return _lift_from_lanes(BLAS.$f(n, X, incx, Y, incy), dzs)
+        return lift_lanes(BLAS.$f(n, X, incx, Y, incy), dzs)
     end
 end
 
@@ -686,7 +686,7 @@ function frule!!(
     dys = ntuple(
         k -> _nrm2_lane(y, viewify(_n, X, tangent_view(X_dX, k), _incx)...), Val(N)
     )
-    return _lift_from_lanes(y, dys)
+    return lift_lanes(y, dys)
 end
 function _nrm2_lane(y, X, dX)
     # X[i]*dX[i] overflows once norm(X)*norm(dX) leaves T's range, though the JVP it
@@ -725,7 +725,7 @@ function frule!!(
 ) where {N}
     X, dXs = arrayify(X_dX)
     y = BLAS.nrm2(X)
-    return _lift_from_lanes(y, ntuple(k -> _nrm2_lane(y, X, dXs[k]), Val(N)))
+    return lift_lanes(y, ntuple(k -> _nrm2_lane(y, X, dXs[k]), Val(N)))
 end
 
 @is_primitive(

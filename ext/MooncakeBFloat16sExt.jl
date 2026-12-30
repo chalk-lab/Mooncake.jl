@@ -178,7 +178,7 @@ Mooncake.increment_and_get_rdata!(f, r::P, ::CRC.NotImplemented) = P(NaN)
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{Float32},P}
 function Mooncake.frule!!(::Lifted{Type{Float32},N}, x::Lifted{P,N,NTuple{N,P}}) where {N}
-    return Mooncake._lift_from_lanes(Float32(primal(x)), map(Float32, tangent(x)))
+    return Mooncake.lift_lanes(Float32(primal(x)), map(Float32, tangent(x)))
 end
 function Mooncake.rrule!!(::CoDual{Type{Float32}}, x::CoDual{P})
     pb(dy::Float32) = NoRData(), P(dy)
@@ -187,7 +187,7 @@ end
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{Float64},P}
 function Mooncake.frule!!(::Lifted{Type{Float64},N}, x::Lifted{P,N,NTuple{N,P}}) where {N}
-    return Mooncake._lift_from_lanes(Float64(primal(x)), map(Float64, tangent(x)))
+    return Mooncake.lift_lanes(Float64(primal(x)), map(Float64, tangent(x)))
 end
 function Mooncake.rrule!!(::CoDual{Type{Float64}}, x::CoDual{P})
     pb(dy::Float64) = NoRData(), P(Float32(dy))

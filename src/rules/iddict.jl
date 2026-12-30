@@ -233,7 +233,7 @@ function _fwd_dual_over_stored(::Any, ::Any, ::Val{N}, stored, val) where {N}
     lanes = ntuple(k -> tangent(val, k), Val(N))
     for i in eachindex(stored)
         s = stored[i]
-        out[i] = tangent(_lift_from_lanes(s, map(t -> convert(typeof(s), t[i]), lanes)))
+        out[i] = tangent(lift_lanes(s, map(t -> convert(typeof(s), t[i]), lanes)))
     end
     return out
 end

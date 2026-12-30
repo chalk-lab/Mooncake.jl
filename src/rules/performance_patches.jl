@@ -19,7 +19,7 @@
 @is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
 function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(px), map(sum, dxs))
+    return lift_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
     dx = x.dx
@@ -36,7 +36,7 @@ function frule!!(
     ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
 ) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(px), map(sum, dxs))
+    return lift_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{ContiguousSubVector{P}}
@@ -55,7 +55,7 @@ function frule!!(
     ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
 ) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
+    return lift_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:Array{P}}
@@ -436,7 +436,7 @@ function frule!!(
             g(primal(δ), _coef_tangent(x, k))
         _coef_rdata(y, dy)
     end
-    return _lift_from_lanes(y, dys)
+    return lift_lanes(y, dys)
 end
 function rrule!!(::CoDual{typeof(_add_scaled)}, c::CoDual, x::CoDual, δ::CoDual)
     pc, px, d = primal(c), primal(x), primal(δ)
@@ -454,7 +454,7 @@ end
 @is_primitive DefaultCtx Tuple{typeof(permutedims),Matrix{P}} where {P<:IEEEFloat}
 function frule!!(::Lifted{typeof(permutedims)}, x::Lifted{<:Matrix{P}}) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(permutedims(px), map(permutedims, dxs))
+    return lift_lanes(permutedims(px), map(permutedims, dxs))
 end
 function rrule!!(::CoDual{typeof(permutedims)}, x::CoDual{<:Matrix{P}}) where {P<:IEEEFloat}
     px, dx = arrayify(x)
