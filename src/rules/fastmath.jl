@@ -4,6 +4,12 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:fastmath})
     test_cases = reduce(
         vcat,
         map([Float64, Float32]) do P
+            # An inactive lane stays zero where the derivative is infinite.
+            function check(_, f, x, n)
+                X = Lifted{P,2}(x, NDual{P,2}(x, (one(P), zero(P))))
+                F, N = map(z -> zero_lifted(Val(2), z), (f, n))
+                return iszero(tangent(frule!!(F, X, N), 2))
+            end
             return Any[
                 (false, :stability_and_allocs, nothing, cosh, P(0.3)),
                 (false, :stability_and_allocs, nothing, sinh, P(0.3)),
@@ -11,17 +17,13 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:fastmath})
                 (false, :stability_and_allocs, nothing, Base.FastMath.exp2_fast, P(0.5)),
                 (false, :stability_and_allocs, nothing, Base.FastMath.exp_fast, P(5.0)),
                 (false, :stability_and_allocs, nothing, Base.FastMath.sincos, P(3.0)),
-                # An inactive lane stays zero where the derivative is infinite.
                 (
                     false,
                     :none,
-                    (
-                        mode=ForwardMode,
-                        oracle=(_, args...) -> iszero(tangent(frule!!(args...), 2)),
-                    ),
-                    zero_lifted(Val(2), Base.FastMath.pow_fast),
-                    Lifted{P,2}(zero(P), NDual{P,2}(zero(P), (one(P), zero(P)))),
-                    zero_lifted(Val(2), -2),
+                    (mode=ForwardMode, correctness_check=check),
+                    Base.FastMath.pow_fast,
+                    zero(P),
+                    -2,
                 ),
             ]
         end,

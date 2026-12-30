@@ -1093,6 +1093,7 @@ __get_primals(xs) = map(x -> x isa Union{Lifted,CoDual} ? primal(x) : x, xs)
         frule=nothing,
         rrule=nothing,
         max_fd_step::Union{Nothing,Real}=nothing,
+        correctness_check=nothing,
         throws::Union{Nothing,NamedTuple}=nothing,
         chunk_size::Union{Nothing,Int}=nothing,
         skip_chunked::Bool=false,
@@ -1149,6 +1150,9 @@ signature associated to `x` corresponds to a primitive, a hand-written rule will
     the correctness of reverse rules.
 - `atol=1e-3`: absolute tolerance for correctness check of the Fréchet derivatives.
 - `rtol=1e-3`: relative tolerance for correctness check of the Fréchet derivatives.
+- `correctness_check=nothing`: a function `(mode, f, args...) -> Bool` that replaces all
+    correctness checks where finite differences cannot work, such as at infinite inputs.
+    As with `interface_only`, interface checks still run.
 - `frule=nothing`: if provided, use this callable as the forward rule instead of building one
     from the interpreter. Useful for testing a hand-written `frule!!` directly.
 - `rrule=nothing`: if provided, use this callable as the reverse rule instead of building one
@@ -1199,9 +1203,6 @@ largest, which is what lets several things through:
     both are subgradients, so a disagreement is not evidence of a defect, and an agreement
     is not evidence of correctness.
 
-For cases outside finite differences, `oracle(mode, f, args...)` must return a Boolean
-checking an analytic reference. It replaces the ordinary rule checks.
-
 Forward rules also run at chunk width `chunk_size` (8 by default), where a random
 combination of the lanes of the output and of every argument must match finite differences
 along the same combination of the seeds. Pass `skip_chunked=true` for inputs without wider
@@ -1228,13 +1229,16 @@ function test_rule(
     frule=nothing,
     rrule=nothing,
     max_fd_step::Union{Nothing,Real}=nothing,
-    oracle=nothing,
+    correctness_check=nothing,
     throws::Union{Nothing,NamedTuple}=nothing,
     chunk_size::Union{Nothing,Int}=nothing,
     skip_chunked::Bool=false,
 )
     isnothing(throws) || return test_rule_throws(rng, x...; mode, chunk_size, throws...)
-    isnothing(oracle) || return @test oracle(mode, deepcopy(x)...)
+    if !isnothing(correctness_check)
+        @test correctness_check(mode, deepcopy(x)...)
+        interface_only = true
+    end
     N = skip_chunked ? 1 : something(chunk_size, 8)
     # Independently seeded arguments require independent primal copies.
     d = IdDict()

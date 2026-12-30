@@ -872,8 +872,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, trtrs!, ul, tA, diag, A, B)
             end
         end...,
-        let opts = (mode=ForwardMode, oracle=_finite_row3_oracle)
-            (false, :none, opts, trtrs!, 'U', 'N', 'N', ones(3, 3), [Inf, 1.0, 1.0])
+        let opts = (mode=ForwardMode, correctness_check=_check_last_row_finite)
+            (false, :none, opts, trtrs!, 'U', 'N', 'N', ones(2, 2), [Inf, 1.0])
         end,
 
         # getrs

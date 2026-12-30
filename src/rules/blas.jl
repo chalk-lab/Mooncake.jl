@@ -2063,11 +2063,11 @@ function blas_vectors(rng::AbstractRNG, P::Type{<:BlasFloat}, p::Int; only_conti
     return xs
 end
 
-# With an upper triangular `A`, an infinite `B[1, 1]` cannot reach row 3 of any lane of `B`.
-function _finite_row3_oracle(mode, f, x...)
+# With an upper triangular `A`, an infinite `B[1, 1]` cannot reach the last row of a lane.
+function _check_last_row_finite(mode, f, x...)
     s = map(z -> TestUtils._seed_lifted(Val(8), Xoshiro(1), z), (f, x...))
     frule!!(s...)
-    return all(k -> all(isfinite, tangent(s[end], k)[3, :]), 1:8)
+    return all(k -> all(isfinite, tangent(s[end], k)[end, :]), 1:8)
 end
 
 # BLAS tests are split by element type so that arrays for each precision can be GC'd
@@ -2128,7 +2128,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloa
             ),
         )
         # `A * B` overflows unless `α` or `dα` scales it first.
-        opts = (mode=ForwardMode, oracle=_finite_row3_oracle)
+        opts = (mode=ForwardMode, correctness_check=_check_last_row_finite)
         α, A, B = 1e-200, fill(1e10, 3, 3), [Inf; 1e300; 1e300;;]
         args = ('L', 'U', 'N', 'N', CoDual(α, α), CoDual(A, A), B)
         push!(regressions, (false, :none, opts, BLAS.trmm!, args...))
@@ -2557,7 +2557,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas_basic})
         (
             false,
             :none,
-            (oracle=(_, f, A) -> f(A) == (U ? [0 1; 0 0] : [0 0; 1 0]),),
+            (
+                is_primitive=false,
+                correctness_check=(_, f, A) -> f(A) == (U ? [0 1; 0 0] : [0 0; 1 0]),
+            ),
             A -> copyto!(A, StrictTriangle(A, Val(U))),
             ones(2, 2),
         ) for U in (true, false)
@@ -2570,7 +2573,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas_basic})
             (
                 false,
                 :none,
-                (mode=ReverseMode, oracle=(_, f, x) -> iszero(f(x))),
+                (
+                    mode=ReverseMode,
+                    is_primitive=false,
+                    correctness_check=(_, f, x) -> iszero(f(x)),
+                ),
                 x -> fill!(arrayify(x, fdata(zero_tangent(x)))[2], 0),
                 O(W(zeros(2, 2))),
             ),
