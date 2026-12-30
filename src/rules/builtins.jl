@@ -1975,6 +1975,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0, randn(5)), 2),
         (true, :none, _range, getfield, MutableFoo(5.0), :a),
         (false, :none, _range, getfield, MutableFoo(5.0, randn(5)), :b),
+        (true, :none, nothing, getfield, Base.Event(), :set, :acquire),
         (false, :stability_and_allocs, nothing, getfield, UnitRange{Int}(5:9), :start),
         (false, :stability_and_allocs, nothing, getfield, UnitRange{Int}(5:9), :stop),
         (false, :stability_and_allocs, nothing, getfield, (5.0,), 1),
