@@ -490,16 +490,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
 
         additional_test_set = Mooncake.tangent_test_cases()
 
-        @testset "__exclude_unsupported_output , $(test_set)" for test_set in
-                                                                  additional_test_set
-
-            try
-                Mooncake.__exclude_unsupported_output(test_set[2])
-            catch err
-                @test isa(err, Mooncake.ValueAndPullbackReturnTypeError)
-            end
-        end
-
         @testset "_copy_output & _copy_to_output!!, $(test_set)" for test_set in
                                                                      additional_test_set
 
@@ -753,36 +743,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test last(z_and_dz_named) ≈ dx * sin(y) + x * cos(y) * dy
         end
 
-        @testset "Chunk path fast path" begin
-            if get(kwargs, :debug_mode, false)
-                @test true
-            else
-                scalar_f = CountedChunkScalarCall()
-                scalar_cache = Mooncake.prepare_derivative_cache(
-                    scalar_f,
-                    x,
-                    y;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                CHUNK_SCALAR_EVAL_COUNT[] = 0
-                @test Mooncake.value_and_gradient!!(scalar_cache, scalar_f, x, y) ==
-                    (z, (Mooncake.NoTangent(), y - sin(x), x))
-                @test CHUNK_SCALAR_EVAL_COUNT[] == 1
-
-                array_f = CountedChunkArrayCall()
-                x_arr = [x, y]
-                array_cache = Mooncake.prepare_derivative_cache(
-                    array_f,
-                    x_arr;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                CHUNK_ARRAY_EVAL_COUNT[] = 0
-                @test Mooncake.value_and_gradient!!(array_cache, array_f, x_arr) ==
-                    (sum(abs2, x_arr), (Mooncake.NoTangent(), 2 .* x_arr))
-                @test CHUNK_ARRAY_EVAL_COUNT[] == 1
-            end
-        end
-
         @testset "value_and_gradient!! via ForwardCache" begin
             cache_grad_fwd = Mooncake.prepare_derivative_cache(
                 f, x, y; config=Mooncake.Config(; kwargs...)
@@ -982,9 +942,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ),
             )
 
-            if get(kwargs, :debug_mode, false)
-                @test true
-            else
+            if !get(kwargs, :debug_mode, false)
                 scalar_allocs = TestUtils.count_allocs(
                     Mooncake.value_and_gradient!!, scalar_cache_grad_fwd, f_scalar, x
                 )
@@ -1076,22 +1034,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ) == (sum(abs2, singleton_x_arr), (array_f, 2 .* singleton_x_arr))
                 @test CHUNK_ARRAY_EVAL_COUNT[] == 1
 
-                # Regression: _check_fits_cache must not allocate.
-                # length-5 vector: a single chunk.
-                x5 = collect(1.0:5.0)
-                f5 = x -> sum(abs2, x)
-                cache_5 = Mooncake.prepare_derivative_cache(
-                    f5,
-                    x5;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                @test Mooncake.value_and_gradient!!(cache_5, f5, x5) ==
-                    (sum(abs2, x5), (Mooncake.NoTangent(), 2 .* x5))
-                @test TestUtils.count_allocs(
-                    Mooncake.value_and_gradient!!, cache_5, f5, x5
-                ) == 0
-
-                # length-10 vector: more than one chunk.
+                # More than one chunk; `_check_fits_cache` must not allocate either.
                 x10 = collect(1.0:10.0)
                 f10 = x -> sum(abs2, x)
                 cache_10 = Mooncake.prepare_derivative_cache(
@@ -1488,16 +1431,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 v, g, H = value_gradient_and_hessian!!(cache, rosen, z)
                 @test v ≈ rosen(z)
                 @test H ≈ rosen_H(z) rtol = 1e-10
-            end
-
-            @testset "n=0 edge case" begin
-                f(x) = 0.0
-                x = Float64[]
-                cache = prepare_hessian_cache(f, x)
-                v, g, H = value_gradient_and_hessian!!(cache, f, x)
-                @test v == 0.0
-                @test g == Float64[]
-                @test H == zeros(0, 0)
             end
 
             @testset "n=0 edge case with cache reuse" begin

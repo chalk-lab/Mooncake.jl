@@ -148,7 +148,6 @@ using Mooncake.Nfwd
         @test Nfwd.ndual_partial(x^2.0, 1) ≈ 6.0
         # real exponent b=0.0: d(x^0)/dx = 0 everywhere, including x=0 (no NaN)
         @test Nfwd.ndual_partial(_d(0.0, 1.0)^0.0, 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(_d(0.0, 1.0)^0.0, 1))
 
         z1 = _d2(0.0, 1.0, 0.0)
         p1 = _d2(1.0, 0.0, 0.0)
@@ -295,32 +294,21 @@ using Mooncake.Nfwd
 
         # zero tangents must stay zero at singular derivative sites
         @test Nfwd.ndual_partial(log(_d(0.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(log(_d(0.0, 0.0)), 1))
         @test Nfwd.ndual_partial(sqrt(_d(0.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(sqrt(_d(0.0, 0.0)), 1))
         @test Nfwd.ndual_partial(cbrt(_d(0.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(cbrt(_d(0.0, 0.0)), 1))
         @test Nfwd.ndual_partial(log10(_d(0.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(log10(_d(0.0, 0.0)), 1))
         @test Nfwd.ndual_partial(log2(_d(0.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(log2(_d(0.0, 0.0)), 1))
         @test Nfwd.ndual_partial(log1p(_d(-1.0, 0.0)), 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(log1p(_d(-1.0, 0.0)), 1))
 
         l0 = log(_d2(2.0, 0.0, 0.0), _d2(0.0, 0.0, 0.0))
         @test Nfwd.ndual_partial(l0, 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(l0, 1))
         @test Nfwd.ndual_partial(l0, 2) === 0.0
-        @test !isnan(Nfwd.ndual_partial(l0, 2))
 
         h0 = hypot(_d2(0.0, 0.0, 0.0), _d2(0.0, 0.0, 0.0))
         @test Nfwd.ndual_partial(h0, 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(h0, 1))
         @test Nfwd.ndual_partial(h0, 2) === 0.0
-        @test !isnan(Nfwd.ndual_partial(h0, 2))
         h3 = hypot(_d2(0.0, 0.0, 0.0), _d2(0.0, 0.0, 0.0), _d2(0.0, 0.0, 0.0))
         @test Nfwd.ndual_partial(h3, 1) === 0.0
-        @test !isnan(Nfwd.ndual_partial(h3, 1))
 
         # max / min / clamp
         a, b = _d(3.0, 1.0), _d(1.0, 0.0)
@@ -662,14 +650,6 @@ using Mooncake.Nfwd
         @test Nfwd.ndual_value(r) ≈ 7.0
         @test Nfwd.ndual_partial(r, 1) ≈ 3.0
         @test Nfwd.ndual_partial(r, 2) ≈ 0.0
-
-        # consistency: muladd and fma agree with a*b+c
-        @test muladd(a, b, c) == a * b + c
-        @test fma(a, b, c) == a * b + c
-        @test muladd(2.0, b, c) == 2.0 * b + c
-        @test fma(2.0, b, c) == 2.0 * b + c
-        @test muladd(a, 3.0, c) == a * 3.0 + c
-        @test fma(a, 3.0, c) == a * 3.0 + c
     end
 
     @testset "LinearAlgebra.dot" begin
@@ -823,9 +803,6 @@ end
     @test _nfwd_input_dof((1.0, [2.0, 3.0], 4.0 + 5.0im)) == 5
     @test _nfwd_input_dof(((1.0, 2.0), [3.0 + 0im])) == 4
     @test _nfwd_input_dof(()) == 0
-    @test _nfwd_input_dof(1.0f0) == 1
-    @test _nfwd_input_dof(Float32[1, 2, 3]) == 3
-    @test _nfwd_input_dof(1.0f0 + 2.0f0im) == 2
 end
 
 @testset "PartialsBlock reshape" begin

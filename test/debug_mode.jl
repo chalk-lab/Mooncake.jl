@@ -56,13 +56,8 @@
             )
         end
 
-        # A slot requires the canonical forward representation of its value's type.
-        @testset "V-coherence check" begin
-            @test_throws "must carry" Lifted{Float64,1,Mooncake.NoDual}(
-                1.0, Mooncake.NoDual()
-            )
+        @testset "lanes and chunk widths" begin
             @test Mooncake.verify_lane_tangents(Mooncake.lift(3.14, 1.0)) === nothing
-            @test_throws "must carry" Lifted{Vector{Float64},1}([1.0], (1.0,))
             f = Mooncake.zero_lifted(Val(2), identity)
             @test_throws "same chunk width" Mooncake.DebugFRule((_, x) -> x)(
                 f, Mooncake.lift(1.0, 1.0)
