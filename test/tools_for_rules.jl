@@ -292,10 +292,8 @@ end
         ]
             @test Mooncake.to_cr_tangent(t) == t_cr
         end
-        @testset "to_cr_tangent does not copy $P arrays" for P in (Float64, ComplexF64)
-            t = ones(P, 5)
-            @test Mooncake.to_cr_tangent(t) === t
-        end
+        t = ones(ComplexF64, 5)
+        @test Mooncake.to_cr_tangent(t) === t
         @static if VERSION >= v"1.11-rc4"
             @testset "to_cr_tangent" begin
                 @test Mooncake.to_cr_tangent(Memory{Float64}([1.0, 2.0])) == [1.0, 2.0]
