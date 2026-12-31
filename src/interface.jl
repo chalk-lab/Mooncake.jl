@@ -968,7 +968,7 @@ end
     else
         # Only friendly directions are written into cached tangents.
         ts = getfield(cache, :input_tangents)
-        isnothing(ts) || _same_layouts(ts, fx, false)
+        isnothing(ts) || _is_reusable_tangent(fx, ts, false)
     end
     return nothing
 end
@@ -976,11 +976,13 @@ end
 # The cached tangents `ts`, or new ones if an array in `fx` has other spare capacity: rules
 # index the tangent of an array as the array, without bounds checks.
 @inline function _reuse_or_rebuild_tangents(ts::Tuple, fx::Tuple)
-    return _same_layouts(ts, fx, true) ? ts : Base.front(zero_tangent((fx..., 0.0)))
+    return _is_reusable_tangent(fx, ts, true) ? ts : Base.front(zero_tangent((fx..., 0.0)))
 end
 
-# Whether each array in `fx` has the layout of its tangent. Refuses inputs `ts` cannot serve.
-@inline function _same_layouts(ts::Tuple, fx::Tuple, exact::Bool)
+# Whether the cached tangents `ts` can serve `fx`. `false` if only a layout differs, so
+# new tangents will do. Throws if nested sizes, fields or sharing differ from preparation.
+# With `exact`, inputs that share storage must also share tangents, as reverse mode needs.
+@inline function _is_reusable_tangent(fx::Tuple, ts::Tuple, exact::Bool)
     # Top-level sizes are validated already, so distinct flat leaves fit.
     _is_possibly_aliased((fx..., ts...)) || return all(map(_is_same_layout, fx, ts))
     seen = IdDict{Any,Any}()
