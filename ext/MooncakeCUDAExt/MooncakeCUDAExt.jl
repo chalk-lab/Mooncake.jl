@@ -688,7 +688,7 @@ function randn_tangent_internal(
     return copyto!(zero_tangent_internal(x, dict), randn(rng, eltype(x), size(x)))
 end
 # Forward calls (`!exact`) build tangents of their own for inputs that hold a `CuArray`.
-function Mooncake._can_reuse_tangent(
+function Mooncake._is_reusable_tangent(
     seen::IdDict{Any,Any}, p::P, t, exact::Bool
 )::Bool where {P<:_CuDualArray}
     t isa P && size(p) == size(t) || return false

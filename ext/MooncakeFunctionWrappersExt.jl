@@ -148,12 +148,12 @@ function _tangent_internal(
 end
 
 # A prepared cache's tangent fits when its callable's does, which `dobj_ref` hides.
-function Mooncake._can_reuse_tangent(
+function Mooncake._is_reusable_tangent(
     seen::IdDict{Any,Any}, p::FunctionWrapper, t::FunctionWrapperTangent, exact::Bool
 )
     sig = Tuple{IdDict{Any,Any},Any,Any,Bool}
-    return invoke(Mooncake._can_reuse_tangent, sig, seen, p, t, exact) &&
-           Mooncake._can_reuse_tangent(seen, p.obj[], t.dobj_ref[], exact)
+    return invoke(Mooncake._is_reusable_tangent, sig, seen, p, t, exact) &&
+           Mooncake._is_reusable_tangent(seen, p.obj[], t.dobj_ref[], exact)
 end
 
 # The compiled closures hold no derivatives, so tangents agree when their callables' do.

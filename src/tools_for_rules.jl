@@ -727,7 +727,7 @@ end
 _dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
 function _dual_from_lanes(::Type, y::Tuple, dys::NTuple{N,Tuple}) where {N}
     v = map((yi, lanes...) -> tangent(lift_lanes(yi, lanes)), y, dys...)
-    _may_share_storage(_tuple_leaves(y)) || return v
+    _is_possibly_aliased(_tuple_leaves(y)) || return v
     # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
     # `lift` refuses lanes that differ there.
     foreach(dy -> lift(y, dy), dys)

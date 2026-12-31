@@ -221,13 +221,13 @@ end
 
 # `false` only for bits values and bits-element arrays over distinct storage.
 # Recursion, not a loop: indexing a heterogeneous tuple at a runtime index allocates.
-_may_share_storage(::Tuple{}) = false
-function _may_share_storage(xs::Tuple)
+_is_possibly_aliased(::Tuple{}) = false
+function _is_possibly_aliased(xs::Tuple)
     a, rest = first(xs), Base.tail(xs)
-    isbits(a) && return _may_share_storage(rest)
+    isbits(a) && return _is_possibly_aliased(rest)
     a isa _BuiltinArrays && isbitstype(eltype(a)) || return true
     return any(map(b -> _storage_id(a) === _storage_id(b), rest)) ||
-           _may_share_storage(rest)
+           _is_possibly_aliased(rest)
 end
 
 """
@@ -982,10 +982,10 @@ end
 # Whether each array in `fx` has the layout of its tangent. Refuses inputs `ts` cannot serve.
 @inline function _same_layouts(ts::Tuple, fx::Tuple, exact::Bool)
     # Top-level sizes are validated already, so distinct flat leaves fit.
-    _may_share_storage((fx..., ts...)) || return all(map(_same_layout, fx, ts))
+    _is_possibly_aliased((fx..., ts...)) || return all(map(_is_same_layout, fx, ts))
     seen = IdDict{Any,Any}()
     for i in eachindex(fx)
-        _can_reuse_tangent(seen, fx[i], ts[i], exact) ||
+        _is_reusable_tangent(seen, fx[i], ts[i], exact) ||
             _throw_prepared_cache_error(:structure, i, nothing, nothing)
     end
     return !haskey(seen, :moved)
@@ -993,8 +993,8 @@ end
 
 # Whether `t`, with `W` entries per element of `x`, mirrors the whole `Memory` of `x`: either
 # may have spare capacity, or a rule may have resized `t`. True if `x` is not an `Array`.
-@inline _same_layout(x, t, W::Int=1) = true
-@inline function _same_layout(x::Array, t::DenseArray, W::Int=1)
+@inline _is_same_layout(x, t, W::Int=1) = true
+@inline function _is_same_layout(x::Array, t::DenseArray, W::Int=1)
     store = Nfwd._block_storage(t)
     same = length(store) == W * length(x)
     @static if VERSION >= v"1.11-rc4"
@@ -1010,10 +1010,10 @@ end
 
 # Whether the cached tangent `t` can serve `p`: same nested sizes, types, defined fields and
 # sharing. If `exact`, aliases must share tangents. Notes other layouts in `seen`.
-function _can_reuse_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
+function _is_reusable_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
     t isa tangent_type(typeof(p)) || return false
     (isbits(p) || t isa NoTangent) && return true
-    _same_layout(p, t) || (seen[:moved] = true)
+    _is_same_layout(p, t) || (seen[:moved] = true)
     if ismutable(p)
         # Pair storage as `zero_tangent` shares it: on 1.10 a `reshape` has its own tangent.
         pid, tid = @static if VERSION >= v"1.11-rc4"
@@ -1031,13 +1031,15 @@ function _can_reuse_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
         p isa _BuiltinArrays && !isbitstype(eltype(p)) || return true
         return all(eachindex(p)) do i
             !isassigned(p, i) ||
-                isassigned(t, i) && _can_reuse_tangent(seen, p[i], t[i], exact)
+                isassigned(t, i) && _is_reusable_tangent(seen, p[i], t[i], exact)
         end
     elseif @static VERSION >= v"1.11-rc4" ? p isa MemoryRef : false
         return Core.memoryrefoffset(p) == Core.memoryrefoffset(t) &&
-               _can_reuse_tangent(seen, p.mem, t.mem, exact)
+               _is_reusable_tangent(seen, p.mem, t.mem, exact)
     elseif p isa IdDict
-        return all(((k, v),) -> haskey(t, k) && _can_reuse_tangent(seen, v, t[k], exact), p)
+        return all(
+            ((k, v),) -> haskey(t, k) && _is_reusable_tangent(seen, v, t[k], exact), p
+        )
     elseif t isa Union{Tangent,MutableTangent,Tuple,NamedTuple}
         fields = t isa Union{Tangent,MutableTangent} ? getfield(t, :fields) : t
         for n in 1:nfields(p)
@@ -1047,7 +1049,7 @@ function _can_reuse_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
                 is_init(tn) || return false
                 tn = val(tn)
             end
-            _can_reuse_tangent(seen, getfield(p, n), tn, exact) || return false
+            _is_reusable_tangent(seen, getfield(p, n), tn, exact) || return false
         end
     end
     return true
@@ -1345,7 +1347,7 @@ end
 # Slot for `x` on the partials of `s`, or on fresh ones if those do not fit.
 @inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
     block = getfield(tangent(s), :partials_block)
-    _same_layout(x, block, W) || return zero_lifted(Val(W), x)::typeof(s)
+    _is_same_layout(x, block, W) || return zero_lifted(Val(W), x)::typeof(s)
     return typeof(s)(x, typeof(tangent(s))(x, block))
 end
 
@@ -1356,7 +1358,7 @@ end
 @inline _rezero!(v::Union{Tuple,NamedTuple}, x) = all(map(vi -> _rezero!(vi, x), values(v)))
 @inline function _rezero!(v::NDualArray{<:Any,W,<:Any,<:Array}, x) where {W}
     block = getfield(v, :partials_block)
-    _same_layout(v.primal, block, W) && _storage_id(v.primal) !== _storage_id(x) ||
+    _is_same_layout(v.primal, block, W) && _storage_id(v.primal) !== _storage_id(x) ||
         return false
     fill!(block, zero(eltype(block)))
     return true
@@ -1377,7 +1379,7 @@ function value_and_gradient!!(
     f_slot = Lifted{F,W}(f, NoDual())
     _check_fits_cache(cache, (f, xs...))
     _refuse_cache_buffers((f, xs...), cache)
-    shared = _may_share_storage(xs)
+    shared = _is_possibly_aliased(xs)
     shared && _has_aliased_arrays(xs) && _throw_aliased_arrays()
     # A repeated argument shares the slot, dimensions and gradient of its first position.
     firsts = map(x -> findfirst(y -> y === x, xs)::Int, xs)
@@ -1477,7 +1479,7 @@ Friendly tangents are matched by storage, not by key or index: see [`Config`](@r
     end
     # The cached tangents share storage as the primals do, so conflicting directions for one
     # object would overwrite each other there; `lift` refuses them in tangents of their own.
-    tangents = if _may_share_storage(primals)
+    tangents = if _is_possibly_aliased(primals)
         tuple_map(dx -> primal_to_tangent!!(zero_tangent(dx), dx), dxs)
     else
         tuple_map(primal_to_tangent!!, cache.input_tangents, dxs)
@@ -1708,7 +1710,7 @@ end
     df = cache.grad_tangent
     # Captures aliased with an argument receive its direction; other captures stay fixed.
     # `value_and_derivative!!` refuses directions of the wrong type.
-    if _may_share_storage((f, all_x...)) && dxs isa tangent_type(typeof(all_x))
+    if _is_possibly_aliased((f, all_x...)) && dxs isa tangent_type(typeof(all_x))
         lift(all_x, dxs)  # refuses conflicting directions
         ds = Base.front(zero_tangent((cache.grad_f, all_x..., 0.0)))
         df, dxs = first(ds), increment!!(Base.tail(ds), dxs)

@@ -1912,7 +1912,7 @@ end
 # With `args`, `Val(:in_args)` lets an extension throw on arrays that overlap an argument's
 # only in part.
 function _has_aliased_arrays(x, args::Tuple=())
-    _may_share_storage((x, args...)) || return false
+    _is_possibly_aliased((x, args...)) || return false
     tracker = StorageTracker(IdDict{Any,Any}(), Any[])
     c = IdDict{Any,Any}(Val(:visit_storage) => tracker)
     if !isempty(args)
