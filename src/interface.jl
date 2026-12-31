@@ -749,7 +749,8 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
+    ts = _reuse_or_rebuild_tangents(getfield(cache, :tangents), fx)
+    tangents = tuple_map(set_to_zero_maybe!!, ts, args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     if isnothing(cache.dests)
         return __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache=cache.y_cache)
@@ -845,7 +846,8 @@ value_and_gradient!!(cache, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
+    ts = _reuse_or_rebuild_tangents(getfield(cache, :tangents), fx)
+    tangents = tuple_map(set_to_zero_maybe!!, ts, args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     value, gradient = __value_and_gradient!!(cache.rule, coduals...)
     return value, tangent_to_friendly!!(cache.dests, fx, gradient)
@@ -960,35 +962,53 @@ end
     end
 end
 
-# Also refuse inputs the prepared tangents cannot serve, before zeroing them or running `f`.
+# Also refuse cache buffers; `_reuse_or_rebuild_tangents` checks the tangents of a `Cache`.
 # Inlined because a caller not specialised on `f` would otherwise box the whole cache.
 @inline function _check_fits_cache(cache, fx::Tuple)
     _check_fits_cache(cache.input_specs, fx)
     if cache isa Cache
-        ts, exact = getfield(cache, :tangents), true
+        ts = getfield(cache, :tangents)
         dests = something(getfield(cache, :dests), ())
         friendly = map(d -> d isa FriendlyTangentCache ? d.buffer : nothing, dests)
         _refuse_cache_buffers(fx, (getfield(cache, :y_cache), ts..., friendly...))
     else
         # Only friendly directions are written into cached tangents.
-        ts, exact = getfield(cache, :input_tangents), false
-        isnothing(ts) && return nothing
+        ts = getfield(cache, :input_tangents)
+        isnothing(ts) || _same_layouts(ts, fx, false)
     end
-    # Top-level sizes are validated above, so distinct flat leaves fit.
-    _may_share_storage((fx..., ts...)) || return nothing
+    return nothing
+end
+
+# The cached tangents `ts`, or new ones if an array in `fx` has other spare capacity: rules
+# index the tangent of an array as the array, without bounds checks.
+@inline function _reuse_or_rebuild_tangents(ts::Tuple, fx::Tuple)
+    return _same_layouts(ts, fx, true) ? ts : Base.front(zero_tangent((fx..., 0.0)))
+end
+
+# Whether each array in `fx` has the layout of its tangent. Refuses inputs `ts` cannot serve.
+@inline function _same_layouts(ts::Tuple, fx::Tuple, exact::Bool)
+    # Top-level sizes are validated already, so distinct flat leaves fit.
+    _may_share_storage((fx..., ts...)) || return all(map(_same_layout, fx, ts))
     seen = IdDict{Any,Any}()
     for i in eachindex(fx)
         _can_reuse_tangent(seen, fx[i], ts[i], exact) ||
             _throw_prepared_cache_error(:structure, i, nothing, nothing)
     end
-    return nothing
+    return !haskey(seen, :moved)
+end
+
+_same_layout(p, t) = true
+# On Julia 1.10, `_fits` also refuses arrays that a rule reshaped, which are fine here.
+function _same_layout(p::Array, t::Array)
+    return @static VERSION >= v"1.11-rc4" ? _fits(t, p, 1) : size(p) == size(t)
 end
 
 # Whether the cached tangent `t` can serve `p`: same nested sizes, types, defined fields and
-# sharing. If `exact`, aliases must share tangents.
+# sharing. If `exact`, aliases must share tangents. Notes other layouts in `seen`.
 function _can_reuse_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
     t isa tangent_type(typeof(p)) || return false
     (isbits(p) || t isa NoTangent) && return true
+    _same_layout(p, t) || (seen[:moved] = true)
     if ismutable(p)
         # Pair storage as `zero_tangent` shares it: on 1.10 a `reshape` has its own tangent.
         pid, tid = @static if VERSION >= v"1.11-rc4"
@@ -1602,8 +1622,9 @@ true
     grad_f =
         (ys...) -> begin
             inner_rule = rule isa DerivedFoRRule ? get_inner_rrule(rule) : rule
-            zeroed = tuple_map(set_to_zero!!, tangents)
-            coduals = tuple_map(CoDual, (f, ys...), zeroed)
+            fx = (f, ys...)
+            zeroed = tuple_map(set_to_zero!!, _reuse_or_rebuild_tangents(tangents, fx))
+            coduals = tuple_map(CoDual, fx, zeroed)
             val, grad = __value_and_gradient!!(inner_rule, coduals...)
             # Drop the gradient w.r.t. f itself (always index 1).
             (val, N == 1 ? grad[2] : Base.tail(grad))
@@ -1859,6 +1880,7 @@ end
     cache::Cache, f::F, x::DenseVector{<:IEEEFloat}
 ) where {F}
     _check_fits_cache(cache, (f, x))
+    tangents = _reuse_or_rebuild_tangents(cache.tangents, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
@@ -1877,7 +1899,7 @@ end
     for row in 1:max(length(ȳ), 1)
         isempty(ȳ) || (ȳ[row] = one(Ty))
         # `value_and_pullback!!` would allocate to check the inputs and convert `ȳ`.
-        coduals = tuple_map(CoDual, (f, x), tuple_map(set_to_zero!!, cache.tangents))
+        coduals = tuple_map(CoDual, (f, x), tuple_map(set_to_zero!!, tangents))
         y, pb = __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache)
         isempty(ȳ) && break
         J[row, :] .= pb[2]

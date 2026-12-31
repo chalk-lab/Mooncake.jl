@@ -1771,6 +1771,24 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         @test_throws refused value_gradient_and_hessian!!(cache, sq, g)
     end
 
+    # Growth at the front, so that a tangent laid out as `x0` gives wrong values in bounds.
+    VERSION >= v"1.11" &&
+        @testset "inputs with other spare capacity than at preparation" begin
+            squares(x) = pushfirst!(x, x[1]^2) .^ 2
+            total(x) = sum(squares(x))
+            nested(xs) = total(xs[1])
+            x0, x = [0.0, 0.0, 1.0, 2.0], [1.0, 2.0]
+            foreach(_ -> popfirst!(x0), 1:2)
+            cache = prepare_gradient_cache(total, x0)
+            @test value_and_gradient!!(cache, total, x)[2][2] == [6.0, 4.0]
+            cache = prepare_gradient_cache(nested, [x0])
+            @test value_and_gradient!!(cache, nested, [x])[2][2] == [[6.0, 4.0]]
+            cache = prepare_pullback_cache(squares, x0)
+            @test value_and_jacobian!!(cache, squares, x)[2] == [4.0 0.0; 2.0 0.0; 0.0 4.0]
+            cache = prepare_hvp_cache(total, x0)
+            @test value_and_hvp!!(cache, total, [1.0, 0.0], x)[3] == [14.0, 0.0]
+        end
+
     # #1476: caches must skip unassigned entries.
     @testset "unassigned entries: $prepare" for (prepare, friendly_tangents) in (
         (prepare_gradient_cache, true), (Mooncake.prepare_derivative_cache, false)
