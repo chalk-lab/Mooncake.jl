@@ -180,8 +180,8 @@ end
 ## Broadcasts
 ##
 
-# Leaves are `Array`s and scalars. Lanes go forward, and the cotangent back, through the
-# derivative coefficients of every call at each output element.
+# Leaves are scalars, integer ranges, `Array`s, and their views and transposes. Lanes go
+# forward, and the cotangent back, through the coefficients of every call at each element.
 
 # ── Eligibility ───────────────────────────────────────────────────────────────
 
@@ -195,7 +195,19 @@ _bcast_eltype(::Type) = Nothing
 function _bcast_eltype(::Type{T}) where {T<:Union{_BcastFloat,_BcastInteger}}
     return isconcretetype(T) ? T : Nothing
 end
-_bcast_eltype(::Type{<:Array{T}}) where {T<:_BcastFloat} = _bcast_eltype(T)
+_bcast_eltype(::Type{<:Array{T}}) where {T<:Number} = _bcast_eltype(T)
+# Other ranges can have axes that no `Array` has, or make the output another array type.
+const _BcastRange = Union{
+    UnitRange{Int},StepRange{Int,Int},Base.OneTo{Int},Base.Slice{Base.OneTo{Int}}
+}
+_bcast_eltype(::Type{<:BitArray}) = Bool
+_bcast_eltype(::Type{<:_BcastRange}) = Int
+_bcast_eltype(::Type{<:Transpose{<:Any,A}}) where {A} = _bcast_eltype(A)
+_bcast_eltype(::Type{<:Adjoint{<:Real,A}}) where {A} = _bcast_eltype(A)
+function _bcast_eltype(::Type{<:SubArray{<:Any,<:Any,A,I}}) where {A,I}
+    I <: Tuple{Vararg{Union{Int,Vector{Int},_BcastRange}}} || return Nothing
+    return _bcast_eltype(A)
+end
 # `x .^ 2` broadcasts `literal_pow` over `(Ref(^), x, Ref(Val(2)))`.
 _bcast_eltype(::Type{Base.RefValue{typeof(^)}}) = typeof(^)
 function _bcast_eltype(::Type{Base.RefValue{Val{n}}}) where {n}
@@ -243,7 +255,24 @@ function _bcast_ncoefs(::Type{B}) where {B<:Broadcasted}
     return length(A) + sum(_bcast_ncoefs, A)
 end
 
-@inline _bcast_index(x::Extruded, I) = Base.Broadcast.newindex(I, x.keeps, x.defaults)
+const _BcastArray = Extruded{<:AbstractArray{<:FloatOrComplex}}
+
+# The derivative storage of the `Array` under the wrappers of `x`, and the linear index
+# there of the element that `x` has at the output's index `I`.
+@inline function _bcast_at(x::Extruded, dx, I)
+    return _bcast_at(x.x, dx, Base.Broadcast.newindex(I, x.keeps, x.defaults))
+end
+@inline _bcast_at(x::Array, dx, i) = dx, @inbounds LinearIndices(x)[i]
+@inline function _bcast_at(x::SubArray, dx, i)
+    j = @inbounds Base.reindex(x.indices, Tuple(CartesianIndex(i)))
+    return _bcast_at(x.parent, _bcast_fields(dx).parent, CartesianIndex(j))
+end
+@inline function _bcast_at(x::Union{Adjoint,Transpose}, dx, i)
+    j = ntuple(d -> i[3 - d], Val(ndims(x.parent)))
+    return _bcast_at(x.parent, _bcast_fields(dx).parent, CartesianIndex(j))
+end
+@inline _bcast_fields(v::ImmutableDual) = v.fields
+@inline _bcast_fields(dx::Union{FData,RData}) = dx.data
 
 # The code for each argument's own coefficients, which follow the call's `n`.
 function _bcast_inner_coefs(::Type{A}) where {A<:Tuple}
@@ -259,10 +288,10 @@ end
 @inline _bcast_jvp(x, v, cs, I, ::Val{N}) where {N} = ntuple(
     k -> Nfwd._nfwd_dual_partial(v, k), Val(N)
 )
-@inline function _bcast_jvp(x::Extruded, v, cs, I, ::Val{N}) where {N}
-    i = @inbounds LinearIndices(x.x)[_bcast_index(x, I)]
-    block = Nfwd._block_storage(getfield(v, :partials_block))
-    return ntuple(k -> @inbounds(block[Nfwd._lane_index(v, i, k)]), Val(N))
+@inline function _bcast_jvp(x::_BcastArray, v, cs, I, ::Val{N}) where {N}
+    dual, i = _bcast_at(x, v, I)
+    block = Nfwd._block_storage(getfield(dual, :partials_block))
+    return ntuple(k -> @inbounds(block[Nfwd._lane_index(dual, i, k)]), Val(N))
 end
 @generated function _bcast_jvp(
     bc::Broadcasted{<:Any,<:Any,<:Any,A}, v, cs, I, ::Val{N}
@@ -287,9 +316,9 @@ end
 @inline function _bcast_vjp(x::FloatOrComplex, dx, r, cs, dy, I)
     return r + _bcast_project(typeof(x), dy)
 end
-@inline function _bcast_vjp(x::Extruded, dx, r, cs, dy, I)
-    i = _bcast_index(x, I)
-    @inbounds dx[i] += _bcast_project(eltype(dx), dy)
+@inline function _bcast_vjp(x::_BcastArray, dx, r, cs, dy, I)
+    dz, i = _bcast_at(x, dx, I)
+    @inbounds dz[i] += _bcast_project(eltype(dz), dy)
     return r
 end
 # A cotangent of `false` comes from below a condition.
@@ -310,8 +339,7 @@ end
 end
 @inline _bcast_project(::Type{T}, d) where {T} = convert(T, T <: Real ? real(d) : d)
 
-@inline _bcast_args(bc, v::ImmutableDual) = v.fields.args
-@inline _bcast_args(bc, dx::Union{FData,RData}) = dx.data.args
+@inline _bcast_args(bc, v::Union{ImmutableDual,FData,RData}) = _bcast_fields(v).args
 @inline _bcast_args(bc, v) = map(_ -> v, bc.args)
 
 # ── Rules ─────────────────────────────────────────────────────────────────────
@@ -383,6 +411,7 @@ end
 function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     rng = rng_ctor(123)
     b = Base.broadcasted
+    X = rand(rng, 2, 3)
     x, y, y32 = rand(rng, 3) .+ 0.3, rand(rng, 3) .+ 0.3, rand(rng, Float32, 3)
     z, w = randn(rng, ComplexF64, 3), randn(rng, ComplexF64, 3)
     square(x) = b(Base.literal_pow, Ref(^), x, Ref(Val(2)))
@@ -403,6 +432,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         b(*, b(exp, z), b(sin, w), b(sqrt, b(*, z, x))),
         b(+, b(cos, x), b(exp2, x), b(exp10, y), b(expm1, x)),
         b(+, b(log, x), b(log1p, x), b(log2, y), b(log10, x)),
+        # Views, transposes and integer arrays.
+        b(+, b(*, view(X', 1:3, 2), view(y, [2, 1, 2])), b(*, x, [1, 2, 3], x .> 0.5, 1:3)),
+        b(*, transpose(z), view(X, :, 3:-1:1)),
         # One array twice, singleton expansion, explicit axes and no elements.
         b(*, x, x),
         b(+, b(*, rand(rng, 2, 1, 3), rand(rng, 1, 2)), 0.4),
@@ -418,10 +450,11 @@ function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     fs = Any[
         # The pullback recomputes from `x`, which must hold its old value again.
         x -> (y=x .^ 2; x.=0; y),
-        # The ordinary path: closures, views, wrappers, tuples and zero-dimensional arrays.
+        # Inputs that share memory.
+        x -> view(x, 2:-1:1) .* x .* x',
+        # The ordinary path: closures, tuples and zero-dimensional arrays.
         x -> (y=exp.(x); y .*= x; (a -> a * x[1]).(y)),
-        x -> view(x, 1:2) .* x .+ (1.0, 2.0),
-        x -> x' .* Ref(2.0),
+        x -> x .* Ref(2.0) .+ (1.0, 2.0),
         x -> fill(x[1]) .+ 2.0,
     ]
     return Any[(false, :none, nothing, f, [0.4, 0.7]) for f in fs], Any[]
