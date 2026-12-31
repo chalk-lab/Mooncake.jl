@@ -996,8 +996,8 @@ end
 # norm: d(norm(x)) = Re(dot(x, dx)) / norm(x)  (valid for both real and complex x)
 #       pullback:  dx += (dy / norm(x)) * x
 #
-# dot (real): d(dot(x,y)) = dot(dx,y) + dot(x,dy)
-#             pullback:     dx += dz*y,  dy += dz*x
+# dot: d(dot(x,y)) = dot(dx,y) + dot(x,dy)
+#      pullback:     dx += conj(dz)*y,  dy += dz*x  (real part only for a real array)
 @is_primitive(MinimalCtx, Tuple{typeof(norm),CuMaybeComplexArray})
 function frule!!(::Dual{typeof(norm)}, x::Dual{<:CuMaybeComplexArray})
     px, dx = arrayify(x)
@@ -1025,23 +1025,51 @@ function rrule!!(::CoDual{typeof(norm)}, x::CoDual{<:CuMaybeComplexArray})
     return zero_fcodual(y), norm_pb!!
 end
 
-@is_primitive(MinimalCtx, Tuple{typeof(dot),CuFloatArray,CuFloatArray})
-function frule!!(::Dual{typeof(dot)}, x::Dual{<:CuFloatArray}, y::Dual{<:CuFloatArray})
+@is_primitive(MinimalCtx, Tuple{typeof(dot),CuMaybeComplexArray,CuMaybeComplexArray})
+function frule!!(
+    ::Dual{typeof(dot)}, x::Dual{<:CuMaybeComplexArray}, y::Dual{<:CuMaybeComplexArray}
+)
     px, dx = arrayify(x)
     py, dy = arrayify(y)
     return Dual(dot(px, py), dot(dx, py) + dot(px, dy))
 end
 function rrule!!(
-    ::CoDual{typeof(dot)}, x::CoDual{<:CuFloatArray}, y::CoDual{<:CuFloatArray}
+    ::CoDual{typeof(dot)},
+    x::CoDual{<:CuMaybeComplexArray},
+    y::CoDual{<:CuMaybeComplexArray},
 )
     px, dx = arrayify(x)
     py, dy = arrayify(y)
     function dot_pb!!(dz)
-        dx .+= dz .* py
-        dy .+= dz .* px
+        dx .+= _realprojector(eltype(dx)).(conj(dz) .* py)
+        dy .+= _realprojector(eltype(dy)).(dz .* px)
         return NoRData(), NoRData(), NoRData()
     end
     return zero_fcodual(dot(px, py)), dot_pb!!
+end
+
+# Complex `transpose(x) * y` calls `cuBLAS.dotu`, so it never reaches the `dot` rule.
+@is_primitive MinimalCtx Tuple{
+    typeof(*),Transpose{T,<:CuArray{T,1}},CuArray{T,1}
+} where {T<:LinearAlgebra.BlasComplex}
+function frule!!(
+    ::Dual{typeof(*)}, x::Dual{<:Transpose{T,<:CuArray{T,1}}}, y::Dual{<:CuArray{T,1}}
+) where {T<:LinearAlgebra.BlasComplex}
+    px, dx = arrayify(x)
+    py, dy = arrayify(y)
+    return Dual(px * py, dx * py + px * dy)
+end
+function rrule!!(
+    ::CoDual{typeof(*)}, x::CoDual{<:Transpose{T,<:CuArray{T,1}}}, y::CoDual{<:CuArray{T,1}}
+) where {T<:LinearAlgebra.BlasComplex}
+    px, dx = arrayify(x)
+    py, dy = arrayify(y)
+    function dotu_pb!!(dz)
+        parent(dx) .+= dz .* conj.(py)
+        dy .+= dz .* conj.(parent(px))
+        return NoRData(), NoRData(), NoRData()
+    end
+    return zero_fcodual(px * py), dotu_pb!!
 end
 
 # Catch-all error rules for GPU reductions that use opaque CUDA kernels.
