@@ -1188,15 +1188,18 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
 
                 # The cache owns the buffers; forward mode takes a partial second chunk.
                 xs = collect(1.0:11.0)
-                cache_id = prepare_cache(identity, xs)
-                v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, identity, xs)
-                @test (v, J) == (xs, I)
-                @test TestUtils.count_allocs(
-                    Mooncake.value_and_jacobian!!, cache_id, identity, xs
-                ) == 0
-                @test_throws Mooncake.PreparedCacheError Mooncake.value_and_jacobian!!(
-                    cache_id, identity, v
-                )
+                for friendly_tangents in (false, true)
+                    config = Mooncake.Config(; friendly_tangents)
+                    cache_id = prepare_cache(identity, xs; config)
+                    v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, identity, xs)
+                    @test (v, J) == (xs, I)
+                    @test TestUtils.count_allocs(
+                        Mooncake.value_and_jacobian!!, cache_id, identity, xs
+                    ) == 0
+                    @test_throws Mooncake.PreparedCacheError Mooncake.value_and_jacobian!!(
+                        cache_id, identity, v
+                    )
+                end
             end
 
             # Julia 1.10 cannot resize partials that the first call reshaped.

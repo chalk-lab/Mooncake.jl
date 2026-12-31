@@ -1843,23 +1843,17 @@ end
     ȳ, J = buffers[]
     _refuse_cache_buffers((f, x), (J,))
     fill!(ȳ, zero(Ty))
-    if isempty(ȳ)
-        y, _ = value_and_pullback!!(cache, ȳ, f, x)
-        return y, J
-    end
-
-    ȳ[1] = one(Ty)
-    y, pb = value_and_pullback!!(cache, ȳ, f, x)
-    @inbounds J[1, :] .= pb[2]
-    ȳ[1] = zero(Ty)
-
-    @inbounds for row in 2:length(ȳ)
-        ȳ[row] = one(Ty)
-        _, pb = value_and_pullback!!(cache, ȳ, f, x)
+    local y
+    # An empty output still runs `f` once.
+    for row in 1:max(length(ȳ), 1)
+        isempty(ȳ) || (ȳ[row] = one(Ty))
+        # `value_and_pullback!!` would allocate to check the inputs and convert `ȳ`.
+        coduals = tuple_map(CoDual, (f, x), tuple_map(set_to_zero!!, cache.tangents))
+        y, pb = __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache)
+        isempty(ȳ) && break
         J[row, :] .= pb[2]
         ȳ[row] = zero(Ty)
     end
-
     return y, J
 end
 
