@@ -384,8 +384,8 @@ end
         # non-differentiable parent, for content that is garbage by definition.
         x = randn(StableRNG(1), 100)
         uninit_dual(Val(8), x)
-        zero_dual(Val(8), x)
-        @test (@allocated uninit_dual(Val(8), x)) <= (@allocated zero_dual(Val(8), x))
+        # The block takes `8sizeof(x)` bytes; one more copy of `x` would exceed the limit.
+        @test (@allocated uninit_dual(Val(8), x)) < 9sizeof(x)
     end
 
     @testset "NDualArray accessors + AbstractArray interface" begin
