@@ -996,10 +996,21 @@ end
     return !haskey(seen, :moved)
 end
 
-_same_layout(p, t) = true
-# On Julia 1.10, `_fits` also refuses arrays that a rule reshaped, which are fine here.
-function _same_layout(p::Array, t::Array)
-    return @static VERSION >= v"1.11-rc4" ? _fits(t, p, 1) : size(p) == size(t)
+# Whether `t`, with `W` entries per element of `x`, mirrors the whole `Memory` of `x`: either
+# may have spare capacity, or a rule may have resized `t`. True if `x` is not an `Array`.
+@inline _same_layout(x, t, W::Int=1) = true
+@inline function _same_layout(x::Array, t::DenseArray, W::Int=1)
+    store = Nfwd._block_storage(t)
+    same = length(store) == W * length(x)
+    @static if VERSION >= v"1.11-rc4"
+        ref, xref = store.ref, x.ref
+        offset, xoffset = Core.memoryrefoffset(ref), Core.memoryrefoffset(xref)
+        same &= length(ref.mem) == W * length(xref.mem) && offset - 1 == W * (xoffset - 1)
+    else
+        # Julia 1.10 cannot resize partials that an earlier call reshaped.
+        same &= t isa Array || _structural_key(store) === store
+    end
+    return same
 end
 
 # Whether the cached tangent `t` can serve `p`: same nested sizes, types, defined fields and
@@ -1336,26 +1347,10 @@ end
     return y, tangent_to_friendly!!(cache.friendly_gradients, (f, x), native_gradients)
 end
 
-# Whether `block`, with `W` entries per element, mirrors the whole `Memory` of `x`: `x` may
-# have spare capacity, or a rule may have resized `block`.
-@inline function _fits(block, x::Array, W::Int)
-    store = Nfwd._block_storage(block)
-    fits = length(block) == W * length(x)
-    @static if VERSION >= v"1.11-rc4"
-        ref, xref = store.ref, x.ref
-        offset, xoffset = Core.memoryrefoffset(ref), Core.memoryrefoffset(xref)
-        fits &= length(ref.mem) == W * length(xref.mem) && offset - 1 == W * (xoffset - 1)
-    else
-        # Julia 1.10 cannot resize partials that an earlier call reshaped.
-        fits &= _structural_key(store) === store
-    end
-    return fits
-end
-
 # Slot for `x` on the partials of `s`, or on fresh ones if those do not fit.
 @inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
     block = getfield(tangent(s), :partials_block)
-    _fits(block, x, W) || return zero_lifted(Val(W), x)::typeof(s)
+    _same_layout(x, block, W) || return zero_lifted(Val(W), x)::typeof(s)
     return typeof(s)(x, typeof(tangent(s))(x, block))
 end
 
@@ -1366,7 +1361,8 @@ end
 @inline _rezero!(v::Union{Tuple,NamedTuple}, x) = all(map(vi -> _rezero!(vi, x), values(v)))
 @inline function _rezero!(v::NDualArray{<:Any,W,<:Any,<:Array}, x) where {W}
     block = getfield(v, :partials_block)
-    _fits(block, v.primal, W) && _storage_id(v.primal) !== _storage_id(x) || return false
+    _same_layout(v.primal, block, W) && _storage_id(v.primal) !== _storage_id(x) ||
+        return false
     fill!(block, zero(eltype(block)))
     return true
 end
