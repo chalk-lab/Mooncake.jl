@@ -8,7 +8,8 @@
 #   lose updates.
 # - The reverse pass uses data protected by a lock after the lock is released.
 #
-# Forward mode avoids both and supports `Threads.@threads`. Its risks come from our storage:
+# Forward mode avoids both and supports `Threads.@threads`. Its risks come from how Mooncake
+# stores derivatives:
 # - Lost derivatives, silently: one tuple holds the derivatives of all fields of a mutable
 #   struct, and storing any field rewrites it. Threads that store different fields of one
 #   struct must hold a lock.

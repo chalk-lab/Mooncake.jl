@@ -144,9 +144,9 @@ recommend using `value_and_gradient!!` where possible.
 should use the same instance of `rule` each time.
 
 *Note:* Arguments that share storage, such as `X` in `value_and_pullback!!(rule, 1.0, dot,
-X, X)`, share one gradient, which each position reports. Exceptions, which get gradients
-of their own: a `reshape` of an `Array` on Julia 1.10, and `CuArray`s that overlap only in
-part.
+X, X)`, share one gradient, which each position reports. Exceptions, which get gradients of
+their own: a `reshape` of an `Array` on Julia 1.10, arrays that `unsafe_wrap` makes over one
+buffer, and `CuArray`s that overlap only in part.
 
 *Note:* This method of `value_and_pullback!!` has to first build zero tangents for all its
 arguments. This may cause some additional allocations. If this is a problem in your
@@ -219,9 +219,8 @@ function __create_coduals(args)
     end
 end
 
-# Whether any arrays in `xs` may share memory. `false` is certain. Looks inside tuples and
-# immutable structs; `true` also covers mutable structs, arrays of arrays and other types.
-# A cheap first test, so that the usual call skips the full check, which allocates.
+# Whether arrays in `xs` may share memory: a cheap filter, as the full check allocates.
+# `false` is certain, except for `unsafe_wrap` and arrays in values without derivatives.
 function _is_possibly_aliased(xs::Tuple)
     leaves = _tuple_leaves(xs)
     flat = map(a -> isbits(a) || a isa _BuiltinArrays && isbitstype(eltype(a)), leaves)
@@ -869,8 +868,8 @@ struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,S<:Tuple,CR,GS}
     input_specs::S
     # `rule` built at width `gradient_chunk_size`.
     chunk_rule::CR
-    # `(Ref to f slot, argument slots, gradient buffers, Jacobian)` for a sweep over float
-    # `Vector`s, else `nothing`. The first Jacobian of a differentiable `f` sets its slot.
+    # `(Ref to f slot, argument slots, gradient buffers, Ref to Jacobian)` for a sweep over
+    # float `Vector`s, else `nothing`. `value_and_jacobian!!` fills both `Ref`s.
     gradient_seed::GS
 end
 
@@ -975,7 +974,7 @@ end
     end
 end
 
-# Also refuse cache buffers; `zero_tangent!!` checks the tangents of a `Cache`.
+# Also refuse cache buffers; `_is_reusable_tangent` checks the tangents of a `Cache`.
 # Inlined because a caller not specialised on `f` would otherwise box the whole cache.
 @inline function _check_fits_cache(cache, fx::Tuple)
     _check_fits_cache(cache.input_specs, fx)
@@ -997,8 +996,9 @@ end
     zero_tangent!!(x, t)
 
 Return a tangent equal to `zero_tangent(x)`, reusing the storage of `t` if it fits `x`.
-`t` is a tangent of an earlier value of the same type, and may be overwritten: use only the
-returned tangent. In contrast, `zero_tangent(x, fdata)` keeps the values in `fdata`.
+`t` is a tangent of an earlier value of the same type and top-level sizes, and may be
+overwritten: use only the returned tangent. In contrast, `zero_tangent(x, fdata)` keeps the
+values in `fdata`.
 
 Throws a `PreparedCacheError` if nested sizes, fields or sharing differ from those of `t`.
 """
@@ -1105,11 +1105,10 @@ end
 Number of real degrees of freedom in the tangent of `x`, in the order `basis_lifted!!` seeds
 them (complex values count real then imaginary). An object reached twice counts once.
 
-Throws an `ArgumentError` if `x` reaches one storage through two headers that both carry a
+Throws an `ArgumentError` if two distinct arrays in `x` share storage and both carry a
 derivative: a `reshape` or `vec`, an `Array` beside its own `Memory`, or a 1.11 `Memory`
-slice. Headers that carry none, such as empty arrays or `Any` arrays holding only integers,
-may share storage with each other and with a header that does. `CuArray`s that overlap only
-in part count separately.
+slice. Arrays that carry none, such as empty ones or `Any` arrays holding only integers, may
+share storage with any other. `CuArray`s that overlap only in part count separately.
 """
 function tangent_dim(x)
     _has_aliased_arrays(x) && _throw_aliased_arrays()
@@ -1191,7 +1190,7 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     gradient_chunk_size_auto = requested_chunk_size == 0
     rule = build_frule(fx...; config.debug_mode, config.silence_debug_messages)
     input_specs = map(ValueSpec, fx)
-    # Count without refusing shared headers, which `value_and_derivative!!` accepts.
+    # Count without refusing arrays that share storage; `value_and_derivative!!` takes them.
     gradient_chunk_size = let total_dof = tangent_dim(zero_tangent(fx), IdDict{Any,Any}())
         if gradient_chunk_size_auto
             min(total_dof, 8)
@@ -1425,8 +1424,8 @@ end
     return typeof(v)(x, block)
 end
 
-# Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
-# allocating. `f` must see the caller's arrays, maybe as globals; the seeds keep backups.
+# The slots must hold the caller's own vectors, which `f` may also reach as globals. The
+# cached slots keep copies to restore them from.
 function value_and_gradient!!(
     cache::ForwardCache, f::F, x1::Vector{T}, x_rest::Vararg{Vector{T},M}
 ) where {F,T<:IEEEFloat,M}
@@ -1563,10 +1562,8 @@ struct HVPCache{Tf,Tgrad_cache,Tgrad_f,Tgrad_tangent,Tfwd_cache,TOS,THB}
     # The reverse cache whose tangents `grad_f` writes; inputs are checked against it.
     grad_cache::Tgrad_cache
     grad_f::Tgrad_f
-    # Pre-computed zero tangent for grad_f; the function is never perturbed, only x is.
-    # Safe to reuse because grad_f's closure environment is shape-stable for the lifetime
-    # of the cache: grad_cache mutates stored values between calls but does not change the
-    # closure/capture structure that zero_tangent depends on.
+    # Zero tangent of `grad_f`, reusable while its captures keep their shape. An HVP builds
+    # its own if a capture may share storage with an argument, whose direction it takes.
     grad_tangent::Tgrad_tangent
     fwd_cache::Tfwd_cache
     output_spec::TOS

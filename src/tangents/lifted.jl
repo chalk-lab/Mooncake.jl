@@ -1903,12 +1903,9 @@ end
 
 # ── Basis seeds ───────────────────────────────────────────────────────────────
 
-# Whether two distinct arrays in `x` share storage that carries a derivative.
-#
-# Headers over storage with degrees of freedom share one seed, so have no basis positions
-# of their own. A width-1 seed walks what a forward value holds, keyed on primal storage:
-# 1.10's reverse tangents give such headers separate storage.
-#
+# Whether two distinct arrays in `x` share storage that carries a derivative, as an array
+# and its `reshape` do. They share partials, so have no basis directions of their own.
+# Checked on primal storage: on Julia 1.10, reverse tangents of such arrays are separate.
 # With `args`, `Val(:in_args)` lets an extension throw on arrays that overlap an argument's
 # only in part.
 function _has_aliased_arrays(x, args::Tuple=())
@@ -1954,7 +1951,7 @@ degree of freedom.
 
 Use the returned slot: mutable partials are changed in place, while immutable values
 are rebuilt. Positions outside the tangent dimension give zero lanes. Repeated objects
-are seeded once; shared headers refused by `tangent_dim` throw an `ArgumentError`. A type
+are seeded once; distinct arrays over one storage throw an `ArgumentError`. A type
 with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of this function.
 """
 @inline function basis_lifted!!(seed::Lifted{P,N,V}, slots::NTuple{N}) where {P,N,V}
@@ -1988,8 +1985,8 @@ Seed the forward value `v` (a V, not a slot) with basis directions and return it
 Call [`basis_lifted!!`](@ref), which creates `cursor` and `dict`; define this method for a type
 with its own V. Lane `k` holds `_seed_entry(T, slots[k], c)` at degree of freedom `c`.
 Advance `cursor`, the number counted so far, in [`tangent_dim`](@ref) order: a mismatch
-silently misplaces gradient entries. Pass `cursor` and `dict` on to nested values, and return a mutable
-`v` already in `dict` without counting it again.
+silently misplaces gradient entries. Pass `cursor` and `dict` on to nested values, and
+return a mutable `v` already in `dict` without counting it again.
 `dict` is an `IdDict`, or `nothing` when the whole V being seeded is isbits; a type with an
 isbits V receives either.
 """

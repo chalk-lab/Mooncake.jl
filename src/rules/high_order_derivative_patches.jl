@@ -7,8 +7,8 @@ tangent_type(::Type{<:MooncakeInterpreter}) = NoTangent
     typeof(build_rrule_checks),MooncakeInterpreter,Any,Bool,Bool,Bool
 }
 @zero_derivative MinimalCtx Tuple{typeof(is_primitive),Type,Type{<:Mode},Any,UInt}
-# Run by `value_and_gradient!!(::Cache, ...)`, also in HVPs. Forward mode cannot
-# differentiate `_storage_id`, which reads array headers.
+# Input checks of `value_and_gradient!!(::Cache, ...)`. Forward mode cannot differentiate
+# them: `_is_possibly_aliased` takes `pointer_from_objref` of arrays.
 @zero_derivative MinimalCtx Tuple{typeof(_check_fits_cache),Cache,Tuple}
 @zero_derivative MinimalCtx Tuple{typeof(_is_reusable_tangent),Tuple,Tuple,Bool}
 
