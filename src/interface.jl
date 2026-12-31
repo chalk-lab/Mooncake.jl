@@ -666,18 +666,17 @@ The API guarantees that tangents are initialized at zero before the first autodi
     rvs!!(zero_rdata(primal(y)))
     dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
     ȳ_cache = config.friendly_tangents ? zero_tangent(y_cache) : nothing
-    jacobian = _jacobian_buffers(y_cache)
+    Ty = eltype(y_cache)
+    jacobian = if y_cache isa AbstractVector && Ty <: IEEEFloat
+        Ref{Tuple{Vector{Ty},Matrix{Ty}}}()
+    else
+        nothing
+    end
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(y_cache)
     return Cache(
         rule, y_cache, tangents, dests, ȳ_cache, jacobian, input_specs, output_spec
     )
-end
-
-# A method, as `prepare_pullback_cache` does not infer the type of the output.
-_jacobian_buffers(_) = nothing
-function _jacobian_buffers(::AbstractVector{T}) where {T<:IEEEFloat}
-    return Ref{Tuple{Vector{T},Matrix{T}}}()
 end
 
 """
