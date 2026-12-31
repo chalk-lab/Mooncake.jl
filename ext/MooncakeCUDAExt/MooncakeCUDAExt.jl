@@ -997,7 +997,7 @@ end
 #       pullback:  dx += (dy / norm(x)) * x
 #
 # dot: d(dot(x,y)) = dot(dx,y) + dot(x,dy)
-#      pullback:     dx += conj(dz)*y,  dy += dz*x  (dot is antilinear in x)
+#      pullback:     dx += conj(dz)*y,  dy += dz*x  (real part only for a real array)
 @is_primitive(MinimalCtx, Tuple{typeof(norm),CuMaybeComplexArray})
 function frule!!(::Dual{typeof(norm)}, x::Dual{<:CuMaybeComplexArray})
     px, dx = arrayify(x)
@@ -1025,8 +1025,7 @@ function rrule!!(::CoDual{typeof(norm)}, x::CoDual{<:CuMaybeComplexArray})
     return zero_fcodual(y), norm_pb!!
 end
 
-@is_primitive(MinimalCtx, Tuple{typeof(dot),CuFloatArray,CuFloatArray})
-@is_primitive(MinimalCtx, Tuple{typeof(dot),CuComplexArray,CuComplexArray})
+@is_primitive(MinimalCtx, Tuple{typeof(dot),CuMaybeComplexArray,CuMaybeComplexArray})
 function frule!!(
     ::Dual{typeof(dot)}, x::Dual{<:CuMaybeComplexArray}, y::Dual{<:CuMaybeComplexArray}
 )
@@ -1042,8 +1041,8 @@ function rrule!!(
     px, dx = arrayify(x)
     py, dy = arrayify(y)
     function dot_pb!!(dz)
-        dx .+= conj(dz) .* py
-        dy .+= dz .* px
+        dx .+= _realprojector(eltype(dx)).(conj(dz) .* py)
+        dy .+= _realprojector(eltype(dy)).(dz .* px)
         return NoRData(), NoRData(), NoRData()
     end
     return zero_fcodual(dot(px, py)), dot_pb!!
