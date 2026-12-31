@@ -1,7 +1,10 @@
 # Like BLAS and LAPACK, the rules here and in `lapack.jl` assume outputs overlap no operand.
 
 function blas_name(name::Symbol)
-    return (BLAS.USE_BLAS64 ? Symbol(name, "64_") : name, Symbol(BLAS.libblastrampoline))
+    return (
+        BLAS.USE_BLAS64 ? Symbol(name, "64_") : name,
+        foreigncall_library_name(BLAS.libblastrampoline),
+    )
 end
 
 function _trans(flag, mat)
@@ -498,6 +501,10 @@ function frule!!(
 ) where {T<:BlasFloat}
     y = BLAS.nrm2(primal(n), primal(X_dX), primal(incx))
     X, dX = viewify(primal(n), X_dX, primal(incx))
+    return Dual(y, nrm2_tangent(y, X, dX))
+end
+# The JVP of `y = norm(X)` in direction `dX`, zero at the zero vector.
+function nrm2_tangent(y, X, dX)
     # X[i]*dX[i] overflows once norm(X)*norm(dX) leaves T's range, though the JVP it
     # divides down to is representable. Scaling X by the power of two nearest y is exact,
     # so in-range results are unchanged; a subnormal y has no representable reciprocal,
@@ -509,7 +516,7 @@ function frule!!(
         xi = X[i] * r
         dy += real(xi' * dX[i])
     end
-    return Dual(y, iszero(y) ? zero(y) : dy / (y * r))
+    return iszero(y) ? zero(y) : dy / (y * r)
 end
 function rrule!!(
     ::CoDual{typeof(BLAS.nrm2)},
@@ -525,6 +532,35 @@ function rrule!!(
         return NoRData(), NoRData(), NoRData(), NoRData()
     end
     return CoDual(y, NoFData()), nrm2_pb!!
+end
+
+@static if VERSION >= v"1.14-"
+    # LinearAlgebra 1.14 computes the 2-norm of a strided array in Julia rather than with
+    # `nrm2`, whose derived derivative at the zero vector is `sqrt'(0) * 0 = NaN`. Give it
+    # the `nrm2` rules' derivative instead.
+    const Norm2Array{T} = Union{Array{T},SubArray{T,1,<:Array{T}}}
+    @is_primitive(
+        MinimalCtx, Tuple{typeof(LinearAlgebra.norm2),Norm2Array{T}} where {T<:BlasFloat}
+    )
+    function frule!!(
+        ::Dual{typeof(LinearAlgebra.norm2)}, x_dx::Dual{<:Norm2Array{<:BlasFloat}}
+    )
+        x, dx = arrayify(x_dx)
+        y = LinearAlgebra.norm2(x)
+        return Dual(y, nrm2_tangent(y, x, dx))
+    end
+    function rrule!!(
+        ::CoDual{typeof(LinearAlgebra.norm2)}, x_dx::CoDual{<:Norm2Array{<:BlasFloat}}
+    )
+        x, dx = arrayify(x_dx)
+        y = LinearAlgebra.norm2(x)
+        function norm2_pb!!(dy)
+            # Choose the zero subgradient at the zero vector.
+            iszero(y) || (dx .+= x .* (dy / y))
+            return NoRData(), NoRData()
+        end
+        return CoDual(y, NoFData()), norm2_pb!!
+    end
 end
 
 @is_primitive(
@@ -1854,6 +1890,19 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:blas}, P::Type{<:BlasFloa
                 view(reinterpret(real(P), Complex{real(P)}[3 + 9im, 4 + 9im]), 1:2:4),
                 2,
             ),
+        )
+    end
+    @static if VERSION >= v"1.14-"
+        push!(
+            regressions,
+            (
+                false,
+                :none,
+                (lb=1e-3, ub=50.0, is_primitive=false, mode=ForwardMode),
+                norm,
+                zeros(P, 32),
+            ),
+            (false, :none, nothing, LinearAlgebra.norm2, view(randn(rng, P, 5), 1:2:5)),
         )
     end
     test_cases = vcat(

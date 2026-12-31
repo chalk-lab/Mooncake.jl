@@ -899,6 +899,9 @@ __forwards(frule::F, x_ẋ::Vararg{Any,N}) where {F,N} = frule(x_ẋ...)
     return pb!!(Mooncake.zero_rdata(primal(out)))
 end
 
+# Inference sees a type argument as `Core.TypeEgal{x}` on Julia 1.14 (JuliaLang/julia#62141).
+_primal_typeof(x) = x isa Type ? Core.Typeof(x) : _typeof(x)
+
 function test_frule_performance(
     performance_checks_flag::Symbol, rule::R, f_ḟ::F, x_ẋ::Vararg{Any,N}
 ) where {R,F,N}
@@ -919,7 +922,7 @@ function test_frule_performance(
     if performance_checks_flag in (:stability, :stability_and_allocs)
 
         # Test primal stability.
-        test_opt(primal(f_ḟ), map(_typeof ∘ primal, x_ẋ))
+        test_opt(primal(f_ḟ), map(_primal_typeof ∘ primal, x_ẋ))
 
         # Test forwards-mode stability.
         test_opt(rule, (_typeof(f_ḟ), map(_typeof, x_ẋ)...))
@@ -939,8 +942,9 @@ function test_frule_performance(
             @test count_allocs(f, x...) == 0
         end
 
-        # Test allocations in forwards-mode.
-        __forwards(rule, f_ḟ, x_ẋ...)
+        # Test allocations in forwards-mode. Warm up through `count_allocs`: on Julia 1.14 a
+        # library `ccall`, such as BLAS's, allocates once per compiled caller on first use.
+        count_allocs(__forwards, rule, f_ḟ, x_ẋ...)
         @test count_allocs(__forwards, rule, f_ḟ, x_ẋ...) == 0
     end
 end
@@ -963,7 +967,7 @@ function test_rrule_performance(
     if performance_checks_flag in (:stability, :stability_and_allocs)
 
         # Test primal stability.
-        test_opt(primal(f_f̄), map(_typeof ∘ primal, x_x̄))
+        test_opt(primal(f_f̄), map(_primal_typeof ∘ primal, x_x̄))
 
         # Test forwards-pass stability.
         test_opt(rule, (_typeof(to_fwds(f_f̄)), map(_typeof ∘ to_fwds, x_x̄)...))
@@ -1423,7 +1427,7 @@ function test_tangent_type(primal_type::Type, expected_tangent_type::Type)
 
     # Verify tangent type returns the expected type.
     @test tangent_type(primal_type) == expected_tangent_type
-    @test is_foldable(tangent_type, (Type{expected_tangent_type},))
+    @test is_foldable(tangent_type, (Core.Typeof(expected_tangent_type),))
     test_opt(tangent_type, Tuple{_typeof(primal_type)})
     return nothing
 end
@@ -1864,7 +1868,7 @@ function _test_tangent_splitting_internal(
 
     # Compute the tangent type associated to `F` and `R`, and check it is equal to `T`.
     @test tangent_type(F, R) == T
-    @test is_foldable(tangent_type, (Type{F}, Type{R}))
+    @test is_foldable(tangent_type, (Core.Typeof(F), Core.Typeof(R)))
 
     # Check that combining f and r yields a tangent of the correct type and value.
     t_combined = Mooncake.tangent(f, r)
@@ -1891,7 +1895,7 @@ function _test_tangent_splitting_internal(
 
     # Check that when the zero element is asked from the primal type alone, the result is
     # either an instance of R _or_ a `CannotProduceZeroRDataFromType`.
-    test_opt_flag && test_opt(zero_rdata_from_type, Tuple{Type{P}})
+    test_opt_flag && test_opt(zero_rdata_from_type, Tuple{Core.Typeof(P)})
     rzero_from_type = @inferred zero_rdata_from_type(P)
     @test rzero_from_type isa R || rzero_from_type isa CannotProduceZeroRDataFromType
     @test can_make_zero != isa(rzero_from_type, CannotProduceZeroRDataFromType)

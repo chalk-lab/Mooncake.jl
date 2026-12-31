@@ -924,14 +924,14 @@ function _from_chainrules_impl(ctx, sig::Expr, has_kwargs::Bool, mode)
 
     exprs = filter(
         !isnothing,
-        [
+        (
             is_primitive_expr,
             frule_expr,
             rrule_expr,
             kw_is_primitive,
             kwargs_frule_expr,
             kwargs_rrule_expr,
-        ],
+        ),
     )
     return Expr(:block, exprs...)
 end

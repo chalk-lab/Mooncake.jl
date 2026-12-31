@@ -22,6 +22,9 @@ end
 MooncakeCache() = MooncakeCache(IdDict{Core.MethodInstance,Core.CodeInstance}())
 Base.empty!(c::MooncakeCache) = (empty!(c.dict); c)
 
+const InferenceCache =
+    isdefined(CC, :InferenceCache) ? CC.InferenceCache : Vector{CC.InferenceResult}
+
 # The method table used by `Mooncake.@mooncake_overlay`.
 Base.Experimental.@MethodTable mooncake_method_table
 
@@ -30,7 +33,7 @@ struct MooncakeInterpreter{C,M<:Mode} <: CC.AbstractInterpreter
     world::UInt
     inf_params::CC.InferenceParams
     opt_params::CC.OptimizationParams
-    inf_cache::Vector{CC.InferenceResult}
+    inf_cache::InferenceCache
     code_cache::MooncakeCache
     oc_cache::Dict{ClosureCacheKey,Any}
     function MooncakeInterpreter(
@@ -40,7 +43,7 @@ struct MooncakeInterpreter{C,M<:Mode} <: CC.AbstractInterpreter
         world::UInt=Base.get_world_counter(),
         inf_params::CC.InferenceParams=CC.InferenceParams(),
         opt_params::CC.OptimizationParams=CC.OptimizationParams(),
-        inf_cache::Vector{CC.InferenceResult}=CC.InferenceResult[],
+        inf_cache::InferenceCache=InferenceCache(),
         code_cache::MooncakeCache=MooncakeCache(),
         oc_cache::Dict{ClosureCacheKey,Any}=Dict{ClosureCacheKey,Any}(),
     ) where {C,M<:Mode}
@@ -84,22 +87,27 @@ context_type(::MooncakeInterpreter{C}) where {C} = C
 CC.InferenceParams(interp::MooncakeInterpreter) = interp.inf_params
 CC.OptimizationParams(interp::MooncakeInterpreter) = interp.opt_params
 CC.get_inference_cache(interp::MooncakeInterpreter) = interp.inf_cache
-function CC.code_cache(interp::MooncakeInterpreter)
-    return CC.WorldView(interp.code_cache, CC.WorldRange(interp.world))
-end
-function CC.get(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance, default)
-    return get(wvc.cache.dict, mi, default)
-end
-function CC.getindex(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance)
-    return getindex(wvc.cache.dict, mi)
-end
-function CC.haskey(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance)
-    return haskey(wvc.cache.dict, mi)
-end
-function CC.setindex!(
-    wvc::CC.WorldView{MooncakeCache}, ci::Core.CodeInstance, mi::Core.MethodInstance
-)
-    return setindex!(wvc.cache.dict, ci, mi)
+@static if isdefined(CC, :WorldView)
+    function CC.code_cache(interp::MooncakeInterpreter)
+        return CC.WorldView(interp.code_cache, CC.WorldRange(interp.world))
+    end
+    function CC.get(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance, default)
+        return get(wvc.cache.dict, mi, default)
+    end
+    function CC.getindex(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance)
+        return getindex(wvc.cache.dict, mi)
+    end
+    function CC.haskey(wvc::CC.WorldView{MooncakeCache}, mi::Core.MethodInstance)
+        return haskey(wvc.cache.dict, mi)
+    end
+    function CC.setindex!(
+        wvc::CC.WorldView{MooncakeCache}, ci::Core.CodeInstance, mi::Core.MethodInstance
+    )
+        return setindex!(wvc.cache.dict, ci, mi)
+    end
+else
+    # Julia 1.14 accesses the dictionary directly. Each interpreter owns one world.
+    CC.code_cache(interp::MooncakeInterpreter) = interp.code_cache.dict
 end
 function CC.method_table(interp::MooncakeInterpreter)
     return CC.OverlayMethodTable(interp.world, mooncake_method_table)
@@ -128,12 +136,29 @@ CC.getresult_impl(info::NoInlineCallInfo, idx::Int) = CC.getresult(info.info, id
     )
 end
 
-function Core.Compiler.abstract_call_gf_by_type(
+@static if VERSION < v"1.14-"
+    function CC.abstract_call_gf_by_type(
+        interp::MooncakeInterpreter,
+        @nospecialize(f),
+        arginfo::CC.ArgInfo,
+        si::CC.StmtInfo,
+        @nospecialize(atype),
+        sv::CC.AbsIntState,
+        max_methods::Int,
+    )
+        return CC.abstract_call_gf_by_type(
+            interp, f, arginfo, si, atype, nothing, sv, max_methods
+        )
+    end
+end
+
+function CC.abstract_call_gf_by_type(
     interp::MooncakeInterpreter{C,M},
     @nospecialize(f),
     arginfo::CC.ArgInfo,
     si::CC.StmtInfo,
     @nospecialize(atype),
+    vtypes::Union{CC.VarTable,Nothing},
     sv::CC.AbsIntState,
     max_methods::Int,
 ) where {C,M}
@@ -153,53 +178,47 @@ function Core.Compiler.abstract_call_gf_by_type(
     else
         matches = Core.Compiler.find_method_matches(interp, argtypes, atype; max_methods)
     end
-    if !isa(matches, Core.Compiler.FailedMethodMatch)
-        (; valid_worlds, applicable) = matches
-        # For applicable method matches in IR, we need to check if any of them is a primitive.
-        any_prim = any_matches_primitive(applicable, C, M, interp.world)
-        if any_prim || may_match_primitive(C, M, atype)
-            # A primitive already has a hand-written `rrule!!`, so Mooncake does not need
-            # to inspect its body when differentiating. The only thing we need here is the
-            # ordinary `CallMeta` for the call site, especially the inferred return type.
-            #
-            # We therefore ask `NativeInterpreter` for the `CallMeta`. This avoids recursing
-            # through the callee IR using Mooncake's primitive-search logic:
-            # `MooncakeInterpreter` would walk nested calls in that body, check them for
-            # primitives, and continue that search down the callee tree. That extra work is
-            # unnecessary for a primitive with a hand-written rule.
-            #
-            # `noinline_callmeta` below then blocks inlining/const-folding so the primitive
-            # call stays in the caller IR and Mooncake can dispatch its `rrule!!` at runtime.
-            # See PR #1115 for more discussion.
-            native_interp = CC.NativeInterpreter(interp.world)
-            ret = CC.abstract_call_gf_by_type(
-                native_interp, f, arginfo, si, atype, sv, max_methods
-            )
-            @static if VERSION < v"1.12-"
-                call = ret::CC.CallMeta
-                # Keep primitives in caller IR by blocking const-folding and inlining
-                _call = widen_rettype_callmeta(call, argtypes)
-                return noinline_callmeta(_call, atype)
-            else
-                return CC.Future{CC.CallMeta}(
-                    ret::CC.Future, interp, sv
-                ) do call, interp, sv
-                    _call = widen_rettype_callmeta(call, argtypes)
-                    return noinline_callmeta(_call, atype)
-                end
-            end
+    keep =
+        !(matches isa CC.FailedMethodMatch) && (
+            any_matches_primitive(matches.applicable, C, M, interp.world) ||
+            may_match_primitive(C, M, atype)
+        )
+
+    @static if VERSION >= v"1.14-"
+        # The inference stack is parameterised by interpreter type, even for primitives.
+        ret = @invoke CC.abstract_call_gf_by_type(
+            interp::CC.AbstractInterpreter,
+            f::Any,
+            arginfo,
+            si,
+            atype::Any,
+            vtypes,
+            sv,
+            max_methods,
+        )
+    else
+        # Avoid searching inside primitives for more primitives (PR #1115).
+        callee_interp = keep ? CC.NativeInterpreter(interp.world) : interp
+        ret = @invoke CC.abstract_call_gf_by_type(
+            callee_interp::CC.AbstractInterpreter,
+            f::Any,
+            arginfo,
+            si,
+            atype::Any,
+            sv,
+            max_methods,
+        )
+    end
+    keep || return ret
+
+    # Block constant folding and inlining so AD can call the primitive's rule.
+    @static if VERSION < v"1.12-"
+        return noinline_callmeta(widen_rettype_callmeta(ret, argtypes), atype)
+    else
+        return CC.Future{CC.CallMeta}(ret::CC.Future, interp, sv) do call, interp, sv
+            return noinline_callmeta(widen_rettype_callmeta(call, argtypes), atype)
         end
     end
-
-    return @invoke CC.abstract_call_gf_by_type(
-        interp::CC.AbstractInterpreter,
-        f::Any,
-        arginfo::CC.ArgInfo,
-        si::CC.StmtInfo,
-        atype::Any,
-        sv::CC.AbsIntState,
-        max_methods::Int,
-    )
 end
 
 # A call is kept when a matched method's specialisation is a subtype of a primitive's
@@ -391,7 +410,13 @@ function empty_mooncake_caches!()
     for interp in values(GLOBAL_INTERPRETERS)
         empty!(interp.oc_cache)
         empty!(interp.code_cache)
-        empty!(interp.inf_cache)
+        @static if isdefined(CC, :InferenceCache)
+            # InferenceCache has no empty! method; clear storage and its lookup index.
+            empty!(interp.inf_cache.results)
+            empty!(interp.inf_cache.index)
+        else
+            empty!(interp.inf_cache)
+        end
     end
     return nothing
 end
