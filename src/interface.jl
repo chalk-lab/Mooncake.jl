@@ -219,18 +219,6 @@ function __create_coduals(args)
     end
 end
 
-# A pointer argument gets a placeholder tangent, which a cache cannot zero or return.
-function _refuse_pointer_args(fx::Tuple)
-    i = findfirst(x -> x isa Ptr, fx)
-    isnothing(i) && return nothing
-    arg = i == 1 ? "The function" : "Argument `x$(i - 1)`"
-    msg =
-        "$arg is a `$(typeof(fx[i]))`. Prepared caches do not accept pointer " *
-        "arguments: a pointer has no storage for its derivative. Pass the array it " *
-        "points into instead."
-    throw(ArgumentError(msg))
-end
-
 # `false` only for bits values and bits-element arrays over distinct storage.
 # Recursion, not a loop: indexing a heterogeneous tuple at a runtime index allocates.
 _may_share_storage(::Tuple{}) = false
@@ -654,7 +642,9 @@ The API guarantees that tangents are initialized at zero before the first autodi
     rule = build_rrule(
         interp, Tuple{map(_typeof, fx)...}; config.debug_mode, config.silence_debug_messages
     )
-    _refuse_pointer_args(fx)
+    # A cache cannot zero or return the placeholder tangent of a pointer.
+    i = findfirst(x -> x isa Ptr, fx)
+    isnothing(i) || _throw_prepared_cache_error(:pointer, i, nothing, typeof(fx[i]))
     tangents = Base.front(zero_tangent((fx..., 0.0)))
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
 
@@ -774,7 +764,9 @@ The API guarantees that tangents are initialized at zero before the first autodi
 @unstable function prepare_gradient_cache(fx...; config=Config())
     config.empty_cache && empty_mooncake_caches!()
     rule = build_rrule(fx...; config.debug_mode, config.silence_debug_messages)
-    _refuse_pointer_args(fx)
+    # A cache cannot zero or return the placeholder tangent of a pointer.
+    i = findfirst(x -> x isa Ptr, fx)
+    isnothing(i) || _throw_prepared_cache_error(:pointer, i, nothing, typeof(fx[i]))
     tangents = Base.front(zero_tangent((fx..., 0.0)))
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
     primal(y) isa IEEEFloat || throw_val_and_grad_ret_type_error(primal(y))
@@ -922,6 +914,9 @@ function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
         "defined fields and shared storage must be as at preparation, and the input must " *
         "not be storage the cache owns, such as a returned gradient. Prepare a new cache " *
         "for these inputs, or pass a copy."
+    elseif kind === :pointer
+        "$label is a `$got`. Prepared caches do not accept pointer arguments: a pointer " *
+        "has no storage for its derivative. Pass the array it points into instead."
     else
         "Cached autodiff call has a size mismatch for $label.\n" *
         "Expected top-level size: $expected\n" *
