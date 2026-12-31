@@ -1359,14 +1359,8 @@ end
     return typeof(s)(x, typeof(tangent(s))(x, block))
 end
 
-# The zeroed partials of `f` in `slot`. `nothing` if `(f, x)` needs a new lift: the slot is of
-# another `f`, or holds mutable values, or an array that was resized or shares storage with `x`.
-@inline function _rezeroed(slot::Ref, f::F, x) where {F}
-    tangent_type(F) === NoTangent && return NoDual()
-    s = slot[]
-    reusable = !isnothing(s) && primal(s) === f && _rezero!(tangent(s), x)
-    return reusable ? tangent(s) : nothing
-end
+# Zero the partials `v` of `f`, or return `false` if they need a new lift with `x`: `v` holds
+# mutable values, or an array that was resized or shares storage with `x`.
 @inline _rezero!(v, _) = isbits(v)
 @inline _rezero!(v::ImmutableDual, x) = _rezero!(v.fields, x)
 @inline _rezero!(v::Union{Tuple,NamedTuple}, x) = all(map(vi -> _rezero!(vi, x), values(v)))
@@ -1835,9 +1829,11 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     x0 = isnothing(x_seed) ? copy(x) : copyto!(primal(x_seed), x)
     local y, J
     for start_col in 1:W:total_dof
-        vf = seed isa Tuple ? _rezeroed(first(seed), f, x) : nothing
-        if !isnothing(vf)
-            x_seed = _reseat(x_seed, x)
+        f_seed = seed isa Tuple ? first(seed)[] : nothing
+        if seed isa Tuple && tangent_type(F) === NoTangent
+            vf, x_seed = NoDual(), _reseat(x_seed, x)
+        elseif !isnothing(f_seed) && primal(f_seed) === f && _rezero!(tangent(f_seed), x)
+            vf, x_seed = tangent(f_seed), _reseat(x_seed, x)
         else
             # One lift over `(f, x)` lets x's directions reach aliased captures in `f`.
             vf, vx = tangent(zero_lifted(Val(W), (f, x)))
