@@ -759,6 +759,17 @@ function construct_frule_wrapper_def(arg_names, arg_types, where_params)
     return construct_frule_def(arg_names, arg_types, where_params, body)
 end
 
+# Storage shared by several output positions holds their summed cotangent. The first position
+# takes it and later ones get zero, so the `rrule` must read them all.
+# Other containers are copied whole, so `[(y, y)]` silently doubles the gradient.
+take_cotangent!(t) = (c=deepcopy(t); set_to_zero!!(t); c)
+take_cotangent!(t::Union{Tuple,NamedTuple,Array{<:Array}}) = map(take_cotangent!, t)
+function take_cotangent!(t::Union{Tangent,MutableTangent})
+    c = typeof(t)(map(take_cotangent!, t.fields))
+    t isa MutableTangent && set_to_zero!!(t)
+    return c
+end
+
 """
     rrule_wrapper(f::CoDual, args::CoDual...)
 
@@ -794,7 +805,8 @@ function rrule_wrapper(fargs::Vararg{CoDual,N}) where {N}
     function pb!!(y_rdata)
 
         # Construct tangent w.r.t. output.
-        cr_tangent = to_cr_tangent(tangent(y_fdata, y_rdata))
+        t = tangent(y_fdata, y_rdata)
+        cr_tangent = to_cr_tangent(t isa AbstractArray{<:Number} ? t : take_cotangent!(t))
 
         # Run reverse-pass using ChainRules.
         cr_dfargs = cr_pb(cr_tangent)
@@ -818,7 +830,8 @@ function rrule_wrapper(::CoDual{typeof(Core.kwcall)}, fargs::Vararg{CoDual,N}) w
     function pb!!(y_rdata)
 
         # Construct tangent w.r.t. output.
-        cr_tangent = to_cr_tangent(tangent(y_fdata, y_rdata))
+        t = tangent(y_fdata, y_rdata)
+        cr_tangent = to_cr_tangent(t isa AbstractArray{<:Number} ? t : take_cotangent!(t))
 
         # Run reverse-pass using ChainRules.
         cr_dfargs = cr_pb(cr_tangent)

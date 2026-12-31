@@ -15,6 +15,7 @@ using Mooncake:
     ReverseMode,
     NoFData,
     NoRData
+using Mooncake.TestResources: TypeUnstableMutableStruct2
 
 const CRC = ChainRulesCore
 
@@ -94,6 +95,17 @@ end
 @from_chainrules(
     DefaultCtx, Tuple{typeof(test_scale),Base.IEEEFloat,Vector{<:Base.IEEEFloat}}, false
 )
+
+# Only the innermost container repeats `y`, so each outer one must be split to reach it.
+function test_alias(x; scale=2)
+    y = scale .* x
+    return TypeUnstableMutableStruct2(Some(([y, y], 1)), 1)
+end
+function CRC.rrule(::typeof(test_alias), x; scale=2)
+    pb(d) = CRC.NoTangent(), scale .* sum(d.a.value[1])
+    return test_alias(x; scale), pb
+end
+@from_rrule DefaultCtx Tuple{typeof(test_alias),Vector{Float64}} true
 
 # Test case with non-differentiable type as output.
 
@@ -359,6 +371,10 @@ end
                 sr(1), fargs...; perf_flag=:stability, is_primitive=true, mode=ReverseMode
             )
         end
+        # One array at several output positions, with and without keyword arguments.
+        f, x = ToolsForRulesResources.test_alias, randn(3)
+        test_rule(sr(1), f, x; is_primitive=true, mode=ReverseMode)
+        test_rule(sr(1), Core.kwcall, (scale=3,), f, x; is_primitive=true, mode=ReverseMode)
         @testset "NoTangent array result has zero partials" begin
             # Finite differences cannot see small garbage, so check the partials exactly.
             g, x = ToolsForRulesResources.test_nondiff_float_array, collect(1.0:64.0)
