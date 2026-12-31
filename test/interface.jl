@@ -1186,18 +1186,23 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 @test Mooncake.value_and_jacobian!!(cache_jac, f_jac, x_jac2) ==
                     (f_jac(x_jac2), expected_jac2)
 
-                # The cache owns the buffers; forward mode takes a partial second chunk.
+                # The cache owns the buffers; forward mode takes a partial second chunk, for
+                # which the partials that the first left in `b` must be zero.
                 xs = collect(1.0:11.0)
-                for friendly_tangents in (false, true)
+                add_last(b) = x -> (x .+= b; copyto!(b, x); x)
+                forward = prepare_cache === Mooncake.prepare_derivative_cache
+                for friendly_tangents in (false, true),
+                    f in (forward ? (identity, add_last(zeros(11))) : (identity,))
+
                     config = Mooncake.Config(; friendly_tangents)
-                    cache_id = prepare_cache(identity, xs; config)
-                    v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, identity, xs)
+                    cache_id = prepare_cache(f, xs; config)
+                    v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, f, xs)
                     @test (v, J) == (xs, I)
                     @test TestUtils.count_allocs(
-                        Mooncake.value_and_jacobian!!, cache_id, identity, xs
+                        Mooncake.value_and_jacobian!!, cache_id, f, xs
                     ) == 0
                     @test_throws Mooncake.PreparedCacheError Mooncake.value_and_jacobian!!(
-                        cache_id, identity, v
+                        cache_id, f, v
                     )
                 end
             end

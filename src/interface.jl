@@ -860,8 +860,8 @@ struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,S<:Tuple,CR,GS}
     input_specs::S
     # `rule` built at width `gradient_chunk_size`.
     chunk_rule::CR
-    # `(f slot, argument slots, gradient buffers, Jacobian)` for a sweep over float
-    # `Vector`s, else `nothing`.
+    # `(Ref to f slot, argument slots, gradient buffers, Jacobian)` for a sweep over float
+    # `Vector`s, else `nothing`. The first Jacobian of a differentiable `f` sets its slot.
     gradient_seed::GS
 end
 
@@ -1150,13 +1150,14 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     end
     gradient_seed =
         if gradient_chunk_size > 0 &&
-            tangent_type(typeof(f)) === NoTangent &&
+            (N == 1 || tangent_type(typeof(f)) === NoTangent) &&
             x isa (Tuple{Vector{T},Vararg{Vector{T}}} where {T<:IEEEFloat}) &&
             isconcretetype(eltype(x[1]))
             W = Val(gradient_chunk_size)
             arg_seeds = map(xi -> zero_lifted(W, similar(xi)), x)
             J = Ref(Matrix{eltype(x[1])}(undef, 0, 0))
-            (zero_lifted(W, f), arg_seeds, map(similar, x), J)
+            f_seed = Ref{Union{Nothing,lifted_type(W, typeof(f))}}(nothing)
+            (f_seed, arg_seeds, map(similar, x), J)
         else
             nothing
         end
@@ -1314,10 +1315,9 @@ end
     return y, tangent_to_friendly!!(cache.friendly_gradients, (f, x), native_gradients)
 end
 
-# Slot for `x` on the partials of `s`, or on fresh ones if those do not mirror the whole
-# `Memory` of `x`: it may have spare capacity, or a rule may have resized the partials.
-@inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
-    block = getfield(tangent(s), :partials_block)
+# Whether `block`, with `W` entries per element, mirrors the whole `Memory` of `x`: `x` may
+# have spare capacity, or a rule may have resized `block`.
+@inline function _fits(block, x::Array, W::Int)
     store = Nfwd._block_storage(block)
     fits = length(block) == W * length(x)
     @static if VERSION >= v"1.11-rc4"
@@ -1328,8 +1328,32 @@ end
         # Julia 1.10 cannot resize partials that an earlier call reshaped.
         fits &= _structural_key(store) === store
     end
-    fits || return zero_lifted(Val(W), x)::typeof(s)
+    return fits
+end
+
+# Slot for `x` on the partials of `s`, or on fresh ones if those do not fit.
+@inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
+    block = getfield(tangent(s), :partials_block)
+    _fits(block, x, W) || return zero_lifted(Val(W), x)::typeof(s)
     return typeof(s)(x, typeof(tangent(s))(x, block))
+end
+
+# The zeroed partials of `f` in `slot`. `nothing` if `(f, x)` needs a new lift: the slot is of
+# another `f`, or holds mutable values, or an array that was resized or shares storage with `x`.
+@inline function _rezeroed(slot::Ref, f::F, x) where {F}
+    tangent_type(F) === NoTangent && return NoDual()
+    s = slot[]
+    reusable = !isnothing(s) && primal(s) === f && _rezero!(tangent(s), x)
+    return reusable ? tangent(s) : nothing
+end
+@inline _rezero!(v, _) = isbits(v)
+@inline _rezero!(v::ImmutableDual, x) = _rezero!(v.fields, x)
+@inline _rezero!(v::Union{Tuple,NamedTuple}, x) = all(map(vi -> _rezero!(vi, x), values(v)))
+@inline function _rezero!(v::NDualArray{<:Any,W,<:Any,<:Array}, x) where {W}
+    block = getfield(v, :partials_block)
+    _fits(block, v.primal, W) && _storage_id(v.primal) !== _storage_id(x) || return false
+    fill!(block, zero(eltype(block)))
+    return true
 end
 
 # Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
@@ -1339,11 +1363,12 @@ function value_and_gradient!!(
 ) where {F,T<:IEEEFloat,M}
     xs = (x1, x_rest...)
     seed = getfield(cache, :gradient_seed)
-    seed isa Tuple || return invoke(
+    seed isa Tuple && tangent_type(F) === NoTangent || return invoke(
         value_and_gradient!!, Tuple{ForwardCache,Any,Vararg{Any}}, cache, f, xs...
     )
-    f_seed, arg_seeds, grad_bufs = seed
-    f_slot = typeof(f_seed)(f, tangent(f_seed))
+    _, arg_seeds, grad_bufs = seed
+    W = _lifted_width(first(arg_seeds))
+    f_slot = Lifted{F,W}(f, NoDual())
     _check_fits_cache(cache, (f, xs...))
     _refuse_cache_buffers((f, xs...), cache)
     shared = _may_share_storage(xs)
@@ -1353,7 +1378,6 @@ function value_and_gradient!!(
     dims = ntuple(i -> firsts[i] == i ? length(xs[i]) : 0, Val(M + 1))
     saved = map(s -> tangent(s).primal, arg_seeds)
     foreach(copyto!, saved, xs)
-    W = _lifted_width(f_seed)
     total_dim = sum(dims)
     local y
     try
@@ -1784,16 +1808,21 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     _refuse_cache_buffers((f, x), cache)
     # The seed's type carries the width, which keeps the sweep type stable.
     seed = getfield(cache, :gradient_seed)
-    W = seed isa Tuple ? _lifted_width(first(seed)) : getfield(cache, :gradient_chunk_size)
     x_seed = seed isa Tuple ? only(seed[2]) : nothing
+    W = isnothing(x_seed) ? getfield(cache, :gradient_chunk_size) : _lifted_width(x_seed)
     x0 = isnothing(x_seed) ? copy(x) : copyto!(primal(x_seed), x)
     local y, J
     for start_col in 1:W:total_dof
-        if seed isa Tuple
-            vf, x_seed = tangent(first(seed)), _reseat(x_seed, x)
+        vf = seed isa Tuple ? _rezeroed(first(seed), f, x) : nothing
+        if !isnothing(vf)
+            x_seed = _reseat(x_seed, x)
         else
             # One lift over `(f, x)` lets x's directions reach aliased captures in `f`.
             vf, vx = tangent(zero_lifted(Val(W), (f, x)))
+            # Partials of a `reshape` share storage, which the arrays may later cease to do.
+            seed isa Tuple &&
+                !_has_aliased_arrays(f) &&
+                (first(seed)[] = Lifted{F,W}(f, vf))
             x_seed = Lifted{typeof(x),W}(x, vx)
         end
         cols = ntuple(lane -> start_col + lane - 1, Val(W))
