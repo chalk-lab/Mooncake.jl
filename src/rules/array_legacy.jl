@@ -121,6 +121,9 @@ end
     )
 end
 
+# Forward over reverse cannot trace the header reads.
+@zero_derivative MinimalCtx Tuple{typeof(_check_resizable),Vector,Vector,Vararg}
+
 # The storage that moves with a vector's elements, and its entries per element: a numeric
 # vector's partials block is element-major, so `d` elements span `N * d` of its entries.
 @inline _flat_storage(v::Array) = (v, 1)
