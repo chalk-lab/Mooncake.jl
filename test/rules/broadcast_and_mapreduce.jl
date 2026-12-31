@@ -28,6 +28,8 @@ using Base: broadcasted, materialize
         (tanh, (20.0,), 4exp(-40.0)),
         (abs2, (0.0,), 0.0),
         (^, (1e200, 2), 2e200),
+        (^, (2.0, typemin(Int)), typemin(Int) * (2.0^typemin(Int) / 2)),
+        (^, (2.0, typemin(Int) + 1), 0.0),
     ]
         bc = broadcasted(+, broadcasted(f, [x, x], n...), [1.0, 1.0])
         cbc = zero_fcodual(bc)
@@ -48,6 +50,12 @@ using Base: broadcasted, materialize
         @test vec(getfield(tangent(out), :partials_block)) ≈ [dx, 0.0]
     end
 
+    @testset "values are Base's: $f, $T" for f in (exp, sin, tanh), T in (Float32, Float64)
+        x = randn(StableRNG(1), T, 10^4) .* 10
+        y, _ = rrule!!(zero_fcodual(materialize), zero_fcodual(broadcasted(f, x)))
+        @test primal(y) == map(f, x)
+    end
+
     @testset "infinite derivative of a constant real part" begin
         g = x -> sum(real.(sqrt.(x) .* 1.0im))
         cache = Mooncake.prepare_gradient_cache(g, [0.0])
@@ -60,5 +68,11 @@ using Base: broadcasted, materialize
         cache = Mooncake.prepare_hessian_cache(f, x)
         d2(x) = (2 + 4x + x^2) * exp(x) - 2tanh(x) * (1 - tanh(x)^2)
         @test Mooncake.value_gradient_and_hessian!!(cache, f, x)[3] ≈ [d2(0.0) 0; 0 d2(0.5)]
+    end
+
+    @testset "Hessian where `exp` overflows" begin
+        f = x -> sum(tanh.(x))
+        cache = Mooncake.prepare_hessian_cache(f, [400.0])
+        @test Mooncake.value_gradient_and_hessian!!(cache, f, [400.0])[3] == [0.0;;]
     end
 end

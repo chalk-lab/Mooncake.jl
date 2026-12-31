@@ -58,10 +58,13 @@ end
     P = typeof(y)
     return y, (Nfwd._nfwd_pow_grad_x(P(x), P(p), y), Nfwd._nfwd_pow_grad_p(P(x), P(p), y))
 end
-# `n * y / x` would lose the coefficient where `y` overflows or underflows.
-@inline function scalarrule_internal(f::typeof(^), x::Real, n::Integer)
+@inline function scalarrule_internal(f::typeof(^), x::IEEEFloat, n::Integer)
     y = f(x, n)
-    return y, (n * (iszero(n) ? zero(y) : f(x, n - 1)), nothing)
+    iszero(n) && return y, (zero(y), nothing)
+    # Dividing saves a second power where `y` is accurate. It also serves the two lowest
+    # `n`, whose `n - 1` wraps or, on Julia 1.10, is no valid exponent.
+    divide = floatmin(y) <= abs(y) <= floatmax(y) || n < 0 < n - 2
+    return y, (n * (divide ? y / x : f(x, n - 1)), nothing)
 end
 @inline function scalarrule_internal(
     f::typeof(Base.literal_pow), ::typeof(^), x::Number, ::Val{n}
@@ -73,12 +76,31 @@ end
     y = @inline exp(x)
     return y, (y,)
 end
-@inline scalarrule_internal(::typeof(sin), x::Number) = sin(x), (cos(x),)
+# Without the inlining here, `sincos` can differ from `sin` in the last bit.
+@inline function scalarrule_internal(::typeof(sin), x::Number)
+    s, c = @inline sincos(x)
+    return s, (c,)
+end
 @inline scalarrule_internal(f::typeof(sqrt), x::Number) = (y=f(x); (y, (inv(2y),)))
 @inline function scalarrule_internal(::typeof(tanh), x::Real)
     # Not `1 - y^2`, which vanishes once `tanh` rounds to one, before `sech(x)^2` does.
     u = @inline exp(-2 * abs(x))
     return tanh(x), (4u / (one(u) + u)^2,)
+end
+# Base's `tanh`, sharing its exponential with the coefficient; `t` is `1 - abs(tanh(x))`.
+@static if all(n -> isdefined(Base.Math, n), (:TANH_LARGE_X, :TANH_SMALL_X, :tanh_kernel))
+    @inline function scalarrule_internal(
+        ::typeof(tanh), x::T
+    ) where {T<:Union{Float32,Float64}}
+        a = abs(2x)
+        k = @inline exp(a)
+        t = 2 / (k + 1)
+        y = copysign(ifelse(a >= Base.Math.TANH_LARGE_X(T), one(T), 1 - t), x)
+        small = a <= Base.Math.TANH_SMALL_X(T)
+        # The coefficient is zero for an infinite `k`, but its derivative would be `NaN`.
+        c = ifelse(isinf(k), zero(T), t * (2 - t))
+        return ifelse(small, x * Base.Math.tanh_kernel(x * x), y), (c,)
+    end
 end
 
 # Coefficients have at least the result's precision, also where they are products. Integers
@@ -292,7 +314,7 @@ function rrule!!(
     dy = zero(y)
     function broadcast_pb!!(::NoRData)
         r = zero_rdata_from_type(P)
-        @inbounds for I in eachindex(bc)
+        @inbounds @simd for I in eachindex(bc)
             cs = coefs === nothing ? last(_bcast_eval(bc, I)) : coefs[I]
             r = _bcast_vjp(bc, dx, r, cs, dy[I], I)
         end
