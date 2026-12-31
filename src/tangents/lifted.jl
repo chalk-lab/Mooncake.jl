@@ -552,7 +552,6 @@ end
 @inline _same_window(v, x) = size(v) == size(x) && _storage_offset(v) == _storage_offset(x)
 # Return the storage key and its cache entry (or `nothing`).
 @inline function _extent_key(x, key, cache)
-    cache isa NoCache && return key, nothing
     return haskey(cache, key) ? (key, cache[key]) : (key, nothing)
 end
 @static if VERSION >= v"1.11-rc4"
@@ -771,48 +770,41 @@ end
     end
 end
 
-# Element-wise array seeds skip undefined slots; numeric elements use NDualArray above.
-# Keep dual_type in the caller's world so extension overloads remain visible.
-for factory in (:zero_dual, :uninit_dual, :randn_dual)
+# Numeric elements use the seeds above. Other values take the cached walk below.
+for (factory, seed) in (
+    (:zero_dual, :zero_tangent),
+    (:uninit_dual, :uninit_tangent),
+    (:randn_dual, :randn_tangent),
+)
     storage_factory = Symbol(:_, factory)
+    internal = Symbol(storage_factory, :_internal)
     rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_dual ? (:rng,) : ()
+    @eval @inline $factory(w::Val, $(rng_args...), x) = $storage_factory(
+        StructuralStorage(), w, $(rng_vals...), x
+    )
+    # `P` forces specialisation on a function `x`.
+    @eval @inline function $storage_factory(
+        ::StructuralStorage, w::Val{N}, $(rng_args...), x::P
+    ) where {N,P}
+        V = dual_type(w, P)
+        V === NTuple{N,tangent_type(P)} &&
+            fieldcount(P) == 0 &&
+            return ntuple(_ -> $seed($(rng_vals...), x), Val(N))
+        # Match the primal's layout: an extension's V can itself be a container.
+        structural = if P <: Union{_SEEDED_CONTAINERS...} && !(P <: Base.RefValue)
+            V <: Base.typename(P).wrapper
+        else
+            V <: (ismutabletype(P) ? MutableDual : ImmutableDual)
+        end
+        structural && return $internal(StructuralStorage(), w, $(rng_vals...), x, NoCache())
+        # A V of the type's own is built by its cached method; an isbits one shares nothing.
+        cached = !(isbitstype(V) || P <: Union{Tuple,NamedTuple})
+        return $internal(w, $(rng_vals...), x, cached ? IdDict{Any,Any}() : NoCache())
+    end
     for C in _SEEDED_CONTAINERS
         @eval @inline function $factory(w::Val, $(rng_args...), x::$C{T}) where {T}
             return $storage_factory(_storage_kind(T), w, $(rng_vals...), x)
-        end
-    end
-    @eval @inline function $storage_factory(
-        ::StructuralStorage, w::Val, $(rng_args...), x::_BuiltinArrays
-    )
-        v = _structural_dual_shell(x, dual_type(w, eltype(x)))
-        @inbounds for i in eachindex(x)
-            isassigned(x, i) && (v[i] = $factory(w, $(rng_vals...), x[i]))
-        end
-        return v
-    end
-    # `dual_type` collapses a non-differentiable tuple, the empty one included, to `NoDual`.
-    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::Tuple) where {N}
-        dual_type(w, typeof(x)) === NoDual && return NoDual()
-        return map(xi -> $factory(w, $(rng_vals...), xi), x)
-    end
-
-    # map preserves NamedTuple names.
-    # All-non-differentiable NamedTuples seed to whole `NoDual`, matching their
-    # `dual_type`; otherwise build element-wise.
-    @eval @inline function $factory(w::Val{N}, $(rng_args...), x::NamedTuple) where {N}
-        tangent_type(typeof(x)) === NoTangent && return NoDual()
-        return map(xi -> $factory(w, $(rng_vals...), xi), x)
-    end
-
-    @static if VERSION >= v"1.11-rc4"
-        # A `MemoryRef` cannot be built field by field, so take a ref into its `Memory`'s V.
-        @eval @inline function $storage_factory(
-            ::StructuralStorage, w::Val, $(rng_args...), x::MemoryRef
-        )
-            return _memoryref_at(
-                $factory(w, $(rng_vals...), x.mem), Core.memoryrefoffset(x)
-            )
         end
     end
 
@@ -826,12 +818,6 @@ for factory in (:zero_dual, :uninit_dual, :randn_dual)
     end
 end
 
-# Structural seeds wrap per-field Vs according to mutability. Sub-function calls stay
-# in the returned expression, with deferred errors for unsupported P.
-
-# One fresh tangent per lane. Generated functions cannot contain the closure.
-@inline _lane_tangents(f::F, ::Val{N}, xs...) where {F,N} = ntuple(_ -> f(xs...), Val(N))
-
 # A possibly-uninit field's seed is a `PossiblyUninitTangent` guarded by `isdefined`.
 function _seed_field_expr(N, P, i, callexpr)
     always_initialised(P)[i] && return callexpr
@@ -844,60 +830,6 @@ function _seed_field_expr(N, P, i, callexpr)
             PossiblyUninitTangent{$Vt}()
         end
     )
-end
-
-# Coerce into the declared backing NamedTuple, so `typeof(seed) === dual_type(Val(N), P)`.
-for (f, internal, seed) in (
-    (:zero_dual, :_zero_dual_internal, :zero_tangent),
-    (:uninit_dual, :_uninit_dual_internal, :uninit_tangent),
-    (:randn_dual, :_randn_dual_internal, :randn_tangent),
-)
-    rng_args = f === :randn_dual ? (:(rng::AbstractRNG),) : ()
-    rng_vals = f === :randn_dual ? (:rng,) : ()
-    storage_factory = Symbol(:_, f)
-    @eval @inline $f(w::Val, $(rng_args...), x) = $storage_factory(
-        StructuralStorage(), w, $(rng_vals...), x
-    )
-    @eval @generated function $storage_factory(
-        ::StructuralStorage, ::Val{N}, $(rng_args...), x::P
-    ) where {N,P}
-        isconcretetype(P) || return :(error($("$($f): P=$P is not concrete")))
-        # A V of the type's own is built by its cached method; an isbits one shares nothing.
-        # Emit the name: since Julia 1.12, a generator cannot read a binding defined after it.
-        custom = :($($(QuoteNode(internal)))(
-            Val($N),
-            $($(QuoteNode(rng_vals))...),
-            x,
-            isbitstype(V) ? NoCache() : IdDict{Any,Any}(),
-        ))
-        # NoDual has no backing to seed. Resolve dual_type at the call world.
-        if fieldcount(P) == 0
-            return quote
-                V = dual_type(Val($N), typeof(x))
-                V === NoDual && return NoDual()
-                V === NTuple{$N,tangent_type(typeof(x))} || return $custom
-                _lane_tangents(
-                    $($(QuoteNode(seed))), Val($N), $($(QuoteNode(rng_vals))...), x
-                )
-            end
-        end
-        seeds = map(1:fieldcount(P)) do i
-            nm = QuoteNode(fieldnames(P)[i])
-            return _seed_field_expr(
-                N,
-                P,
-                i,
-                :($($f)(Val($N), $($(QuoteNode(rng_vals))...), getfield(x, $nm))),
-            )
-        end
-        wrapper = ismutabletype(P) ? :MutableDual : :ImmutableDual
-        return quote
-            V = dual_type(Val($N), typeof(x))
-            V === NoDual && return NoDual()
-            V <: $wrapper || return $custom
-            $wrapper(fieldtype(V, 1)(($(seeds...),)))
-        end
-    end
 end
 
 # ── Cached seed factories ─────────────────────────────────────────────────────
@@ -976,6 +908,8 @@ for (factory, internal) in (
 )
     rng_args = factory === :randn_dual ? (:(rng::AbstractRNG),) : ()
     rng_vals = factory === :randn_dual ? (:rng,) : ()
+    # Without a cache, seed parts by the public factory: a type's own V needs a fresh cache.
+    part = :(d === NoCache ? ($(QuoteNode(factory)), ()) : ($(QuoteNode(internal)), (:d,)))
     for C in _SEEDED_CONTAINERS
         visit = if factory === :zero_dual && C <: _BuiltinArrays
             :(_visit_storage(x, d))
@@ -999,18 +933,23 @@ for (factory, internal) in (
             # go in the returned expression, not the body.
             fieldcount(P) == 0 && return quote
                 V = dual_type(Val(N), P)
-                V === NoDual || V === NTuple{N,tangent_type(P)} || error($msg)
+                V === NoDual && return NoDual()
+                V === NTuple{N,tangent_type(P)} || error($msg)
                 $$(QuoteNode(factory))(w, $($(QuoteNode(rng_vals))...), x)
             end
+            f, cache = $part
             seeds = map(1:fieldcount(P)) do i
                 nm = QuoteNode(fieldnames(P)[i])
+                F = fieldtype(P, i)
+                # An abstract field dispatches at run time. Inferring that call here would
+                # form a cycle, whose methods Julia does not cache for the caller.
+                opaque = d === NoCache && isabstracttype(F) && !(F <: NoDualPrimal)
+                g = opaque ? :(Base.inferencebarrier($f)) : f
                 _seed_field_expr(
                     N,
                     P,
                     i,
-                    :($$(QuoteNode(internal))(
-                        w, $($(QuoteNode(rng_vals))...), getfield(x, $nm), d
-                    )),
+                    :($g(w, $($(QuoteNode(rng_vals))...), getfield(x, $nm), $(cache...))),
                 )
             end
             if ismutabletype(P)
@@ -1019,6 +958,7 @@ for (factory, internal) in (
                     V === NoDual && return NoDual()
                     V <: MutableDual || error($msg)
                     backing = fieldtype(V, 1)
+                    d isa NoCache && return MutableDual(backing(($(seeds...),)))
                     haskey(d, x) && return d[x]::MutableDual{backing}
                     shell = MutableDual{backing}()
                     d[x] = shell
@@ -1066,14 +1006,17 @@ for (factory, internal) in (
             d[x] = v
             return v
         end
-        function $internal(w::Val{N}, $(rng_args...), x::Tuple, d::MaybeCache) where {N}
-            dual_type(w, typeof(x)) === NoDual && return NoDual()
+        function $internal(w::Val, $(rng_args...), x::Tuple, d::MaybeCache)
+            tangent_type(typeof(x)) === NoTangent && return NoDual()
+            d isa NoCache && return map(xi -> $factory(w, $(rng_vals...), xi), x)
             return map(xi -> $internal(w, $(rng_vals...), xi, d), x)
         end
+        # Not merged with the `Tuple` method: Julia 1.10 widens a method that calls itself.
         function $internal(
-            w::Val{N}, $(rng_args...), x::NamedTuple{names}, d::MaybeCache
-        ) where {N,names}
+            w::Val, $(rng_args...), x::NamedTuple{names}, d::MaybeCache
+        ) where {names}
             tangent_type(typeof(x)) === NoTangent && return NoDual()
+            d isa NoCache && return map(xi -> $factory(w, $(rng_vals...), xi), x)
             return NamedTuple{names}(
                 map(xi -> $internal(w, $(rng_vals...), xi, d), values(x))
             )
@@ -1085,16 +1028,16 @@ for (factory, internal) in (
             return $factory(w, $(rng_vals...), x)
         end
     end
-    # Register before filling: nested containers may alias or cycle. Thread the same
-    # cache through children, unlike the deliberately cache-free factories, `Memory`
-    # included: a `Dict`'s `vals` can hold one array in two elements.
+    # Register before filling: nested containers may alias or cycle. Thread the same cache
+    # through children, `Memory` included: a `Dict`'s `vals` can hold one array twice.
     @eval @inline function $internal(
         ::StructuralStorage, w::Val{N}, $(rng_args...), x::_BuiltinArrays, d::MaybeCache
     ) where {N}
         V = dual_type(Val(N), typeof(x))
-        key = _structural_key(x)
-        key, first = _extent_key(x, key, d)
-        if first !== nothing
+        key, first = d isa NoCache ? (x, nothing) : _extent_key(x, _structural_key(x), d)
+        if d isa NoCache
+            shell = _structural_dual_shell(x, eltype(V))::V
+        elseif first !== nothing
             # A seed has no primal field, so register each header explicitly. Distinct
             # headers over one window get distinct V wrappers over the shared partials.
             hkey = _header_key(x, key)
@@ -1108,13 +1051,18 @@ for (factory, internal) in (
             hkey === key || (d[hkey] = shell)
         end
         @inbounds for i in eachindex(x)
-            isassigned(x, i) && (shell[i] = $internal(w, $(rng_vals...), x[i], d))
+            isassigned(x, i) || continue
+            shell[i] = if d isa NoCache
+                $factory(w, $(rng_vals...), x[i])
+            else
+                $internal(w, $(rng_vals...), x[i], d)
+            end
         end
         return shell
     end
     @static if VERSION >= v"1.11-rc4"
         # With a cache, MemoryRef must share the backing Memory's partials. Leaf elements
-        # window its block; aggregates reference its element-wise shell. NoCache owns a block.
+        # window its block, or own one without a cache; aggregates reference its shell.
         @eval function $internal(
             ::NumericStorage, w::Val{N}, $(rng_args...), x::MemoryRef{E}, d::MaybeCache
         ) where {N,E<:FloatOrComplex}
@@ -1135,11 +1083,9 @@ for (factory, internal) in (
             ::StructuralStorage, w::Val{N}, $(rng_args...), x::MemoryRef, d::MaybeCache
         ) where {N}
             haskey(d, x) && return d[x]::dual_type(Val(N), typeof(x))
-            v = if d isa NoCache
-                $factory(w, $(rng_vals...), x)
-            else
-                _memoryref_at($internal(w, $(rng_vals...), x.mem, d), Core.memoryrefoffset(x))
-            end
+            v = _memoryref_at(
+                $internal(w, $(rng_vals...), x.mem, d), Core.memoryrefoffset(x)
+            )
             d[x] = v
             return v
         end
