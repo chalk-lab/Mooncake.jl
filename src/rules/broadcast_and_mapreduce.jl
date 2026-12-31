@@ -334,12 +334,63 @@ end
         $(Expr(:meta, :inline))
         dxs, rs = _bcast_args(bc, dx), _bcast_args(bc, r)
         args = ($(args...),)
+        r isa Tuple && return args
         return r isa NoRData ? r : RData(merge(r.data, (; args)))
     end
+end
+
+# An array expanded along the first dimension would take each column's cotangents at one
+# address, which does not vectorise. There, `r` holds a total for every array instead.
+_bcast_expanded(x) = false
+_bcast_expanded(x::_BcastArray) = isempty(x.keeps) || !first(x.keeps)
+_bcast_expanded(bc::Broadcasted) = any(map(_bcast_expanded, bc.args))
+@inline function _bcast_vjp(x::_BcastArray, dx, r::FloatOrComplex, cs, dy, I)
+    expanded = _bcast_expanded(x)
+    expanded || _bcast_vjp(x, dx, NoRData(), cs, dy, I)
+    return r + ifelse(expanded, _bcast_project(typeof(r), dy), zero(r))
+end
+_bcast_totals(x, r) = r
+_bcast_totals(x::_BcastArray, r) = zero(eltype(x.x))
+@inline _bcast_totals(bc::Broadcasted, r) = map(_bcast_totals, bc.args, _bcast_args(bc, r))
+# Add the totals to the arrays' `dx`, and return the rdata with the scalars' totals.
+_bcast_store!(x, dx, r, total, I) = total
+function _bcast_store!(x::_BcastArray, dx, r, total, I)
+    _bcast_expanded(x) && _bcast_vjp(x, dx, r, nothing, total, I)
+    return r
+end
+@generated function _bcast_store!(
+    bc::Broadcasted{<:Any,<:Any,<:Any,A}, dx, r, totals, I
+) where {A<:Tuple}
+    args = map(1:fieldcount(A)) do i
+        return :(_bcast_store!(bc.args[$i], dxs[$i], rs[$i], totals[$i], I))
+    end
+    return quote
+        dxs, rs = _bcast_args(bc, dx), _bcast_args(bc, r)
+        args = ($(args...),)
+        return r isa NoRData ? r : RData(merge(r.data, (; args)))
+    end
+end
+
+# Add the cotangents `dy` at the indices `inds`.
+@inline function _bcast_vjps(bc, dx, r, coefs, dy, inds)
+    @inbounds @simd for I in inds
+        cs = coefs === nothing ? last(_bcast_eval(bc, I)) : coefs[I]
+        r = _bcast_vjp(bc, dx, r, cs, dy[I], I)
+    end
+    return r
+end
+@noinline function _bcast_vjps_by_column(bc, dx, r, coefs, dy)
+    for J in CartesianIndices(Base.tail(axes(bc)))
+        inds = CartesianIndices((axes(bc)[1], map(j -> j:j, Tuple(J))...))
+        totals = _bcast_vjps(bc, dx, _bcast_totals(bc, r), coefs, dy, inds)
+        r = _bcast_store!(bc, dx, r, totals, first(inds))
+    end
+    return r
 end
 @inline _bcast_project(::Type{T}, d) where {T} = convert(T, T <: Real ? real(d) : d)
 
 @inline _bcast_args(bc, v::Union{ImmutableDual,FData,RData}) = _bcast_fields(v).args
+@inline _bcast_args(bc, rs::Tuple) = rs
 @inline _bcast_args(bc, v) = map(_ -> v, bc.args)
 
 # ── Rules ─────────────────────────────────────────────────────────────────────
@@ -399,11 +450,10 @@ function rrule!!(
     dy = zero(y)
     function broadcast_pb!!(::NoRData)
         r = zero_rdata_from_type(P)
-        @inbounds @simd for I in eachindex(bc)
-            cs = coefs === nothing ? last(_bcast_eval(bc, I)) : coefs[I]
-            r = _bcast_vjp(bc, dx, r, cs, dy[I], I)
+        if size(dy, 1) > 16 && _bcast_expanded(bc)
+            return NoRData(), _bcast_vjps_by_column(bc, dx, r, coefs, dy)
         end
-        return NoRData(), r
+        return NoRData(), _bcast_vjps(bc, dx, r, coefs, dy, eachindex(bc))
     end
     return CoDual(y, dy), broadcast_pb!!
 end
@@ -438,6 +488,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         # One array twice, singleton expansion, explicit axes and no elements.
         b(*, x, x),
         b(+, b(*, rand(rng, 2, 1, 3), rand(rng, 1, 2)), 0.4),
+        # Columns long enough for the pullback to sum each one before storing it.
+        b(*, b(+, b(*, rand(rng, 17, 2), rand(rng, 1, 2)), [0.7]), b(+, fill(0.3), 0.4)),
         b(+, expanded(tanh, [0.2], 3), x),
         b(*, zeros(0), [1.0], 2.0),
     ]
