@@ -898,7 +898,7 @@ function Base.showerror(io::IO, err::PreparedCacheError)
     _print_boxed_error(io, split("PreparedCacheError:\n$(err.msg)", '\n'))
 end
 
-function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
+function _throw_prepared_cache_error(kind::Symbol, i=0, expected=nothing, got=nothing)
     label = i == 1 ? "`f`" : "`x$(i - 1)`"
     msg = if kind === :arity
         "Cached autodiff call expected $(expected) total arguments `(f, x...)`, got $(got).\n" *
@@ -916,6 +916,9 @@ function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
         "defined fields and shared storage must be as at preparation, and the input must " *
         "not be storage the cache owns, such as a returned gradient. Prepare a new cache " *
         "for these inputs, or pass a copy."
+    elseif kind === :owned
+        "An input is an array that the cache owns, such as a returned gradient, and would " *
+        "be overwritten. Pass a copy."
     elseif kind === :pointer
         "$label is a `$got`. Prepared caches do not accept pointer arguments: a pointer " *
         "has no storage for its derivative. Pass the array it points into instead."
@@ -966,7 +969,8 @@ end
         ts = getfield(cache, :tangents)
         dests = something(getfield(cache, :dests), ())
         friendly = map(d -> d isa FriendlyTangentCache ? d.buffer : nothing, dests)
-        _refuse_cache_buffers(fx, (getfield(cache, :y_cache), ts..., friendly...))
+        _is_owned_by(fx, (getfield(cache, :y_cache), ts..., friendly...)) &&
+            _throw_prepared_cache_error(:owned)
     else
         # Only friendly directions are written into cached tangents.
         ts = getfield(cache, :input_tangents)
@@ -1068,14 +1072,14 @@ function _is_reusable_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
     return true
 end
 
-# A cache buffer passed back as an argument would be overwritten while `f` reads it. Only
-# top-level arguments are checked: a nested friendly buffer passed back is overwritten.
-function _refuse_cache_buffers(fx::Tuple, buffers::Tuple)
+# Whether a differentiable input shares memory with an array that the cache overwrites, so
+# would change while `f` reads it. An owned array inside a struct is not found.
+function _is_owned_by(xs::Tuple, buffers::Tuple)
     # `map` first: on Julia 1.10, `any` over a tuple of mixed types dispatches at run time.
-    owned(x) = any(map(o -> ismutable(x) && x === o || Base.mightalias(x, o), buffers))
-    i = findfirst(map(owned, fx))
-    isnothing(i) || _throw_prepared_cache_error(:structure, i, nothing, nothing)
-    return nothing
+    owned(x) =
+        tangent_type(typeof(x)) !== NoTangent &&
+        any(map(o -> ismutable(x) && x === o || Base.mightalias(x, o), buffers))
+    return any(map(owned, xs))
 end
 
 """
@@ -1215,12 +1219,12 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
 end
 
 # Results a forward cache returns, and the copies its `Vector` sweeps restore `x` from.
-function _refuse_cache_buffers(fx::Tuple, cache::ForwardCache)
+function _is_owned_by(xs::Tuple, cache::ForwardCache)
     seed = getfield(cache, :gradient_seed)
     seeded = isnothing(seed) ? () : (seed[3]..., last(seed)[], map(primal, seed[2])...)
     dests = getfield(cache, :friendly_gradients)
     friendly = isnothing(dests) ? () : dests.buffer
-    return _refuse_cache_buffers(fx, (friendly..., seeded...))
+    return _is_owned_by(xs, (friendly..., seeded...))
 end
 
 """
@@ -1239,7 +1243,7 @@ directional derivatives via [`value_and_derivative!!`](@ref) or full gradients.
 function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where {F,N}
     input_primals = (f, x...)
     _check_fits_cache(cache, input_primals)
-    _refuse_cache_buffers(input_primals, cache)
+    _is_owned_by(input_primals, cache) && _throw_prepared_cache_error(:owned)
     # Fresh per call: storage shared as the inputs share it now, sized as they are now.
     native_gradients = Base.front(zero_tangent((input_primals..., 0.0)))
     _has_aliased_arrays(f, x) && _throw_aliased_arrays()
@@ -1391,7 +1395,7 @@ function value_and_gradient!!(
     W = _lifted_width(first(arg_seeds))
     f_slot = Lifted{F,W}(f, NoDual())
     _check_fits_cache(cache, (f, xs...))
-    _refuse_cache_buffers((f, xs...), cache)
+    _is_owned_by((f, xs...), cache) && _throw_prepared_cache_error(:owned)
     shared = _is_possibly_aliased(xs)
     shared && _has_aliased_arrays(xs) && _throw_aliased_arrays()
     # A repeated argument shares the slot, dimensions and gradient of its first position.
@@ -1827,7 +1831,7 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
-    _refuse_cache_buffers((f, x), cache)
+    _is_owned_by((f, x), cache) && _throw_prepared_cache_error(:owned)
     # The seed's type carries the width, which keeps the sweep type stable.
     seed = getfield(cache, :gradient_seed)
     x_seed = seed isa Tuple ? only(seed[2]) : nothing
@@ -1898,7 +1902,7 @@ end
         buffers[] = (Vector{Ty}(undef, m), Matrix{Ty}(undef, m, total_dof))
     end
     ȳ, J = buffers[]
-    _refuse_cache_buffers((f, x), (J,))
+    _is_owned_by((f, x), (J,)) && _throw_prepared_cache_error(:owned)
     fill!(ȳ, zero(Ty))
     local y
     # An empty output still runs `f` once.
@@ -2002,7 +2006,8 @@ H
     H_blocks = buf.H_blocks
     grads = buf.grads
     v = buf.vs
-    _refuse_cache_buffers((f, all_xs...), (grads..., Iterators.flatten(H_blocks)...))
+    _is_owned_by((f, all_xs...), (grads..., Iterators.flatten(H_blocks)...)) &&
+        _throw_prepared_cache_error(:owned)
     # Buffer sizes are fixed at cache build time; reject mismatched inputs before
     # indexing `v[k]`/`H_blocks`, otherwise the sweep below raises a raw `BoundsError`.
     for k in 1:nargs
