@@ -219,15 +219,29 @@ function __create_coduals(args)
     end
 end
 
-# `false` only for bits values and bits-element arrays over distinct storage.
-# Recursion, not a loop: indexing a heterogeneous tuple at a runtime index allocates.
-_is_possibly_aliased(::Tuple{}) = false
+# Whether any arrays in `xs` may share memory. `false` is certain. Looks inside tuples and
+# immutable structs; `true` also covers mutable structs, arrays of arrays and other types.
+# A cheap first test, so that the usual call skips the full check, which allocates.
 function _is_possibly_aliased(xs::Tuple)
-    a, rest = first(xs), Base.tail(xs)
-    isbits(a) && return _is_possibly_aliased(rest)
-    a isa _BuiltinArrays && isbitstype(eltype(a)) || return true
-    return any(map(b -> _storage_id(a) === _storage_id(b), rest)) ||
-           _is_possibly_aliased(rest)
+    leaves = _tuple_leaves(xs)
+    flat = map(a -> isbits(a) || a isa _BuiltinArrays && isbitstype(eltype(a)), leaves)
+    all(flat) || return true
+    # Pointers, all of one type: comparing the arrays pairwise dispatches at run time.
+    ids = map(a -> isbits(a) ? C_NULL : pointer_from_objref(_storage_id(a)), leaves)
+    for i in eachindex(ids), j in 1:(i - 1)
+        ids[i] == ids[j] != C_NULL && return true
+    end
+    return false
+end
+
+# Bound tuples of differentiable leaves to 31 entries to limit inference costs.
+# Keep larger aggregates whole and omit values whose tangent type is `NoTangent`.
+function _tuple_leaves(y)
+    tangent_type(typeof(y)) === NoTangent && return ()
+    (isbits(y) || ismutable(y) || nfields(y) > 31) && return (y,)
+    fields = ntuple(i -> isdefined(y, i) ? getfield(y, i) : nothing, Val(nfields(y)))
+    leaves = foldl((a, b) -> (a..., b...), map(_tuple_leaves, fields); init=())
+    return length(leaves) > 31 ? (y,) : leaves
 end
 
 """
@@ -998,7 +1012,10 @@ end
 # With `exact`, inputs that share storage must also share tangents, as reverse mode needs.
 @inline function _is_reusable_tangent(fx::Tuple, ts::Tuple, exact::Bool)
     # Top-level sizes are validated already, so distinct flat leaves fit.
-    _is_possibly_aliased((fx..., ts...)) || return all(map(_is_same_layout, fx, ts))
+    flat = all(map(x -> isbits(x) || x isa _BuiltinArrays, fx))
+    flat &&
+        !_is_possibly_aliased((fx..., ts...)) &&
+        return all(map(_is_same_layout, fx, ts))
     seen = IdDict{Any,Any}()
     for i in eachindex(fx)
         _is_reusable_tangent(seen, fx[i], ts[i], exact) ||
@@ -1720,6 +1737,8 @@ end
     _check_fits_cache(cache.fwd_cache.input_specs, (cache.grad_f, all_x...))
     _has_aliased_arrays(f, all_x) && _throw_aliased_arrays()
     _check_fits_cache(cache.grad_cache, (f, all_x...))
+    # Refuses a resized capture, which `grad_tangent` would not fit either.
+    _is_reusable_tangent((f, all_x...), cache.grad_cache.tangents, true)
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))
     friendly = !isnothing(cache.grad_cache.dests)

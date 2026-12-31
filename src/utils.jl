@@ -209,8 +209,8 @@ Requires that `y`, `x1`, and `x2` have the same size.
 function _map_if_assigned!(
     f::F, y::DenseArray, x1::DenseArray{P}, x2::DenseArray
 ) where {F,P}
-    @assert size(y) == size(x1)
-    @assert size(y) == size(x2)
+    size(y) == size(x1) == size(x2) ||
+        throw(DimensionMismatch("Arrays must have the same size."))
     @inbounds for n in eachindex(y)
         if isbitstype(P) || isassigned(x1, n)
             y[n] = f(x1[n], x2[n])

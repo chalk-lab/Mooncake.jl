@@ -727,7 +727,7 @@ end
 _dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
 function _dual_from_lanes(::Type, y::Tuple, dys::NTuple{N,Tuple}) where {N}
     v = map((yi, lanes...) -> tangent(lift_lanes(yi, lanes)), y, dys...)
-    _is_possibly_aliased(_tuple_leaves(y)) || return v
+    _is_possibly_aliased(y) || return v
     # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
     # `lift` refuses lanes that differ there.
     foreach(dy -> lift(y, dy), dys)
@@ -744,9 +744,6 @@ end
     return throw(ArgumentError(msg))
 end
 
-# The entries of nested tuples, in one flat tuple.
-_tuple_leaves(y) = (y,)
-_tuple_leaves(y::Tuple) = foldl((a, b) -> (a..., b...), map(_tuple_leaves, y); init=())
 # Copy the partials of `v` into the storage of `z`, a zero V of the same value. Only a value
 # whose lanes are all `NoTangent` reaches the last method without being isbits.
 _copy_lanes!(z::Tuple, v::Tuple) = map(_copy_lanes!, z, v)

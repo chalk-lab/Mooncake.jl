@@ -2008,10 +2008,6 @@ end
                         ),
                     )
                 else
-                    has_derivative(tx.fields[$n]) && error(
-                        "The field #$($n) of an object of type $(typeof(x)) is " *
-                        "not initialized but the corresponding tangent field is.",
-                    )
                     $T_field_expr()
                 end
             end
