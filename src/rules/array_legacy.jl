@@ -241,6 +241,15 @@ function rrule!!(
     return zero_fcodual(nothing), _deleteat!_pb!!
 end
 
+# Growing leaves garbage in new bits-type and bits-union entries; others start unassigned.
+function _zero_new_tangents!(da::Vector, a::Vector{P}, inds) where {P}
+    (isbitstype(P) || Base.isbitsunion(P)) || return nothing
+    @inbounds for i in inds
+        da[i] = zero_tangent_internal(a[i], NoCache())
+    end
+    return nothing
+end
+
 @is_primitive MinimalCtx Tuple{typeof(Base._growbeg!),Vector,Integer}
 function frule!!(
     ::Lifted{typeof(Base._growbeg!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
@@ -260,6 +269,7 @@ function rrule!!(
     da = tangent(_a)
     Base._growbeg!(a, d)
     Base._growbeg!(da, d)
+    _zero_new_tangents!(da, a, 1:d)
     function _growbeg!_pb!!(::NoRData)
         Base._deletebeg!(a, d)
         Base._deletebeg!(da, d)
@@ -287,6 +297,7 @@ function rrule!!(
     da = tangent(_a)
     Base._growend!(a, d)
     Base._growend!(da, d)
+    _zero_new_tangents!(da, a, (length(a) - d + 1):length(a))
     function _growend!_pullback!!(::NoRData)
         Base._deleteend!(a, d)
         Base._deleteend!(da, d)
@@ -322,6 +333,7 @@ function rrule!!(
     # Run the primal.
     Base._growat!(a, i, delta)
     Base._growat!(da, i, delta)
+    _zero_new_tangents!(da, a, i:(i + delta - 1))
 
     function _growat!_pb!!(::NoRData)
         deleteat!(a, i:(i + delta - 1))

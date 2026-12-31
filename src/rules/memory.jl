@@ -787,7 +787,7 @@ end
         ::CoDual{typeof(Core.memorynew)}, ::CoDual{Type{Memory{P}}}, n::CoDual{Int}
     ) where {P}
         x = Core.memorynew(Memory{P}, primal(n))
-        dx = Core.memorynew(Memory{tangent_type(P)}, primal(n))
+        dx = zero_tangent_internal(x, NoCache())
         return CoDual(x, dx), NoPullback((NoRData(), NoRData(), NoRData()))
     end
 end
