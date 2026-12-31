@@ -570,56 +570,66 @@ end
 ## Reductions
 ##
 
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
-function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(px), map(sum, dxs))
+@inline function _map_broadcast(f, axs, xs...)
+    return Base.Broadcast.preprocess(
+        nothing, Broadcasted(DefaultArrayStyle{length(axs)}(), f, xs, axs)
+    )
 end
-function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
-    dx = x.dx
-    function sum_pb!!(dz::P)
-        dx .+= dz
-        return NoRData(), NoRData()
-    end
-    return zero_fcodual(sum(identity, x.x)), sum_pb!!
+# The type of `f(x)` for elements `x` of the `D`-dimensional `As`, or `Nothing` as above.
+function _map_eltype(::Type{F}, ::Val{D}, As...) where {F,D}
+    tangent_type(Tuple{As...}) == NoTangent && return Nothing
+    return _bcast_eltype(Broadcasted{DefaultArrayStyle{D},Nothing,F,Tuple{As...}})
 end
 
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),ContiguousSubVector{<:IEEEFloat}})
-function frule!!(
-    ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
-) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(px), map(sum, dxs))
-end
-function rrule!!(
-    ::CoDual{typeof(sum)}, x::CoDual{ContiguousSubVector{P}}
-) where {P<:IEEEFloat}
-    px, dx = arrayify(x)
-    function sum_view_pb!!(dz::P)
-        dx .+= dz
-        return NoRData(), NoRData()
-    end
-    return zero_fcodual(sum(px)), sum_view_pb!!
-end
+# ── Sums ──────────────────────────────────────────────────────────────────────
 
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),typeof(abs2),Array{<:IEEEFloat}})
+# `sum(f, x)`, `reduce(+, x)` and others call this function if there is no `init`.
+const _MapReduce = typeof(Base._mapreduce_dim)
+const _ReduceSum = Union{typeof(+),typeof(Base.add_sum)}
+
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{M}, ::Type{Tuple{_MapReduce,F,O,Base._InitialValue,A,Colon}}
+) where {M<:Mode,F,O<:_ReduceSum,D,A<:AbstractArray{<:Any,D}}
+    # In forward mode, the ordinary path is as fast for other functions.
+    cheap = F <: Union{typeof(identity),typeof(abs2)}
+    cheap && A <: Union{Array{Float16},ContiguousSubVector{Float16}} && return true
+    return (cheap || M <: ReverseMode) && _map_eltype(F, Val(D), A) <: _BcastFloat
+end
 function frule!!(
-    ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
-) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
+    ::Lifted{_MapReduce,N},
+    f::Lifted,
+    op::Lifted{<:_ReduceSum},
+    init::Lifted,
+    x::Lifted,
+    ::Lifted{Colon},
+) where {N}
+    px = primal(x)
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, :)
+    bc, v = _map_broadcast(primal(f), axes(px), px), (tangent(x),)
+    dys = ntuple(_ -> zero(y), Val(N))
+    @inbounds @simd for I in eachindex(bc)
+        dys = dys .+ _bcast_jvp(bc, v, last(_bcast_eval(bc, I)), I, Val(N))
+    end
+    # Without the `map`, LLVM does not vectorise the loop.
+    return lift_lanes(y, map(dy -> oftype(y, dy), dys))
 end
 function rrule!!(
-    ::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:Array{P}}
-) where {P<:IEEEFloat}
-    function sum_abs2_pb!!(dz::P)
-        x.dx .+= 2 .* x.x .* dz
-        return NoRData(), NoRData(), NoRData()
+    ::CoDual{_MapReduce},
+    f::CoDual,
+    op::CoDual{<:_ReduceSum},
+    init::CoDual,
+    x::CoDual,
+    ::CoDual{Colon},
+)
+    px, dx = primal(x), (tangent(x),)
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, :)
+    bc = _map_broadcast(primal(f), axes(px), px)
+    function sum_pb!!(dy)
+        dys = _map_broadcast(identity, axes(px), dy)
+        _bcast_vjps(bc, dx, NoRData(), nothing, dys, eachindex(bc))
+        return ntuple(_ -> NoRData(), Val(6))
     end
-    return zero_fcodual(sum(abs2, x.x)), sum_abs2_pb!!
+    return zero_fcodual(y), sum_pb!!
 end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
@@ -668,31 +678,23 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         (z, b(identity, 2.0)),
     ]
     append!(cases, (false, :stability, opts, materialize!, d, bc) for (d, bc) in dests)
-    # Reductions.
-    sum_sizes = [(11,), (11, 3)]
-    precisions = [Float64, Float32, Float16]
-    append!(
-        cases,
-        vcat(
-            # sum(x)
-            map_prod(sum_sizes, precisions) do (sz, P)
-                flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-                return (flags..., sum, randn(rng, P, sz...))
-            end,
-
-            # sum(view(x, a:b))
-            map(precisions) do P
-                flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-                return (flags..., sum, view(randn(rng, P, 11), 2:9))
-            end,
-
-            # sum(abs2, x)
-            map_prod(sum_sizes, precisions) do (sz, P)
-                flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-                return (flags..., sum, abs2, randn(rng, P, sz...))
-            end,
-        ),
-    )
+    # Reductions. In forward mode, only `identity` and `abs2` have a rule for sums.
+    reduce_args(f, op, x) = (Base._mapreduce_dim, f, op, Base._InitialValue(), x, :)
+    for P in (Float64, Float32, Float16)
+        flags = (P == Float16, :stability_and_allocs, nothing)
+        for (f, sz) in ((identity, (11,)), (abs2, (11, 3)))
+            push!(cases, (flags..., reduce_args(f, Base.add_sum, randn(rng, P, sz...))...))
+        end
+        v = view(randn(rng, P, 11), 2:9)
+        push!(cases, (flags..., reduce_args(identity, Base.add_sum, v)...))
+    end
+    flags = (false, :stability_and_allocs)
+    for (f, x) in ((identity, z), (abs2, w), (abs2, X'), (abs2, fill(0.3)))
+        push!(cases, (flags..., nothing, reduce_args(f, +, x)...))
+    end
+    for (f, x) in ((exp, z), (sin, view(X, 1:1, :)))
+        push!(cases, (flags..., (; mode=ReverseMode), reduce_args(f, +, x)...))
+    end
     return cases, Any[]
 end
 
