@@ -27,9 +27,7 @@ const _gpu_disabled = false
 #      cotangents separately for each differentiable broadcast leaf. An explicit
 #      reverse-mode `rrule!!` avoids these costs for common operations.
 #
-# Models marked `:interface` skip comparison against a finite-difference reference because
-# its perturbations can leave the primal domain. Models marked _gpu_disabled fall into one
-# or both of the above categories.
+# Models marked _gpu_disabled fall into one or both of the above categories.
 # ─────────────────────────────────────────────────────────────────────────────────────
 
 function _model_name(f)
@@ -167,9 +165,19 @@ const TEST_MODELS = Any[
         Chain(Conv((3, 3), 2 => 6, tanh), BatchNorm(6)),
         randn(sr(28), P, 6, 6, 2, 2),
     ),
-    # Finite differences can perturb GroupNorm's positive epsilon outside its domain.
-    (false, :interface, Chain(Dense(2, 4), GroupNorm(4, 2, gelu)), randn(sr(29), P, 2, 3)),
-    (false, :interface, Chain(Dense(2, 4), GroupNorm(4, 2)), randn(sr(30), P, 2, 3)),
+    # Finite differences perturb `epsilon` too: a small one would make the variance negative.
+    (
+        false,
+        _gpu_enabled,
+        Chain(Dense(2, 4), GroupNorm(4, 2, gelu; epsilon=0.1f0)),
+        randn(sr(29), P, 2, 3),
+    ),
+    (
+        false,
+        _gpu_enabled,
+        Chain(Dense(2, 4), GroupNorm(4, 2; epsilon=0.1f0)),
+        randn(sr(30), P, 2, 3),
+    ),
     (
         false,
         _gpu_enabled,
@@ -247,7 +255,7 @@ if CUDA.functional()
                 ps,
                 st;
                 is_primitive=false,
-                interface_only=(interface_only || gpu_status === :interface),
+                interface_only,
                 unsafe_perturb=true,
                 mode=Mooncake.ReverseMode,
             )
