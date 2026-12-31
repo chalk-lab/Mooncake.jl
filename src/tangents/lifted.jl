@@ -2076,7 +2076,6 @@ end
         v::NDualMemoryRef{T,N}, slots::NTuple, cursor, dict
     ) where {T,N}
         mem = v.primal.mem
-        haskey(dict, mem) && return v
         memv = NDualArray{T,N,1,typeof(mem)}(mem, Nfwd._reconstruct_block(v))
         _basis_lifted_internal!!(memv, slots, cursor, dict)
         return v
