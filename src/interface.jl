@@ -991,8 +991,9 @@ end
     return !haskey(seen, :moved)
 end
 
-# Whether `t`, with `W` entries per element of `x`, mirrors the whole `Memory` of `x`: either
-# may have spare capacity, or a rule may have resized `t`. True if `x` is not an `Array`.
+# Whether `t` is laid out in memory like the array `x`, with `W` entries per element.
+# Compares length and, on 1.11+, spare capacity at both ends. `true` if `x` is no `Array`.
+# Rules index `t` as they index `x`, without bounds checks: a mismatch corrupts memory.
 @inline _is_same_layout(x, t, W::Int=1) = true
 @inline function _is_same_layout(x::Array, t::DenseArray, W::Int=1)
     store = Nfwd._block_storage(t)
