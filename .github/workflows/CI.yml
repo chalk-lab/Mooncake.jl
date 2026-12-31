@@ -32,6 +32,7 @@ jobs:
           'rules/blas_Float32',
           'rules/blas_ComplexF64',
           'rules/blas_ComplexF32',
+          'rules/broadcast_and_mapreduce',
           'rules/builtins',
           'rules/complex',
           'rules/dispatch_doctor',

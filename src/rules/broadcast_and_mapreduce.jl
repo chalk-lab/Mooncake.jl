@@ -1,0 +1,296 @@
+#
+# Broadcasts over CPU arrays
+#
+# Each rule replaces the differentiation of Base's loops by a single pass over the data,
+# computing the derivative of the mapped function `f` directly, which is considerably
+# faster.
+#
+# Broadcasts admit only pure functions that have a method of `scalarrule_internal`, defined
+# here. All other calls are differentiated in the ordinary way. A method's derivative must
+# agree with that of the function's Mooncake rule, except that at singular points it may be
+# exact where that rule gives `NaN`.
+#
+# User functions are excluded because, for an arbitrary `f`, such a rule could
+#
+# - evaluate `f` more than once, which is incorrect if `f` is random or has side effects;
+# - fail, if `f` does not accept the number type used to differentiate it.
+#
+
+using Base.Broadcast: Broadcasted, DefaultArrayStyle, Extruded, materialize
+
+##
+## Derivatives of scalar functions
+##
+
+# `scalarrule_internal(f, xs...)` returns `f(xs...)` and one derivative per argument: a
+# number, a tuple of factors, `Val(±1)`, the function itself if it is `conj`, `imag` or
+# `real`, or `nothing` for none. Without a rule for these types, it returns `nothing`.
+scalarrule_internal(@nospecialize(f), @nospecialize(xs...)) = nothing
+
+const _ScalarRuleLinear = Union{map(typeof, (conj, imag, real))...}
+
+@inline scalarrule_internal(f::typeof(+), xs::Number...) = f(xs...), map(_ -> Val(1), xs)
+@inline scalarrule_internal(f::typeof(-), x::Number) = f(x), (Val(-1),)
+@inline scalarrule_internal(f::typeof(-), x::Number, y::Number) = f(x, y), (Val(1), Val(-1))
+@inline scalarrule_internal(f::typeof(identity), x::Number) = f(x), (Val(1),)
+@inline scalarrule_internal(f::_ScalarRuleLinear, x::Number) = f(x), (f,)
+@inline scalarrule_internal(f::typeof(abs2), x::Real) = f(x), (2x,)
+@inline scalarrule_internal(f::typeof(abs2), x::Complex) = f(x), ((real, 2conj(x)),)
+@inline scalarrule_internal(f::typeof(*), x::Number) = f(x), (Val(1),)
+@inline function scalarrule_internal(f::typeof(*), x::Number, y::Number)
+    z = f(x, y)
+    return z, (_scalarrule_float(z, y), _scalarrule_float(z, x))
+end
+@inline function scalarrule_internal(f::typeof(*), x::Number, y::Number, zs::Number...)
+    xy, (cx, cy) = scalarrule_internal(f, x, y)
+    out, (c, cs...) = scalarrule_internal(f, xy, zs...)
+    return out, (c * cx, c * cy, cs...)
+end
+@inline function scalarrule_internal(f::typeof(/), x::Number, y::Number)
+    z = f(x, y)
+    return z, (inv(_scalarrule_float(z, y)), -(z / y))
+end
+@inline function scalarrule_internal(f::typeof(^), x::Integer, n::Integer)
+    return f(x, n), (nothing, nothing)
+end
+@inline function scalarrule_internal(f::typeof(^), x::Real, p::Real)
+    y = f(x, p)
+    P = typeof(y)
+    return y, (Nfwd._nfwd_pow_grad_x(P(x), P(p), y), Nfwd._nfwd_pow_grad_p(P(x), P(p), y))
+end
+# `n * y / x` would lose the coefficient where `y` overflows or underflows.
+@inline function scalarrule_internal(f::typeof(^), x::Real, n::Integer)
+    y = f(x, n)
+    return y, (n * (iszero(n) ? zero(y) : f(x, n - 1)), nothing)
+end
+@inline function scalarrule_internal(
+    f::typeof(Base.literal_pow), ::typeof(^), x::Number, ::Val{n}
+) where {n}
+    y = f(^, x, Val(n))
+    return y, (nothing, n == 0 ? zero(y) : n * f(^, x, Val(n - 1)), nothing)
+end
+@inline function scalarrule_internal(::typeof(exp), x::Number)
+    y = @inline exp(x)
+    return y, (y,)
+end
+@inline scalarrule_internal(::typeof(sin), x::Number) = sin(x), (cos(x),)
+@inline scalarrule_internal(f::typeof(sqrt), x::Number) = (y=f(x); (y, (inv(2y),)))
+@inline function scalarrule_internal(::typeof(tanh), x::Real)
+    # Not `1 - y^2`, which vanishes once `tanh` rounds to one, before `sech(x)^2` does.
+    u = @inline exp(-2 * abs(x))
+    return tanh(x), (4u / (one(u) + u)^2,)
+end
+
+# Coefficients have at least the result's precision, also where they are products. Integers
+# take just that, so that they do not widen one, and as floats they cannot overflow there.
+@inline _scalarrule_float(z, x) = x * one(real(z))
+@inline _scalarrule_float(z, x::Integer) = oftype(float(real(z)), x)
+
+# `c * d` for a derivative `d`, which stays zero when `c` is not finite.
+@inline _scalarrule_times(c::Number, d::FloatOrComplex) = nan_tangent_guard(d, c * d)
+@inline function _scalarrule_times(c::IEEEFloat, d::Complex{<:IEEEFloat})
+    return complex(_scalarrule_times(c, real(d)), _scalarrule_times(c, imag(d)))
+end
+@inline _scalarrule_times(::Val{s}, d::FloatOrComplex) where {s} = s * d
+@inline _scalarrule_times(f::_ScalarRuleLinear, d) = f(d)
+@inline _scalarrule_times(c::Tuple, d) = _scalarrule_times(c[1], _scalarrule_times(c[2], d))
+@inline _scalarrule_times(c, d) = false  # an integer argument has no derivative
+
+# The adjoint of a derivative, for the cotangent of the argument.
+@inline _scalarrule_adjoint(c) = c
+@inline _scalarrule_adjoint(c::Complex) = conj(c)
+@inline _scalarrule_adjoint(::typeof(imag)) = (im, real)
+@inline _scalarrule_adjoint(c::Tuple) = reverse(map(_scalarrule_adjoint, c))
+
+##
+## Broadcasts
+##
+
+# Leaves are `Array`s and scalars. At each output element, the cotangent goes back through
+# the derivative coefficients of every call.
+
+# ── Eligibility ───────────────────────────────────────────────────────────────
+
+const _BcastInteger = Union{Bool,Base.BitInteger}
+# Not `Float16`: its coefficients overflow where Base's `Float32` arithmetic does not.
+const _BcastReal = Union{Float32,Float64}
+const _BcastFloat = Union{_BcastReal,Complex{Float32},Complex{Float64}}
+
+# The type of the elements of `x`, or `Nothing` if the rules here do not cover `x`.
+_bcast_eltype(::Type) = Nothing
+function _bcast_eltype(::Type{T}) where {T<:Union{_BcastFloat,_BcastInteger}}
+    return isconcretetype(T) ? T : Nothing
+end
+_bcast_eltype(::Type{<:Array{T}}) where {T<:_BcastFloat} = _bcast_eltype(T)
+# `x .^ 2` broadcasts `literal_pow` over `(Ref(^), x, Ref(Val(2)))`.
+_bcast_eltype(::Type{Base.RefValue{typeof(^)}}) = typeof(^)
+function _bcast_eltype(::Type{Base.RefValue{Val{n}}}) where {n}
+    return n isa Int && n > typemin(Int) + 1 ? Val{n} : Nothing
+end
+function _bcast_eltype(::Type{B}) where {B<:Broadcasted{<:DefaultArrayStyle}}
+    isconcretetype(B) && isconcretetype(fieldtype(B, :args)) || return Nothing
+    tangent_type(fieldtype(B, :f)) === NoTangent || return Nothing
+    # Julia stops inferring `_bcast_eval` where it splats more coefficients than this.
+    _bcast_ncoefs(B) <= 32 || return Nothing
+    Ts = map(_bcast_eltype, fieldtypes(fieldtype(B, :args)))
+    Nothing in Ts && return Nothing
+    R = Base.promote_op(scalarrule_internal, fieldtype(B, :f), Ts...)
+    R === Union{} && return Nothing  # `f` itself fails
+    return R <: Tuple ? _bcast_eltype(fieldtype(R, 1)) : Nothing
+end
+
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{ReverseMode}, ::Type{Tuple{typeof(materialize),B}}
+) where {D,B<:Broadcasted{DefaultArrayStyle{D}}}
+    return D > 0 && _bcast_eltype(B) <: _BcastFloat && tangent_type(B) != NoTangent
+end
+
+# ── One output element ────────────────────────────────────────────────────────
+
+# Tuples are walked by recursion: inference gives up on nested broadcasts under `map`.
+
+# The value at `I` and the coefficients of every call: its own, then those of its arguments
+# in order. One flat tuple: Julia 1.10 cannot infer forward mode over nested ones.
+Base.@propagate_inbounds _bcast_eval(x, I) = Base.Broadcast._broadcast_getindex(x, I), ()
+Base.@propagate_inbounds function _bcast_eval(bc::Broadcasted, I)
+    xs, cs = _bcast_evals(bc.args, I)
+    y, c = scalarrule_internal(bc.f, xs...)
+    return y, (c..., cs...)
+end
+@inline _bcast_evals(::Tuple{}, I) = (), ()
+Base.@propagate_inbounds function _bcast_evals(args::Tuple, I)
+    x, c = _bcast_eval(first(args), I)
+    xs, cs = _bcast_evals(Base.tail(args), I)
+    return (x, xs...), (c..., cs...)
+end
+_bcast_ncoefs(::Type) = 0
+function _bcast_ncoefs(::Type{B}) where {B<:Broadcasted}
+    A = fieldtypes(fieldtype(B, :args))
+    return length(A) + sum(_bcast_ncoefs, A)
+end
+
+@inline _bcast_index(x::Extruded, I) = Base.Broadcast.newindex(I, x.keeps, x.defaults)
+
+# The code for each argument's own coefficients, which follow the call's `n`.
+function _bcast_inner_coefs(::Type{A}) where {A<:Tuple}
+    n = fieldcount(A)
+    return map(fieldtypes(A)) do T
+        inner = (n + 1):(n += _bcast_ncoefs(T))
+        return Expr(:tuple, (:(cs[$j]) for j in inner)...)
+    end
+end
+
+# Add the cotangent `dy` at `I` to the arrays' `dx`, and return the rdata plus the scalars'.
+@inline _bcast_vjp(x, dx, r, cs, dy, I) = r
+@inline function _bcast_vjp(x::FloatOrComplex, dx, r, cs, dy, I)
+    return r + _bcast_project(typeof(x), dy)
+end
+@inline function _bcast_vjp(x::Extruded, dx, r, cs, dy, I)
+    i = _bcast_index(x, I)
+    @inbounds dx[i] += _bcast_project(eltype(dx), dy)
+    return r
+end
+@generated function _bcast_vjp(
+    bc::Broadcasted{<:Any,<:Any,<:Any,A}, dx, r, cs, dy, I
+) where {A<:Tuple}
+    args = map(enumerate(_bcast_inner_coefs(A))) do (i, csi)
+        dyi = :(_scalarrule_times(_scalarrule_adjoint(cs[$i]), dy))
+        return :(_bcast_vjp(bc.args[$i], dxs[$i], rs[$i], $csi, $dyi, I))
+    end
+    return quote
+        $(Expr(:meta, :inline))
+        dxs, rs = _bcast_args(bc, dx), _bcast_args(bc, r)
+        args = ($(args...),)
+        return r isa NoRData ? r : RData(merge(r.data, (; args)))
+    end
+end
+@inline _bcast_project(::Type{T}, d) where {T} = convert(T, T <: Real ? real(d) : d)
+
+@inline _bcast_args(bc, dx::Union{FData,RData}) = dx.data.args
+@inline _bcast_args(bc, v) = map(_ -> v, bc.args)
+
+# ── Rules ─────────────────────────────────────────────────────────────────────
+
+@inline function _bcast_prepare(p::Broadcasted)
+    bc = Base.Broadcast.instantiate(p)
+    y = similar(bc, Base.Broadcast.combine_eltypes(p.f, p.args))
+    return Base.Broadcast.preprocess(nothing, bc), y
+end
+
+# Recomputing these coefficients in the pullback is cheaper than storing them.
+const _BcastCheap = Union{
+    _ScalarRuleLinear,map(typeof, (+, -, *, /, abs2, identity, Base.literal_pow))...
+}
+_bcast_ischeap(::Type) = true
+Base.@assume_effects :foldable function _bcast_ischeap(::Type{B}) where {B<:Broadcasted}
+    fieldtype(B, :f) <: _BcastCheap || return false
+    return all(_bcast_ischeap, fieldtypes(fieldtype(B, :args)))
+end
+
+function rrule!!(
+    ::CoDual{typeof(materialize)}, x::CoDual{P}
+) where {P<:Broadcasted{<:DefaultArrayStyle}}
+    dx = tangent(x)
+    bc, y = _bcast_prepare(primal(x))
+    coefs = if _bcast_ischeap(P)
+        nothing
+    else
+        R = Base.promote_op(_bcast_eval, typeof(bc), eltype(eachindex(bc)))
+        similar(y, fieldtype(R, 2))
+    end
+    @inbounds @simd for I in eachindex(bc)
+        y[I], cs = _bcast_eval(bc, I)
+        coefs === nothing || (coefs[I] = cs)
+    end
+    dy = zero(y)
+    function broadcast_pb!!(::NoRData)
+        r = zero_rdata_from_type(P)
+        @inbounds for I in eachindex(bc)
+            cs = coefs === nothing ? last(_bcast_eval(bc, I)) : coefs[I]
+            r = _bcast_vjp(bc, dx, r, cs, dy[I], I)
+        end
+        return NoRData(), r
+    end
+    return CoDual(y, dy), broadcast_pb!!
+end
+
+function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
+    rng = rng_ctor(123)
+    b = Base.broadcasted
+    x, y, y32 = rand(rng, 3) .+ 0.3, rand(rng, 3) .+ 0.3, rand(rng, Float32, 3)
+    z, w = randn(rng, ComplexF64, 3), randn(rng, ComplexF64, 3)
+    square(x) = b(Base.literal_pow, Ref(^), x, Ref(Val(2)))
+    expanded(f, x, n) = Broadcasted{DefaultArrayStyle{1}}(f, (x,), (Base.OneTo(n),))
+    bcs = Any[
+        # Recomputed coefficients, scalars and mixed precision.
+        b(+, b(*, 0.7, x, y32, 2), b(identity, y), 1),
+        b(/, b(-, b(-, x, y)), b(+, 2.0f0, square(y32))),
+        b(+, b(*, x, b(+, 2, 1)), b(*, 0x02, Int8(-1), y, b(^, true, 3))),
+        b(+, b(real, b(*, z, w, 2.0 + im)), b(imag, b(conj, z)), b(abs2, b(/, x, w))),
+        # Stored coefficients.
+        b(tanh, b(+, b(sin, x), b(exp, b(sqrt, y)))),
+        b(+, b(^, x, y), b(^, y, 3), b(^, 2, x)),
+        b(*, b(exp, z), b(sin, w), b(sqrt, b(*, z, x))),
+        # One array twice, singleton expansion, explicit axes and no elements.
+        b(*, x, x),
+        b(+, b(*, rand(rng, 2, 1, 3), rand(rng, 1, 2)), 0.4),
+        b(+, expanded(tanh, [0.2], 3), x),
+        b(*, zeros(0), [1.0], 2.0),
+    ]
+    # The axes hold a `OneTo`, which only `unsafe_perturb` lets finite differences rebuild.
+    opts = (; unsafe_perturb=true, mode=ReverseMode)
+    return Any[(false, :stability, opts, materialize, bc) for bc in bcs], Any[]
+end
+
+function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
+    fs = Any[
+        # The pullback recomputes from `x`, which must hold its old value again.
+        x -> (y=x .^ 2; x.=0; y),
+        # The ordinary path: closures, views, wrappers, tuples and zero-dimensional arrays.
+        x -> (y=exp.(x); y .*= x; (a -> a * x[1]).(y)),
+        x -> view(x, 1:2) .* x .+ (1.0, 2.0),
+        x -> x' .* Ref(2.0),
+        x -> fill(x[1]) .+ 2.0,
+    ]
+    return Any[(false, :none, nothing, f, [0.4, 0.7]) for f in fs], Any[]
+end

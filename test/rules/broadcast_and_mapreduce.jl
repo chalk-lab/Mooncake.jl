@@ -1,0 +1,56 @@
+using Mooncake: DefaultCtx, NDual, ReverseMode
+using Base: broadcasted, materialize
+
+@testset "broadcast_and_mapreduce" begin
+    TestUtils.run_rule_test_cases(StableRNG, Val(:broadcast_and_mapreduce))
+
+    @testset "ordinary path for $(typeof(bc))" for bc in [
+        broadcasted(x -> 2x, [1.0]),
+        broadcasted(cos, [1.0]),
+        broadcasted(exp, view([1.0], :)),
+        broadcasted(exp, [1]),
+        broadcasted(exp, Float16[1]),
+        broadcasted(*, [1.0], big(2)),
+        broadcasted(tanh, [1.0im]),
+        broadcasted(+, fill(1.0), 2.0),
+        broadcasted(exp, [NDual{Float64,1}(1.0)]),
+        broadcasted(Base.literal_pow, Ref(^), [1.0], Ref{Val}(Val(2))),
+        foldl((bc, _) -> broadcasted(+, bc, 1.0), 1:17; init=[1.0]),
+    ]
+        sig = Tuple{typeof(materialize),typeof(bc)}
+        @test !Mooncake._is_primitive(DefaultCtx, ReverseMode, sig)
+    end
+
+    # Finite differences cannot reach these points.
+    @testset "singular derivatives: $f" for (f, (x, n...), dx) in [
+        (sqrt, (0.0,), Inf),
+        (exp, (1000.0,), Inf),
+        (tanh, (20.0,), 4exp(-40.0)),
+        (abs2, (0.0,), 0.0),
+        (^, (1e200, 2), 2e200),
+    ]
+        bc = broadcasted(+, broadcasted(f, [x, x], n...), [1.0, 1.0])
+        cbc = zero_fcodual(bc)
+        y, pb!! = rrule!!(zero_fcodual(materialize), cbc)
+        @test primal(y) == materialize(bc)
+        tangent(y) .= [0.0, 1.0]
+        pb!!(NoRData())
+        dx_rev, d1 = tangent(cbc).data.args[1].data.args[1], tangent(cbc).data.args[2]
+        @test dx_rev ≈ [0.0, dx]
+        @test d1 == [0.0, 1.0]
+    end
+
+    @testset "infinite derivative of a constant real part" begin
+        g = x -> sum(real.(sqrt.(x) .* 1.0im))
+        cache = Mooncake.prepare_gradient_cache(g, [0.0])
+        @test Mooncake.value_and_gradient!!(cache, g, [0.0])[2][2] == [0.0]
+    end
+
+    @testset "Hessian at a zero" begin
+        f = x -> sum(x .* x .* exp.(x) .+ tanh.(x))
+        x = [0.0, 0.5]
+        cache = Mooncake.prepare_hessian_cache(f, x)
+        d2(x) = (2 + 4x + x^2) * exp(x) - 2tanh(x) * (1 - tanh(x)^2)
+        @test Mooncake.value_gradient_and_hessian!!(cache, f, x)[3] ≈ [d2(0.0) 0; 0 d2(0.5)]
+    end
+end
