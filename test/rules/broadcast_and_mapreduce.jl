@@ -1,5 +1,18 @@
-using Mooncake: DefaultCtx, Mode, NDual
+using ChainRulesCore: @not_implemented, @scalar_rule
+using Mooncake: @from_scalarrule, DefaultCtx, Mode, NDual
 using Base: broadcasted, materialize, materialize!
+
+# Its partials are of another precision, a `Bool` and an `AbstractZero`.
+imported(x, y, n) = n * log(x) + y
+const world_before_scalarrule = Base.get_world_counter()
+@from_scalarrule DefaultCtx Tuple{typeof(imported),IEEEFloat,IEEEFloat,Integer}
+@scalar_rule(imported(x, y, n), (Float64(n / x), true, ChainRulesCore.NoTangent()))
+
+imported_partly(x, y) = x * y
+@from_scalarrule DefaultCtx Tuple{typeof(imported_partly),IEEEFloat,Real}
+@scalar_rule(imported_partly(x, y::IEEEFloat), (y, @not_implemented("for the test")))
+
+Mooncake.scalarrule_internal(f::Base.Fix1{typeof(*),Float64}, x::Float64) = f(x), (f.x,)
 
 @testset "broadcast_and_mapreduce" begin
     TestUtils.run_rule_test_cases(StableRNG, Val(:broadcast_and_mapreduce))
@@ -25,6 +38,31 @@ using Base: broadcasted, materialize, materialize!
         sig = Tuple{typeof(materialize),typeof(bc)}
         @test !Mooncake._is_primitive(DefaultCtx, Mode, sig)
     end
+
+    @testset "`@from_scalarrule`" begin
+        for bc in (
+            broadcasted(imported, [3.0, 4.0], [1.0f0, 2.0f0], 2),
+            broadcasted(imported, Float32[3, 4], 1.0f0, broadcasted(*, [1, 2], 2)),
+        )
+            TestUtils.test_rule(StableRNG(1), materialize, bc; unsafe_perturb=true)
+            sig = Tuple{typeof(materialize),typeof(bc)}
+            @test !Mooncake.is_primitive(DefaultCtx, Mode, sig, world_before_scalarrule)
+        end
+        # A partial that is not implemented, and no `@scalar_rule` for the types.
+        f(x, y) = sum(imported_partly.(x, y))
+        cache = Mooncake.prepare_gradient_cache(f, [1.0], 2.0)
+        grads = Mooncake.value_and_gradient!!(cache, f, [1.0], 2.0)[2]
+        @test isequal(grads[2:3], ([2.0], NaN))
+        @test_throws "no `@scalar_rule`" Mooncake.prepare_gradient_cache(f, [1.0], 2)
+    end
+
+    TestUtils.test_rule(
+        StableRNG(1),
+        materialize,
+        broadcasted(Base.Fix1(*, 2.0), [1.0]);
+        is_primitive=false,
+        unsafe_perturb=true,
+    )
 
     @testset "ordinary path into $(typeof(dest))" for (dest, x) in [
         (view([1.0], [1, 1]), 1.0),
