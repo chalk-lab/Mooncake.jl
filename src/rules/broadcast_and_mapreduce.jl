@@ -1,14 +1,18 @@
 #
-# Broadcasts over CPU arrays
+# Broadcasts, reductions and `map` over CPU arrays
 #
-# Each rule replaces the differentiation of Base's loops by a single pass over the data,
-# computing the derivative of the mapped function `f` directly, which is considerably
-# faster.
+# Each rule computes the derivative of the mapped function `f` directly, instead of
+# differentiating Base's loops, which is usually much faster.
 #
-# Broadcasts admit only pure functions that have a method of `scalarrule_internal`, defined
-# here or by `@from_scalarrule`. All other calls are differentiated in the ordinary way. A
-# method's derivative must agree with that of the function's Mooncake rule, except that at
-# singular points it may be exact where that rule gives `NaN`.
+# The rules admit only pure functions that hold no differentiable data and have a method of
+# `scalarrule_internal`, defined here or by `@from_scalarrule`, which also makes `f` a
+# Mooncake primitive. A method defined by hand does not, and needs no ChainRules
+# `@scalar_rule`, e.g. for `softplus(x) = log1p(exp(x))`:
+#
+#     Mooncake.scalarrule_internal(f::typeof(softplus), x::Real) = f(x), (inv(1 + exp(-x)),)
+#
+# Only broadcasts, reductions and `map` use `scalarrule_internal`. Without a method
+# for `f`, they are differentiated like any other code, with `frule!!` and `rrule!!`.
 #
 # Other functions are excluded because, for an arbitrary `f`, such a rule could
 #
@@ -476,13 +480,15 @@ end
     return nothing
 end
 
+@inline function _bcast_frule((bc, y), v, ::Val{N}) where {N}
+    out = NDualArray{eltype(y),N,ndims(y),typeof(y)}(y, Nfwd._allocate_block(Val(N), y))
+    _bcast_jvps!(y, out, bc, bc, v, Val(N))
+    return Lifted{typeof(y),N}(y, out)
+end
 function frule!!(
     ::Lifted{typeof(materialize),N}, x::Lifted{<:Broadcasted{<:DefaultArrayStyle},N}
 ) where {N}
-    bc, y = _bcast_prepare(primal(x))
-    out = NDualArray{eltype(y),N,ndims(y),typeof(y)}(y, Nfwd._allocate_block(Val(N), y))
-    _bcast_jvps!(y, out, bc, bc, tangent(x), Val(N))
-    return Lifted{typeof(y),N}(y, out)
+    return _bcast_frule(_bcast_prepare(primal(x)), tangent(x), Val(N))
 end
 function frule!!(
     ::Lifted{typeof(materialize!),N},
@@ -541,15 +547,17 @@ end
     return _bcast_vjps(bc, dx, r, coefs, dy, eachindex(bc))
 end
 
+@inline function _bcast_rrule((bc, y), dx, ::Type{P}) where {P}
+    coefs = _bcast_evals!(y, bc, P)
+    dy = zero(y)
+    return CoDual(y, dy), () -> _bcast_pullback(bc, dx, P, coefs, dy)
+end
 function rrule!!(
     ::CoDual{typeof(materialize)}, x::CoDual{P}
 ) where {P<:Broadcasted{<:DefaultArrayStyle}}
-    dx = tangent(x)
-    bc, y = _bcast_prepare(primal(x))
-    coefs = _bcast_evals!(y, bc, P)
-    dy = zero(y)
-    broadcast_pb!!(::NoRData) = NoRData(), _bcast_pullback(bc, dx, P, coefs, dy)
-    return CoDual(y, dy), broadcast_pb!!
+    y, pb!! = _bcast_rrule(_bcast_prepare(primal(x)), tangent(x), P)
+    broadcast_pb!!(::NoRData) = NoRData(), pb!!()
+    return y, broadcast_pb!!
 end
 function rrule!!(
     ::CoDual{typeof(materialize!)}, dest::CoDual{<:_BcastDest}, x::CoDual{P}
@@ -570,7 +578,7 @@ function rrule!!(
 end
 
 ##
-## Reductions
+## Reductions and `map`
 ##
 
 @inline function _map_broadcast(f, axs, xs...)
@@ -733,6 +741,31 @@ function rrule!!(
     return zero_fcodual(y), extremum_pb!!
 end
 
+# ── `map` ─────────────────────────────────────────────────────────────────────
+
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{S}
+) where {D,S<:Tuple{typeof(map),Any,Array{<:Any,D},Vararg{Array{<:Any,D}}}}
+    return _map_eltype(fieldtype(S, 2), Val(D), fieldtypes(S)[3:end]...) <: _BcastFloat
+end
+
+# Unlike a broadcast, `map` stops at the end of the shortest vector, as `zip` does.
+@inline function _map_prepare(f, xs...)
+    bc = _map_broadcast(f, axes(zip(xs...)), xs...)
+    return bc, similar(bc, Base.promote_op(f, map(eltype, xs)...))
+end
+function frule!!(::Lifted{typeof(map),N}, f::Lifted, xs::Lifted...) where {N}
+    return _bcast_frule(
+        _map_prepare(primal(f), map(primal, xs)...), map(tangent, xs), Val(N)
+    )
+end
+function rrule!!(::CoDual{typeof(map)}, f::CoDual, xs::CoDual...)
+    bc, y = _map_prepare(primal(f), map(primal, xs)...)
+    out, pb!! = _bcast_rrule((bc, y), map(tangent, xs), typeof(bc))
+    map_pb!!(::NoRData) = (pb!!(); (NoRData(), NoRData(), map(_ -> NoRData(), xs)...))
+    return out, map_pb!!
+end
+
 function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     rng = rng_ctor(123)
     b = Base.broadcasted
@@ -807,6 +840,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         (Base.ExtremaMap(cos), Base._extrema_rf, view(X, 1:1, :)),
     )
         push!(cases, (flags..., nothing, reduce_args(f, op, x)...))
+    end
+    # Other element types, stored coefficients, and arrays that differ in length.
+    for args in ((*, z, [1, 2, 3]), (tanh, X), (+, x, y32[1:2]), (exp, fill(0.3)))
+        push!(cases, (false, :stability, nothing, map, args...))
     end
     return cases, Any[]
 end
