@@ -1965,8 +1965,8 @@ with its own `dual_type` defines `_basis_lifted_internal!!`, not a method of thi
         primal(seed), _basis_lifted_internal!!(seed.rep, slots, Ref(0), dict)
     )
 end
-# Seeds a float `Vector`'s one block directly, as the `IdDict` above would allocate. Partials
-# of its spare capacity keep their values.
+# Seed a float vector directly to avoid allocating an `IdDict`. Partials of its spare
+# capacity keep their values.
 @inline function basis_lifted!!(
     seed::Lifted{Vector{T},N,<:NDualArray}, slots::NTuple{N,Int}
 ) where {T<:IEEEFloat,N}

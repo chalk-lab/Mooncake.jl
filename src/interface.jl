@@ -1378,24 +1378,51 @@ end
     return y, tangent_to_friendly!!(cache.friendly_gradients, (f, x), native_gradients)
 end
 
-# Slot for `x` on the partials of `s`, or on fresh ones if those do not fit.
-@inline function _reseat(s::Lifted{P,W}, x::P) where {P<:Vector,W}
-    block = getfield(tangent(s), :partials_block)
-    _is_same_layout(x, block, W) || return zero_lifted(Val(W), x)::typeof(s)
-    return typeof(s)(x, typeof(tangent(s))(x, block))
+"""
+    zero_lifted!!(::Val{N}, x, s)
+
+Return a slot equal to `zero_lifted(Val(N), x)`, reusing the partials of `s` if they fit.
+`s` is `nothing` or a slot whose partials may be overwritten: use only the returned slot.
+Partials are reused for a `Vector` of the same layout, and otherwise only for the same `x`.
+"""
+zero_lifted!!(w::Val, x, ::Nothing) = zero_lifted(w, x)
+@inline function zero_lifted!!(w::Val{N}, x::P, s::Lifted{P,N}) where {N,P}
+    fits = P <: Vector || primal(s) === x
+    v = fits ? _zero_lifted_internal!!(w, x, tangent(s)) : nothing
+    return isnothing(v) ? zero_lifted(w, x)::typeof(s) : typeof(s)(x, v)
 end
 
-# Zero the partials `v` of `f`, or return `false` if they need a new lift with `x`: `v` holds
-# mutable values, or an array that was resized or shares storage with `x`.
-@inline _rezero!(v, _) = isbits(v)
-@inline _rezero!(v::ImmutableDual, x) = _rezero!(v.fields, x)
-@inline _rezero!(v::Union{Tuple,NamedTuple}, x) = all(map(vi -> _rezero!(vi, x), values(v)))
-@inline function _rezero!(v::NDualArray{<:Any,W,<:Any,<:Array}, x) where {W}
+# The forward value `v` with zero partials, or `nothing` if they cannot be reused.
+@inline function _zero_lifted_internal!!(w::Val, x, v)
+    return isbits(v) ? _zero_dual_internal(w, x, NoCache()) : nothing
+end
+@inline function _zero_lifted_internal!!(w::Val, x, v::ImmutableDual)
+    fields = _zero_lifted_internal!!(w, x, v.fields)
+    return isnothing(fields) ? nothing : typeof(v)(fields)
+end
+@inline function _zero_lifted_internal!!(w::Val, x, v::PossiblyUninitTangent)
+    u = _zero_lifted_internal!!(w, x, val(v))
+    return isnothing(u) ? nothing : typeof(v)(u)
+end
+# Unrolled: a tuple of values that may each be `nothing` would allocate.
+@generated function _zero_lifted_internal!!(w::Val, x, v::Union{Tuple,NamedTuple})
+    vs = [Symbol(:v, i) for i in 1:fieldcount(v)]
+    steps = map(eachindex(vs), vs) do i, vi
+        quote
+            isdefined(x, $i) || return nothing
+            $vi = _zero_lifted_internal!!(w, getfield(x, $i), v[$i])
+            isnothing($vi) && return nothing
+        end
+    end
+    return Expr(:block, Expr(:meta, :inline), steps..., :(return $v(($(vs...),))))
+end
+@inline function _zero_lifted_internal!!(
+    ::Val, x, v::NDualArray{<:Any,W,<:Any,<:Array}
+) where {W}
     block = getfield(v, :partials_block)
-    _is_same_layout(v.primal, block, W) && _storage_id(v.primal) !== _storage_id(x) ||
-        return false
-    fill!(block, zero(eltype(block)))
-    return true
+    _is_same_layout(x, block, W) || return nothing
+    fill!(Nfwd._block_storage(block), zero(eltype(block)))
+    return typeof(v)(x, block)
 end
 
 # Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned partials without
@@ -1410,6 +1437,7 @@ function value_and_gradient!!(
     )
     _, arg_seeds, grad_bufs = seed
     W = _lifted_width(first(arg_seeds))
+    ws = map(s -> Val(_lifted_width(s)), arg_seeds)
     f_slot = Lifted{F,W}(f, NoDual())
     _check_fits_cache(cache, (f, xs...))
     _is_owned_by((f, xs...), cache) && _throw_prepared_cache_error(:owned)
@@ -1425,7 +1453,7 @@ function value_and_gradient!!(
     try
         for start in 1:W:total_dim
             start > 1 && foreach(deep_copyto!!, xs, saved)
-            seeds = arg_seeds = map(_reseat, arg_seeds, xs)
+            seeds = arg_seeds = map(zero_lifted!!, ws, xs, arg_seeds)
             offset = 0
             for i in 1:(M + 1)
                 basis_lifted!!(seeds[i], ntuple(k -> start + k - 1, Val(W)) .- offset)
@@ -1857,19 +1885,19 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     W = isnothing(x_seed) ? getfield(cache, :gradient_chunk_size) : _lifted_width(x_seed)
     x0 = isnothing(x_seed) ? copy(x) : copyto!(primal(x_seed), x)
     local y, J
+    joint = !(seed isa Tuple) || _is_possibly_aliased((f, x))
+    # Cache the slot of `f` again only if its arrays and `x` stay disjoint for the sweep:
+    # partials that share storage would do so even after the caller separates the arrays.
+    f_slot = joint ? nothing : first(seed)[]
+    joint || (first(seed)[] = nothing)
     for start_col in 1:W:total_dof
-        f_seed = seed isa Tuple ? first(seed)[] : nothing
-        if seed isa Tuple && tangent_type(F) === NoTangent
-            vf, x_seed = NoDual(), _reseat(x_seed, x)
-        elseif !isnothing(f_seed) && primal(f_seed) === f && _rezero!(tangent(f_seed), x)
-            vf, x_seed = tangent(f_seed), _reseat(x_seed, x)
+        if !joint
+            zeroed = zero_lifted!!(Val(W), f, f_slot)
+            zeroed === f_slot || (f_slot = zeroed)  # assigning allocates
+            vf, x_seed = tangent(zeroed), zero_lifted!!(Val(W), x, x_seed)
         else
             # One lift over `(f, x)` lets x's directions reach aliased captures in `f`.
             vf, vx = tangent(zero_lifted(Val(W), (f, x)))
-            # Partials of a `reshape` share storage, which the arrays may later cease to do.
-            seed isa Tuple &&
-                !_has_aliased_arrays(f) &&
-                (first(seed)[] = Lifted{F,W}(f, vf))
             x_seed = Lifted{typeof(x),W}(x, vx)
         end
         cols = ntuple(lane -> start_col + lane - 1, Val(W))
@@ -1901,7 +1929,9 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
         end
         # An in-place `f` must not compound across chunks or leak to the caller.
         copyto!(x, x0)
+        joint = joint || _is_possibly_aliased((f, x))
     end
+    joint || (first(seed)[] = f_slot)
     return y, J
 end
 
