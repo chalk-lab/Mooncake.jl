@@ -950,6 +950,7 @@ end
             # sum(f, ::CuComplexArray) — ComplexF32 variant
             case(_sum_f_cx_abs2, _rand(rng, ComplexF32, 16)),
             # GPU broadcasts on complex CuArrays
+            case(x -> sqrt.(x), CuArray(ComplexF32[4, 2 + 1im])),
             case(_bcast_cx_abs2, _rand(rng, ComplexF64, 16)),
             case(_bcast_cx_sin_re, _rand(rng, ComplexF64, 16)),
             case(_bcast_cx_mul_re, _rand(rng, ComplexF64, 16), _rand(rng, ComplexF64, 16)),

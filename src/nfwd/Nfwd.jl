@@ -1055,7 +1055,6 @@ Base.complex(re::NDual{T,N}, im::NDual{T,N}) where {T,N} = Complex{NDual{T,N}}(r
 # ── Complex{NDual} math — explicit GPU-safe implementations ───────────────────────
 # Julia's generic Complex math (sin, cos, exp, log, sqrt) calls float(T::Type) and
 # has isnan-guard branches that do not compile cleanly to PTX for custom T.
-# Explicit implementations use only NDual scalar ops and compile without issues.
 
 @inline function Base.abs(z::Complex{NDual{T,N}}) where {T,N}
     return hypot(real(z), imag(z))
@@ -1095,25 +1094,12 @@ end
     return Complex(log(hypot(a, b)), atan(b, a))
 end
 
-# sqrt(a + bi) = sqrt((|z|+a)/2) + i·sign(b)·sqrt((|z|-a)/2)
-# Construct the NDual arguments to sqrt directly with _pt_scale to avoid an
-# unnecessary NDual*NDual product-rule evaluation (the factor 0.5 has zero partials).
+# Compute the derivative from sqrt's value; differentiating the textbook formula
+# loses derivatives when its real square-root arguments cancel.
 @inline function Base.sqrt(z::Complex{NDual{T,N}}) where {T,N}
-    a, b = real(z), imag(z)
-    r = hypot(a, b)
-    half = T(0.5)
-    re = sqrt(
-        NDual{T,N}(
-            (r.value + a.value) * half, _pt_scale(_pt_add(r.partials, a.partials), half)
-        ),
-    )
-    im =
-        copysign(one(NDual{T,N}), b) * sqrt(
-            NDual{T,N}(
-                (r.value - a.value) * half, _pt_scale(_pt_sub(r.partials, a.partials), half)
-            ),
-        )
-    return Complex(re, im)
+    y = sqrt(_nfwd_dual_value(z))
+    dz = ntuple(k -> _nfwd_dual_partial(z, k), Val(N))
+    return _scalar_ndual(y, _pt_guarded_scale(dz, inv(2 * y)))
 end
 
 # tan(z) = sin(z)/cos(z)
