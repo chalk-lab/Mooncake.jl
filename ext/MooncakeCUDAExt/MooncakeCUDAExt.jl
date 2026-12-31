@@ -1048,6 +1048,30 @@ function rrule!!(
     return zero_fcodual(dot(px, py)), dot_pb!!
 end
 
+# Complex `transpose(x) * y` calls `cuBLAS.dotu`, so it never reaches the `dot` rule.
+@is_primitive MinimalCtx Tuple{
+    typeof(*),Transpose{T,<:CuArray{T,1}},CuArray{T,1}
+} where {T<:LinearAlgebra.BlasComplex}
+function frule!!(
+    ::Dual{typeof(*)}, x::Dual{<:Transpose{T,<:CuArray{T,1}}}, y::Dual{<:CuArray{T,1}}
+) where {T<:LinearAlgebra.BlasComplex}
+    px, dx = arrayify(x)
+    py, dy = arrayify(y)
+    return Dual(px * py, dx * py + px * dy)
+end
+function rrule!!(
+    ::CoDual{typeof(*)}, x::CoDual{<:Transpose{T,<:CuArray{T,1}}}, y::CoDual{<:CuArray{T,1}}
+) where {T<:LinearAlgebra.BlasComplex}
+    px, dx = arrayify(x)
+    py, dy = arrayify(y)
+    function dotu_pb!!(dz)
+        parent(dx) .+= dz .* conj.(py)
+        dy .+= dz .* conj.(parent(px))
+        return NoRData(), NoRData(), NoRData()
+    end
+    return zero_fcodual(px * py), dotu_pb!!
+end
+
 # Catch-all error rules for GPU reductions that use opaque CUDA kernels.
 # These ops are differentiable in principle but lack explicit rules.
 const _UNIMPL_MSG = "Add a new rule or open an issue at https://github.com/chalk-lab/Mooncake.jl."
