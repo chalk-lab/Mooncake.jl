@@ -106,8 +106,8 @@ end
 ## Broadcasts
 ##
 
-# Leaves are `Array`s and scalars. At each output element, the cotangent goes back through
-# the derivative coefficients of every call.
+# Leaves are `Array`s and scalars. Lanes go forward, and the cotangent back, through the
+# derivative coefficients of every call at each output element.
 
 # ── Eligibility ───────────────────────────────────────────────────────────────
 
@@ -140,7 +140,7 @@ function _bcast_eltype(::Type{B}) where {B<:Broadcasted{<:DefaultArrayStyle}}
 end
 
 function _is_primitive(
-    ::Type{DefaultCtx}, ::Type{ReverseMode}, ::Type{Tuple{typeof(materialize),B}}
+    ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{Tuple{typeof(materialize),B}}
 ) where {D,B<:Broadcasted{DefaultArrayStyle{D}}}
     return D > 0 && _bcast_eltype(B) <: _BcastFloat && tangent_type(B) != NoTangent
 end
@@ -180,6 +180,34 @@ function _bcast_inner_coefs(::Type{A}) where {A<:Tuple}
     end
 end
 
+# The derivatives at `I`, one per lane. All are read before any is written, so that LLVM can
+# vectorise over the lanes without a proof that the output is apart from the inputs.
+@inline _bcast_jvp(x, v, cs, I, ::Val{N}) where {N} = ntuple(
+    k -> Nfwd._nfwd_dual_partial(v, k), Val(N)
+)
+@inline function _bcast_jvp(x::Extruded, v, cs, I, ::Val{N}) where {N}
+    i = @inbounds LinearIndices(x.x)[_bcast_index(x, I)]
+    block = Nfwd._block_storage(getfield(v, :partials_block))
+    return ntuple(k -> @inbounds(block[Nfwd._lane_index(v, i, k)]), Val(N))
+end
+@generated function _bcast_jvp(
+    bc::Broadcasted{<:Any,<:Any,<:Any,A}, v, cs, I, ::Val{N}
+) where {A<:Tuple,N}
+    dxs = map(enumerate(_bcast_inner_coefs(A))) do (i, csi)
+        return :(_bcast_jvp(bc.args[$i], vs[$i], $csi, I, Val(N)))
+    end
+    dys = map(1:N) do k
+        terms = map(i -> :(_scalarrule_times(cs[$i], dxs[$i][$k])), eachindex(dxs))
+        return :(+($(terms...)))
+    end
+    return quote
+        $(Expr(:meta, :inline))
+        vs = _bcast_args(bc, v)
+        dxs = ($(dxs...),)
+        return ($(dys...),)
+    end
+end
+
 # Add the cotangent `dy` at `I` to the arrays' `dx`, and return the rdata plus the scalars'.
 @inline _bcast_vjp(x, dx, r, cs, dy, I) = r
 @inline function _bcast_vjp(x::FloatOrComplex, dx, r, cs, dy, I)
@@ -206,6 +234,7 @@ end
 end
 @inline _bcast_project(::Type{T}, d) where {T} = convert(T, T <: Real ? real(d) : d)
 
+@inline _bcast_args(bc, v::ImmutableDual) = v.fields.args
 @inline _bcast_args(bc, dx::Union{FData,RData}) = dx.data.args
 @inline _bcast_args(bc, v) = map(_ -> v, bc.args)
 
@@ -215,6 +244,24 @@ end
     bc = Base.Broadcast.instantiate(p)
     y = similar(bc, Base.Broadcast.combine_eltypes(p.f, p.args))
     return Base.Broadcast.preprocess(nothing, bc), y
+end
+
+function frule!!(
+    ::Lifted{typeof(materialize),N}, x::Lifted{<:Broadcasted{<:DefaultArrayStyle},N}
+) where {N}
+    v = tangent(x)
+    bc, y = _bcast_prepare(primal(x))
+    out = NDualArray{eltype(y),N,ndims(y),typeof(y)}(y, Nfwd._allocate_block(Val(N), y))
+    block = Nfwd._block_storage(getfield(out, :partials_block))
+    @inbounds @simd for I in eachindex(bc)
+        y[I], cs = _bcast_eval(bc, I)
+        i = LinearIndices(y)[I]
+        dys = _bcast_jvp(bc, v, cs, I, Val(N))
+        for k in 1:N
+            block[Nfwd._lane_index(out, i, k)] = dys[k]
+        end
+    end
+    return Lifted{typeof(y),N}(y, out)
 end
 
 # Recomputing these coefficients in the pullback is cheaper than storing them.
@@ -278,7 +325,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         b(*, zeros(0), [1.0], 2.0),
     ]
     # The axes hold a `OneTo`, which only `unsafe_perturb` lets finite differences rebuild.
-    opts = (; unsafe_perturb=true, mode=ReverseMode)
+    opts = (; unsafe_perturb=true)
     return Any[(false, :stability, opts, materialize, bc) for bc in bcs], Any[]
 end
 

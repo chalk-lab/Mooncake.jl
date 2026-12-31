@@ -1,4 +1,4 @@
-using Mooncake: DefaultCtx, NDual, ReverseMode
+using Mooncake: DefaultCtx, Mode, NDual
 using Base: broadcasted, materialize
 
 @testset "broadcast_and_mapreduce" begin
@@ -18,7 +18,7 @@ using Base: broadcasted, materialize
         foldl((bc, _) -> broadcasted(+, bc, 1.0), 1:17; init=[1.0]),
     ]
         sig = Tuple{typeof(materialize),typeof(bc)}
-        @test !Mooncake._is_primitive(DefaultCtx, ReverseMode, sig)
+        @test !Mooncake._is_primitive(DefaultCtx, Mode, sig)
     end
 
     # Finite differences cannot reach these points.
@@ -38,6 +38,14 @@ using Base: broadcasted, materialize
         dx_rev, d1 = tangent(cbc).data.args[1].data.args[1], tangent(cbc).data.args[2]
         @test dx_rev ≈ [0.0, dx]
         @test d1 == [0.0, 1.0]
+        # One active lane beside a zero one.
+        g = v -> f.(v, n...)
+        rule = Mooncake.build_frule(g, [x]; chunk_size=2)
+        slot = Mooncake.zero_lifted(Val(2), [x])
+        getfield(tangent(slot), :partials_block)[1, 1] = 1.0
+        out = rule(Mooncake.zero_lifted(Val(2), g), slot)
+        @test primal(out) == f.([x], n...)
+        @test vec(getfield(tangent(out), :partials_block)) ≈ [dx, 0.0]
     end
 
     @testset "infinite derivative of a constant real part" begin
