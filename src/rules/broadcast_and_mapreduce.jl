@@ -632,6 +632,77 @@ function rrule!!(
     return zero_fcodual(y), sum_pb!!
 end
 
+# ── Extrema ───────────────────────────────────────────────────────────────────
+
+const _ReduceExtremum = Union{typeof(max),typeof(min),typeof(Base._extrema_rf)}
+
+function _is_primitive(
+    ::Type{DefaultCtx},
+    ::Type{<:Mode},
+    ::Type{Tuple{_MapReduce,F,O,Base._InitialValue,A,Colon}},
+) where {F,O<:_ReduceExtremum,D,A<:AbstractArray{<:Any,D}}
+    G = O <: typeof(Base._extrema_rf) ? fieldtype(F, :f) : F
+    return _map_eltype(G, Val(D), A) <: _BcastReal
+end
+
+# The index of the last element at which `f` has the maximum `y`, or of the first for `min`.
+function _extremum_index(op, f, x, y)
+    inds = op === max ? reverse(eachindex(x)) : eachindex(x)
+    for i in inds
+        isequal(f(@inbounds x[i]), y) && return CartesianIndices(x)[i]
+    end
+    # `f` can round differently here than in Base's loop.
+    better(i, j) = isequal(op(f(x[i]), f(x[j])), f(x[i])) ? i : j
+    return CartesianIndices(x)[foldl(better, inds; init=first(inds))]
+end
+@inline function _extremum(op, f, x, y)
+    bc, I = _map_broadcast(f, axes(x), x), _extremum_index(op, f, x, y)
+    return bc, last(_bcast_eval(bc, I)), I
+end
+@inline function _extremum_jvp(op, f, x, y, N::Val)
+    bc, cs, I = _extremum(op, f, primal(x), y)
+    return map(dy -> oftype(y, dy), _bcast_jvp(bc, (tangent(x),), cs, I, N))
+end
+@inline function _extremum_jvp(::typeof(Base._extrema_rf), f, x, y, N::Val)
+    los = _extremum_jvp(min, f.f, x, first(y), N)
+    return map(tuple, los, _extremum_jvp(max, f.f, x, last(y), N))
+end
+@inline function _extremum_vjp(op, f, x, y, dy)
+    bc, cs, I = _extremum(op, f, primal(x), y)
+    return _bcast_vjp(bc, (tangent(x),), NoRData(), cs, dy, I)
+end
+@inline function _extremum_vjp(::typeof(Base._extrema_rf), f, x, y, dy)
+    _extremum_vjp(min, f.f, x, first(y), first(dy))
+    return _extremum_vjp(max, f.f, x, last(y), last(dy))
+end
+
+function frule!!(
+    ::Lifted{_MapReduce,N},
+    f::Lifted,
+    op::Lifted{<:_ReduceExtremum},
+    init::Lifted,
+    x::Lifted,
+    ::Lifted{Colon},
+) where {N}
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), primal(x), :)
+    return lift_lanes(y, _extremum_jvp(primal(op), primal(f), x, y, Val(N)))
+end
+function rrule!!(
+    ::CoDual{_MapReduce},
+    f::CoDual,
+    op::CoDual{<:_ReduceExtremum},
+    init::CoDual,
+    x::CoDual,
+    ::CoDual{Colon},
+)
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), primal(x), :)
+    function extremum_pb!!(dy)
+        _extremum_vjp(primal(op), primal(f), x, y, dy)
+        return ntuple(_ -> NoRData(), Val(6))
+    end
+    return zero_fcodual(y), extremum_pb!!
+end
+
 function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     rng = rng_ctor(123)
     b = Base.broadcasted
@@ -694,6 +765,13 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     end
     for (f, x) in ((exp, z), (sin, view(X, 1:1, :)))
         push!(cases, (flags..., (; mode=ReverseMode), reduce_args(f, +, x)...))
+    end
+    for (f, op, x) in (
+        (identity, max, x),
+        (exp, min, X'),
+        (Base.ExtremaMap(cos), Base._extrema_rf, view(X, 1:1, :)),
+    )
+        push!(cases, (flags..., nothing, reduce_args(f, op, x)...))
     end
     return cases, Any[]
 end

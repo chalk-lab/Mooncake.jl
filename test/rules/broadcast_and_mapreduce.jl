@@ -114,6 +114,24 @@ Mooncake.scalarrule_internal(f::Base.Fix1{typeof(*),Float64}, x::Float64) = f(x)
         @test vec(getfield(tangent(out), :partials_block)) ≈ [dx, 0.0]
     end
 
+    @testset "ties and `NaN`s in $x" for (x, lo, hi) in [
+        ([2.0, 2.0, 1.0, 1.0], 3, 2),
+        ([-0.0, 0.0, -0.0, 0.0], 1, 4),
+        ([1.0, NaN, NaN, 2.0], 2, 3),
+    ]
+        for f in (x -> maximum(x) - minimum(x), x -> -(reverse(extrema(x))...)),
+            prepare in (Mooncake.prepare_gradient_cache, Mooncake.prepare_derivative_cache)
+
+            g = Mooncake.value_and_gradient!!(prepare(f, x), f, x)[2][2]
+            @test g == (1:4 .== hi) - (1:4 .== lo)
+        end
+    end
+
+    @testset "`f` rounds differently in Base's loop" begin
+        x, y = [4.0, 3.0], prevfloat(16.0)
+        @test Mooncake._extremum_index(max, abs2, x, y) == CartesianIndex(1)
+    end
+
     @testset "values are Base's: $f, $T" for f in (cos, exp, sin, tanh),
         T in (Float32, Float64)
 
