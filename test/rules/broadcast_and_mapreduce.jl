@@ -6,7 +6,10 @@ using Base: broadcasted, materialize
 
     @testset "ordinary path for $(typeof(bc))" for bc in [
         broadcasted(x -> 2x, [1.0]),
-        broadcasted(cos, [1.0]),
+        broadcasted(cbrt, [1.0]),
+        broadcasted(>, [1.0], 0.0),
+        broadcasted(!, [1.0]),
+        broadcasted(ifelse, true, [1.0], 0),
         broadcasted(exp, view([1.0], :)),
         broadcasted(exp, [1]),
         broadcasted(exp, Float16[1]),
@@ -27,6 +30,16 @@ using Base: broadcasted, materialize
         (exp, (1000.0,), Inf),
         (tanh, (20.0,), 4exp(-40.0)),
         (abs2, (0.0,), 0.0),
+        (abs, (0.0,), 0.0),
+        (inv, (0.0,), -Inf),
+        (/, (1.0, 3.0f0), 1 / 3),
+        (log, (0.0,), Inf),
+        (max, (0.0, 0.0), 0.0),
+        (max, (1.0, NaN), 0.0),
+        (min, (0.0, 0.0), 1.0),
+        (clamp, (0.0, 0.0, 1.0), 0.0),
+        (clamp, (0.0, 0, 1), 1.0),
+        (min, (1e300, typemax(Int)), 0.0),
         (^, (1e200, 2), 2e200),
         (^, (2.0, typemin(Int)), typemin(Int) * (2.0^typemin(Int) / 2)),
         (^, (2.0, typemin(Int) + 1), 0.0),
@@ -34,7 +47,7 @@ using Base: broadcasted, materialize
         bc = broadcasted(+, broadcasted(f, [x, x], n...), [1.0, 1.0])
         cbc = zero_fcodual(bc)
         y, pb!! = rrule!!(zero_fcodual(materialize), cbc)
-        @test primal(y) == materialize(bc)
+        @test isequal(primal(y), materialize(bc))
         tangent(y) .= [0.0, 1.0]
         pb!!(NoRData())
         dx_rev, d1 = tangent(cbc).data.args[1].data.args[1], tangent(cbc).data.args[2]
@@ -46,14 +59,25 @@ using Base: broadcasted, materialize
         slot = Mooncake.zero_lifted(Val(2), [x])
         getfield(tangent(slot), :partials_block)[1, 1] = 1.0
         out = rule(Mooncake.zero_lifted(Val(2), g), slot)
-        @test primal(out) == f.([x], n...)
+        @test isequal(primal(out), f.([x], n...))
         @test vec(getfield(tangent(out), :partials_block)) ≈ [dx, 0.0]
     end
 
-    @testset "values are Base's: $f, $T" for f in (exp, sin, tanh), T in (Float32, Float64)
+    @testset "values are Base's: $f, $T" for f in (cos, exp, sin, tanh),
+        T in (Float32, Float64)
+
         x = randn(StableRNG(1), T, 10^4) .* 10
         y, _ = rrule!!(zero_fcodual(materialize), zero_fcodual(broadcasted(f, x)))
         @test primal(y) == map(f, x)
+    end
+
+    @testset "an inactive branch with an infinite derivative" begin
+        f = x -> sum(ifelse.(x .> 0, log.(x), x) .+ sqrt.(x .* 1 .* (x .> 0)))
+        x = [0.0, 2.0]
+        for prepare in (Mooncake.prepare_gradient_cache, Mooncake.prepare_derivative_cache)
+            @test Mooncake.value_and_gradient!!(prepare(f, x), f, x)[2][2] ≈
+                [1.0, 0.5 + 0.5 / sqrt(2)]
+        end
     end
 
     @testset "infinite derivative of a constant real part" begin

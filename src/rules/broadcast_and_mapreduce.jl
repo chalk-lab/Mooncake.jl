@@ -27,6 +27,7 @@ using Base.Broadcast: Broadcasted, DefaultArrayStyle, Extruded, materialize
 # `real`, or `nothing` for none. Without a rule for these types, it returns `nothing`.
 scalarrule_internal(@nospecialize(f), @nospecialize(xs...)) = nothing
 
+const _ScalarRuleZero = Union{map(typeof, (!, &, |, <, <=, >, >=, ==, !=))...}
 const _ScalarRuleLinear = Union{map(typeof, (conj, imag, real))...}
 
 @inline scalarrule_internal(f::typeof(+), xs::Number...) = f(xs...), map(_ -> Val(1), xs)
@@ -36,19 +37,47 @@ const _ScalarRuleLinear = Union{map(typeof, (conj, imag, real))...}
 @inline scalarrule_internal(f::_ScalarRuleLinear, x::Number) = f(x), (f,)
 @inline scalarrule_internal(f::typeof(abs2), x::Real) = f(x), (2x,)
 @inline scalarrule_internal(f::typeof(abs2), x::Complex) = f(x), ((real, 2conj(x)),)
-@inline scalarrule_internal(f::typeof(*), x::Number) = f(x), (Val(1),)
+@inline function scalarrule_internal(f::Union{map(typeof, (*, max, min))...}, x::Number)
+    return f(x), (Val(1),)
+end
 @inline function scalarrule_internal(f::typeof(*), x::Number, y::Number)
     z = f(x, y)
     return z, (_scalarrule_float(z, y), _scalarrule_float(z, x))
 end
-@inline function scalarrule_internal(f::typeof(*), x::Number, y::Number, zs::Number...)
+@inline function scalarrule_internal(
+    f::Union{map(typeof, (*, max, min))...}, x::Number, y::Number, zs::Number...
+)
     xy, (cx, cy) = scalarrule_internal(f, x, y)
     out, (c, cs...) = scalarrule_internal(f, xy, zs...)
-    return out, (c * cx, c * cy, cs...)
+    return out, (_scalarrule_compose(c, cx), _scalarrule_compose(c, cy), cs...)
 end
 @inline function scalarrule_internal(f::typeof(/), x::Number, y::Number)
     z = f(x, y)
     return z, (inv(_scalarrule_float(z, y)), -(z / y))
+end
+@inline function scalarrule_internal(f::_ScalarRuleZero, xs::Real...)
+    return f(xs...), map(_ -> nothing, xs)
+end
+@inline scalarrule_internal(f::typeof(abs), x::Real) = f(x), (sign(x),)
+@inline scalarrule_internal(f::typeof(inv), x::Real) = (y=f(x); (y, (-(y * y),)))
+@inline function scalarrule_internal(f::typeof(ifelse), c::Bool, x::Real, y::Real)
+    return f(c, x, y), (nothing, c, !c)
+end
+@inline scalarrule_internal(f::typeof(max), x::Real, y::Real) =
+    (c=Nfwd._ndual_pick_max(promote(x, y)...); (f(x, y), (c, !c)))
+@inline scalarrule_internal(f::typeof(min), x::Real, y::Real) =
+    (c=Nfwd._ndual_pick_min(promote(x, y)...); (f(x, y), (c, !c)))
+@inline function scalarrule_internal(f::typeof(clamp), x::Real, lo::Real, hi::Real)
+    # At a bound, the rule for equal types gives the derivative to the bound, and Base's
+    # code, which is differentiated for other types, gives it to `x`.
+    equal = typeof(x) === typeof(lo) === typeof(hi)
+    at_lo = equal ? x <= lo : (x < lo) & !(x > hi)
+    at_hi = equal ? !at_lo & (x >= hi) : x > hi
+    return f(x, lo, hi), (!(at_lo | at_hi), at_lo, at_hi)
+end
+@inline function scalarrule_internal(f::typeof(muladd), x::Real, y::Real, z::Real)
+    out = f(x, y, z)
+    return out, (_scalarrule_float(out, y), _scalarrule_float(out, x), Val(1))
 end
 @inline function scalarrule_internal(f::typeof(^), x::Integer, n::Integer)
     return f(x, n), (nothing, nothing)
@@ -76,7 +105,22 @@ end
     y = @inline exp(x)
     return y, (y,)
 end
-# Without the inlining here, `sincos` can differ from `sin` in the last bit.
+@inline scalarrule_internal(f::typeof(exp2), x::Real) =
+    (y=f(x); (y, (y * oftype(y, log(2)),)))
+@inline scalarrule_internal(f::typeof(exp10), x::Real) =
+    (y=f(x); (y, (y * oftype(y, log(10)),)))
+@inline scalarrule_internal(f::typeof(expm1), x::Real) = f(x), (exp(x),)
+@inline scalarrule_internal(f::typeof(log), x::Real) = f(x), (inv(x),)
+@inline scalarrule_internal(f::typeof(log1p), x::Real) = f(x), (inv(1 + x),)
+@inline scalarrule_internal(f::typeof(log2), x::Real) =
+    (y=f(x); (y, (inv(x * oftype(y, log(2))),)))
+@inline scalarrule_internal(f::typeof(log10), x::Real) =
+    (y=f(x); (y, (inv(x * oftype(y, log(10))),)))
+# Without the inlining here, `sincos` can differ from `sin` or `cos` in the last bit.
+@inline function scalarrule_internal(::typeof(cos), x::Real)
+    s, c = @inline sincos(x)
+    return c, (-s,)
+end
 @inline function scalarrule_internal(::typeof(sin), x::Number)
     s, c = @inline sincos(x)
     return s, (c,)
@@ -107,16 +151,24 @@ end
 # take just that, so that they do not widen one, and as floats they cannot overflow there.
 @inline _scalarrule_float(z, x) = x * one(real(z))
 @inline _scalarrule_float(z, x::Integer) = oftype(float(real(z)), x)
+# A condition stays a strong zero, also beside an infinite derivative.
+@inline _scalarrule_float(z, x::Bool) = x
 
 # `c * d` for a derivative `d`, which stays zero when `c` is not finite.
 @inline _scalarrule_times(c::Number, d::FloatOrComplex) = nan_tangent_guard(d, c * d)
 @inline function _scalarrule_times(c::IEEEFloat, d::Complex{<:IEEEFloat})
     return complex(_scalarrule_times(c, real(d)), _scalarrule_times(c, imag(d)))
 end
+@inline _scalarrule_times(c::Bool, d::FloatOrComplex) = ifelse(c, d, zero(d))
 @inline _scalarrule_times(::Val{s}, d::FloatOrComplex) where {s} = s * d
 @inline _scalarrule_times(f::_ScalarRuleLinear, d) = f(d)
 @inline _scalarrule_times(c::Tuple, d) = _scalarrule_times(c[1], _scalarrule_times(c[2], d))
 @inline _scalarrule_times(c, d) = false  # an integer argument has no derivative
+
+# The product of two coefficients, where a condition stays a strong zero.
+@inline _scalarrule_compose(c, cx) = (cx, c)
+@inline _scalarrule_compose(c::FloatOrComplex, cx::FloatOrComplex) = c * cx
+@inline _scalarrule_compose(c::Bool, cx::Bool) = c & cx
 
 # The adjoint of a derivative, for the cotangent of the argument.
 @inline _scalarrule_adjoint(c) = c
@@ -240,6 +292,8 @@ end
     @inbounds dx[i] += _bcast_project(eltype(dx), dy)
     return r
 end
+# A cotangent of `false` comes from below a condition.
+@inline _bcast_vjp(bc::Broadcasted, dx, r, cs, ::Bool, I) = r
 @generated function _bcast_vjp(
     bc::Broadcasted{<:Any,<:Any,<:Any,A}, dx, r, cs, dy, I
 ) where {A<:Tuple}
@@ -288,7 +342,10 @@ end
 
 # Recomputing these coefficients in the pullback is cheaper than storing them.
 const _BcastCheap = Union{
-    _ScalarRuleLinear,map(typeof, (+, -, *, /, abs2, identity, Base.literal_pow))...
+    _ScalarRuleZero,
+    _ScalarRuleLinear,
+    map(typeof, (+, -, *, /, abs, abs2, clamp, identity, ifelse, inv, max, min, muladd))...,
+    typeof(Base.literal_pow),
 }
 _bcast_ischeap(::Type) = true
 Base.@assume_effects :foldable function _bcast_ischeap(::Type{B}) where {B<:Broadcasted}
@@ -336,10 +393,16 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         b(/, b(-, b(-, x, y)), b(+, 2.0f0, square(y32))),
         b(+, b(*, x, b(+, 2, 1)), b(*, 0x02, Int8(-1), y, b(^, true, 3))),
         b(+, b(real, b(*, z, w, 2.0 + im)), b(imag, b(conj, z)), b(abs2, b(/, x, w))),
+        # Conditions, whose arguments get no derivative, and an integer inside a call.
+        b(ifelse, b(&, b(>, x, 0.5), b(!, b(<, b(imag, b(*, z, w)), 0))), b(inv, x), y),
+        b(muladd, b(max, x, 0.5, y), b(abs, b(-, b(min, y, x))), b(+, 2, 3)),
+        b(clamp, b(*, 2, x), y, 1.2),
         # Stored coefficients.
         b(tanh, b(+, b(sin, x), b(exp, b(sqrt, y)))),
         b(+, b(^, x, y), b(^, y, 3), b(^, 2, x)),
         b(*, b(exp, z), b(sin, w), b(sqrt, b(*, z, x))),
+        b(+, b(cos, x), b(exp2, x), b(exp10, y), b(expm1, x)),
+        b(+, b(log, x), b(log1p, x), b(log2, y), b(log10, x)),
         # One array twice, singleton expansion, explicit axes and no elements.
         b(*, x, x),
         b(+, b(*, rand(rng, 2, 1, 3), rand(rng, 1, 2)), 0.4),
