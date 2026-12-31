@@ -16,7 +16,7 @@
 # - fail, if `f` does not accept the number type used to differentiate it.
 #
 
-using Base.Broadcast: Broadcasted, DefaultArrayStyle, Extruded, materialize
+using Base.Broadcast: Broadcasted, DefaultArrayStyle, Extruded, materialize, materialize!
 
 ##
 ## Derivatives of scalar functions
@@ -231,6 +231,20 @@ function _is_primitive(
     return D > 0 && _bcast_eltype(B) <: _BcastFloat && tangent_type(B) != NoTangent
 end
 
+# A view through a `Vector` of indices could take several values at one address.
+const _BcastDest{T} = Union{
+    Array{T},SubArray{T,<:Any,<:Array,<:Tuple{Vararg{Union{Int,_BcastRange}}}}
+}
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{Tuple{typeof(materialize!),A,B}}
+) where {T<:_BcastFloat,A<:_BcastDest{T},D,B<:Broadcasted{DefaultArrayStyle{D}}}
+    return isconcretetype(A) &&
+           isconcretetype(T) &&
+           # Views and adjoints with more dimensions than `A` would fail in `_bcast_at`.
+           ndims(A) >= max(D, 1) &&
+           _bcast_eltype(B) <: (T <: Complex ? Number : Real)
+end
+
 # ── One output element ────────────────────────────────────────────────────────
 
 # Tuples are walked by recursion: inference gives up on nested broadcasts under `map`.
@@ -401,22 +415,53 @@ end
     return Base.Broadcast.preprocess(nothing, bc), y
 end
 
+# `dest .= p` prepared twice: with `p`'s own arrays, which locate the derivatives, and, as
+# in Base, with copies of the arrays that share memory with `dest`, to read values from.
+@inline function _bcast_unalias(dest, p::Broadcasted)
+    bc = Base.Broadcast.instantiate(Broadcasted(p.style, p.f, p.args, axes(dest)))
+    return Base.Broadcast.preprocess(nothing, bc), Base.Broadcast.preprocess(dest, bc)
+end
+
+@inline function _bcast_jvps!(y, dy, vals, bc, v, ::Val{N}) where {N}
+    @inbounds @simd for I in eachindex(bc)
+        y[I], cs = _bcast_eval(vals, I)
+        dual, i = _bcast_at(y, dy, I)
+        block = Nfwd._block_storage(getfield(dual, :partials_block))
+        dys = _bcast_jvp(bc, v, cs, I, Val(N))
+        for k in 1:N
+            block[Nfwd._lane_index(dual, i, k)] = dys[k]
+        end
+    end
+    return nothing
+end
+
 function frule!!(
     ::Lifted{typeof(materialize),N}, x::Lifted{<:Broadcasted{<:DefaultArrayStyle},N}
 ) where {N}
-    v = tangent(x)
     bc, y = _bcast_prepare(primal(x))
     out = NDualArray{eltype(y),N,ndims(y),typeof(y)}(y, Nfwd._allocate_block(Val(N), y))
-    block = Nfwd._block_storage(getfield(out, :partials_block))
-    @inbounds @simd for I in eachindex(bc)
-        y[I], cs = _bcast_eval(bc, I)
-        i = LinearIndices(y)[I]
-        dys = _bcast_jvp(bc, v, cs, I, Val(N))
-        for k in 1:N
-            block[Nfwd._lane_index(out, i, k)] = dys[k]
-        end
-    end
+    _bcast_jvps!(y, out, bc, bc, tangent(x), Val(N))
     return Lifted{typeof(y),N}(y, out)
+end
+function frule!!(
+    ::Lifted{typeof(materialize!),N},
+    dest::Lifted{<:_BcastDest,N},
+    x::Lifted{<:Broadcasted{<:DefaultArrayStyle},N},
+) where {N}
+    y, dy = primal(dest), tangent(dest)
+    bc, vals = _bcast_unalias(y, primal(x))
+    if vals === bc
+        _bcast_jvps!(y, dy, vals, bc, tangent(x), Val(N))
+    else
+        # `tangent(x)` shares memory with `dy`, so compute into `z` and `dz` first. If `f`
+        # throws, `dest` stays unchanged, but Base may have updated some elements already.
+        z = similar(y)
+        dz = zero_dual(Val(N), z)
+        _bcast_jvps!(z, dz, bc, bc, tangent(x), Val(N))
+        copied, _ = _bcast_unalias(y, Base.broadcasted(identity, z))
+        _bcast_jvps!(y, dy, copied, copied, (dz,), Val(N))
+    end
+    return dest
 end
 
 # Recomputing these coefficients in the pullback is cheaper than storing them.
@@ -432,11 +477,8 @@ Base.@assume_effects :foldable function _bcast_ischeap(::Type{B}) where {B<:Broa
     return all(_bcast_ischeap, fieldtypes(fieldtype(B, :args)))
 end
 
-function rrule!!(
-    ::CoDual{typeof(materialize)}, x::CoDual{P}
-) where {P<:Broadcasted{<:DefaultArrayStyle}}
-    dx = tangent(x)
-    bc, y = _bcast_prepare(primal(x))
+# Evaluate `bc` into `y`, and return the coefficients that the pullback needs stored.
+@inline function _bcast_evals!(y, bc, ::Type{P}) where {P}
     coefs = if _bcast_ischeap(P)
         nothing
     else
@@ -447,15 +489,43 @@ function rrule!!(
         y[I], cs = _bcast_eval(bc, I)
         coefs === nothing || (coefs[I] = cs)
     end
-    dy = zero(y)
-    function broadcast_pb!!(::NoRData)
-        r = zero_rdata_from_type(P)
-        if size(dy, 1) > 16 && _bcast_expanded(bc)
-            return NoRData(), _bcast_vjps_by_column(bc, dx, r, coefs, dy)
-        end
-        return NoRData(), _bcast_vjps(bc, dx, r, coefs, dy, eachindex(bc))
+    return coefs
+end
+# Add all the cotangents `dy`, and return the rdata.
+@inline function _bcast_pullback(bc, dx, ::Type{P}, coefs, dy) where {P}
+    r = zero_rdata_from_type(P)
+    if size(dy, 1) > 16 && _bcast_expanded(bc)
+        return _bcast_vjps_by_column(bc, dx, r, coefs, dy)
     end
+    return _bcast_vjps(bc, dx, r, coefs, dy, eachindex(bc))
+end
+
+function rrule!!(
+    ::CoDual{typeof(materialize)}, x::CoDual{P}
+) where {P<:Broadcasted{<:DefaultArrayStyle}}
+    dx = tangent(x)
+    bc, y = _bcast_prepare(primal(x))
+    coefs = _bcast_evals!(y, bc, P)
+    dy = zero(y)
+    broadcast_pb!!(::NoRData) = NoRData(), _bcast_pullback(bc, dx, P, coefs, dy)
     return CoDual(y, dy), broadcast_pb!!
+end
+function rrule!!(
+    ::CoDual{typeof(materialize!)}, dest::CoDual{<:_BcastDest}, x::CoDual{P}
+) where {P<:Broadcasted{<:DefaultArrayStyle}}
+    dx = tangent(x)
+    y, dy = arrayify(dest)
+    bc, vals = _bcast_unalias(y, primal(x))
+    old = copy(y)
+    coefs = _bcast_evals!(y, vals, P)
+    function broadcast!_pb!!(::NoRData)
+        copyto!(y, old)
+        # `dx` can share memory with `dy`, so move its cotangents to the spare array.
+        d = copyto!(old, dy)
+        fill!(dy, zero(eltype(dy)))
+        return NoRData(), NoRData(), _bcast_pullback(bc, dx, P, coefs, d)
+    end
+    return dest, broadcast!_pb!!
 end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
@@ -495,16 +565,28 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     ]
     # The axes hold a `OneTo`, which only `unsafe_perturb` lets finite differences rebuild.
     opts = (; unsafe_perturb=true)
-    return Any[(false, :stability, opts, materialize, bc) for bc in bcs], Any[]
+    cases = Any[(false, :stability, opts, materialize, bc) for bc in bcs]
+    # Into an input, another precision, a view, and all of an array from a scalar.
+    dests = Any[
+        (x, b(*, x, y)),
+        (y32, b(sin, x)),
+        (view(X, 1:1, :), b(*, x', 0.5)),
+        (z, b(identity, 2.0)),
+    ]
+    append!(cases, (false, :stability, opts, materialize!, d, bc) for (d, bc) in dests)
+    return cases, Any[]
 end
 
 function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     fs = Any[
         # The pullback recomputes from `x`, which must hold its old value again.
         x -> (y=x .^ 2; x.=0; y),
-        # Inputs that share memory.
+        # Inputs that share memory with each other or with the destination.
         x -> view(x, 2:-1:1) .* x .* x',
-        # The ordinary path: closures, tuples and zero-dimensional arrays.
+        x -> (y=2x; y.=view(y, 2:-1:1) .* x; view(y, 2:2) .+= view(y, 1:1); y .*= y; y),
+        # The ordinary path: more dimensions than the destination, closures, tuples and
+        # zero-dimensional arrays.
+        x -> (y=copy(x); y.=view(reshape(x, 2, 1, 1),:,:,(1:1)) .* x; y),
         x -> (y=exp.(x); y .*= x; (a -> a * x[1]).(y)),
         x -> x .* Ref(2.0) .+ (1.0, 2.0),
         x -> fill(x[1]) .+ 2.0,

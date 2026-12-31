@@ -1,5 +1,5 @@
 using Mooncake: DefaultCtx, Mode, NDual
-using Base: broadcasted, materialize
+using Base: broadcasted, materialize, materialize!
 
 @testset "broadcast_and_mapreduce" begin
     TestUtils.run_rule_test_cases(StableRNG, Val(:broadcast_and_mapreduce))
@@ -23,6 +23,17 @@ using Base: broadcasted, materialize
         foldl((bc, _) -> broadcasted(+, bc, 1.0), 1:17; init=[1.0]),
     ]
         sig = Tuple{typeof(materialize),typeof(bc)}
+        @test !Mooncake._is_primitive(DefaultCtx, Mode, sig)
+    end
+
+    @testset "ordinary path into $(typeof(dest))" for (dest, x) in [
+        (view([1.0], [1, 1]), 1.0),
+        (fill(1.0), 1.0),
+        ([1], 1.0),
+        ([1.0], 1.0im),
+        (Union{Float32,Float64}[1.0], 1.0),
+    ]
+        sig = Tuple{typeof(materialize!),typeof(dest),typeof(broadcasted(identity, x))}
         @test !Mooncake._is_primitive(DefaultCtx, Mode, sig)
     end
 
