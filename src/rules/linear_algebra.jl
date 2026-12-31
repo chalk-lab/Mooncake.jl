@@ -394,6 +394,54 @@ function _ldiv_nonsquare(A, dA, B_dB::CoDual{<:AbstractVecOrMat{P}}) where {P}
     return CoDual(x, dx), ldiv_nonsquare_pb!!
 end
 
+# These drop the derivative with respect to `p` where `2p` is an integer. Forward mode
+# restores it, but throws where `log(A)` is infinite or cannot be represented.
+for f in (:integerpow, :schurpow)
+    @eval @mooncake_overlay function LinearAlgebra.$f(
+        A::AbstractMatrix{T}, p::IEEEFloat
+    ) where {T}
+        r = invoke(LinearAlgebra.$f, Tuple{AbstractMatrix{T},Any}, A, p)
+        return isinteger(2p) ? _restore_power_exponent(r, A, p) : r
+    end
+end
+
+_restore_power_exponent(r::AbstractMatrix, A::AbstractMatrix, p::IEEEFloat) = r
+@is_primitive MinimalCtx Tuple{
+    typeof(_restore_power_exponent),AbstractMatrix,AbstractMatrix,IEEEFloat
+}
+function frule!!(
+    ::Lifted{typeof(_restore_power_exponent)},
+    r::Lifted{<:AbstractMatrix,N},
+    A::Lifted{<:AbstractMatrix},
+    p::Lifted{<:IEEEFloat},
+) where {N}
+    all(k -> iszero(tangent(p, k)), 1:N) && return r
+    R, X = primal(r), primal(A)
+    L = log(X)
+    (!Base.mightalias(R, X) && all(isfinite, L) && (eltype(R) <: Complex || isreal(L))) ||
+        throw(ArgumentError("Cannot represent this matrix exponent direction."))
+    G = R * L
+    for k in 1:N
+        dp = tangent(p, k)
+        iszero(dp) && continue
+        dR = tangent_view(r, k)
+        dR = dR isa Union{Symmetric,Hermitian} ? parent(dR) : dR
+        dR .+= dp .* G
+    end
+    return r
+end
+function rrule!!(
+    ::CoDual{typeof(_restore_power_exponent)},
+    r::CoDual{<:AbstractMatrix},
+    A::CoDual{<:AbstractMatrix},
+    p::CoDual{<:IEEEFloat},
+)
+    # Computing the cotangent of `p` would cost `log(A)` even if `p` is constant. The `NaN`
+    # also reaches the inputs that `p` is computed from.
+    zA, q = zero_rdata(primal(A)), primal(p)
+    return r, dr -> (NoRData(), dr, zA, q * oftype(q, NaN))
+end
+
 function hand_written_rule_test_cases(rng_ctor, ::Val{:linear_algebra})
     rng = rng_ctor(123)
     Ps = [Float64, Float32]
@@ -550,6 +598,12 @@ function derived_rule_test_cases(rng_ctor, ::Val{:linear_algebra})
     # At α == 0 stdlib never stores the non-diagonal product.
     f = b -> sum(mul!(Diagonal([6.0, 7]), [2.0 1; 1 3], [4.0 1; 1 5], 0.0, b))
     push!(test_cases, (false, :none, nothing, f, 1.0))
+    # An integer and, for a triangular matrix, a half-integer exponent.
+    f = p -> sum([2.0 1; 1 3]^p) + real(sum([2.0 1; 0 3]^(p + 0.5)))
+    check =
+        (_, f, p) -> isnan(value_and_gradient!!(prepare_gradient_cache(f, p), f, p)[2][2])
+    push!(test_cases, (false, :none, (mode=ForwardMode,), f, 2.0))
+    push!(test_cases, (true, :none, (mode=ReverseMode, correctness_check=check), f, 2.0))
     memory = Any[]
     return test_cases, memory
 end
