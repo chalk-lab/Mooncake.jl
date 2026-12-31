@@ -54,6 +54,11 @@
             @test_throws ArgumentError rule(
                 Mooncake.lift(f, NoTangent()), Mooncake.lift(5.0f0, 1.0f0)
             )
+            # A derivative with fewer elements than its array.
+            x = Lifted{Vector{Any},1}(Any[1.0, 2.0], Any[Mooncake.Nfwd.NDual(1.0, (1.0,))])
+            @test_throws DimensionMismatch Mooncake.DebugFRule((_, x) -> x)(
+                Mooncake.zero_lifted(Val(1), identity), x
+            )
         end
 
         @testset "lanes and chunk widths" begin
