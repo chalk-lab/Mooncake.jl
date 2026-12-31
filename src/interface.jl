@@ -1237,14 +1237,16 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             p = input_primals[i]
             Lifted{typeof(p),W}(p, vs isa NoDual ? vs : vs[i])
         end
-        # Julia 1.10 crashes on `output = try` if the rule always throws, e.g. a missing one.
-        local output
-        try
-            output = value_and_derivative!!(cache, lifted...)
-        finally
-            # An in-place `f` must not compound across chunks or leak to the caller.
+        output = try
+            value_and_derivative!!(cache, lifted...)
+        catch
+            # Not `finally`: on an error, Julia 1.10 and 1.11 then copy `y`, and can crash if
+            # it is still unassigned (julia#66041).
             deep_copyto!!(x, saved)
+            rethrow()
         end
+        # An in-place `f` must not compound across chunks or leak to the caller.
+        deep_copyto!!(x, saved)
         if start == 1
             y = primal(output)
             y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
@@ -1868,10 +1870,13 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
             for lane in 1:min(W, total_dof - start_col + 1)
                 copyto!(J, (cols[lane] - 1) * length(y) + 1, chunk_dy[lane], 1, length(y))
             end
-        finally
-            # An in-place `f` must not compound across chunks or leak to the caller.
+        catch
+            # Not `finally`, as in `value_and_gradient!!`.
             copyto!(x, x0)
+            rethrow()
         end
+        # An in-place `f` must not compound across chunks or leak to the caller.
+        copyto!(x, x0)
     end
     return y, J
 end

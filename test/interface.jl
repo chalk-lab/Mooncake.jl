@@ -1336,6 +1336,20 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         end
     end
 
+    # Unions of bits types: a `finally` in the sweep can crash Julia 1.10 and 1.11 on them.
+    @testset "$sweep restores x on an error" for (sweep, a, b) in (
+        (Mooncake.value_and_gradient!!, 1.0f0, 1.0),
+        (Mooncake.value_and_jacobian!!, 1.0:2.0, LinRange(1.0, 2.0, 2)),
+    )
+        f = x -> (x .*= 2; x[1] > 1 && error("boom"); x[1] > 0 ? a : b)
+        x = [1.0]
+        cache = Mooncake.prepare_derivative_cache(
+            f, x; config=Mooncake.Config(; chunk_size=1)
+        )
+        @test_throws "boom" sweep(cache, f, x)
+        @test x == [1.0]
+    end
+
     @testset "value_and_hvp!!" begin
         TestUtils.test_hook(Val(:allow_unstable_hvp_interface_test)) do
             @testset "tangent dimensions skip undefined builtin-array slots" begin
