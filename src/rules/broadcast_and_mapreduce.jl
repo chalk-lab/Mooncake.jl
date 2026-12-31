@@ -431,9 +431,12 @@ end
     end
     return r
 end
+function _bcast_columns(bc)
+    Js = CartesianIndices(Base.tail(axes(bc)))
+    return (CartesianIndices((axes(bc)[1], map(j -> j:j, Tuple(J))...)) for J in Js)
+end
 @noinline function _bcast_vjps_by_column(bc, dx, r, coefs, dy)
-    for J in CartesianIndices(Base.tail(axes(bc)))
-        inds = CartesianIndices((axes(bc)[1], map(j -> j:j, Tuple(J))...))
+    for inds in _bcast_columns(bc)
         totals = _bcast_vjps(bc, dx, _bcast_totals(bc, r), coefs, dy, inds)
         r = _bcast_store!(bc, dx, r, totals, first(inds))
     end
@@ -583,17 +586,26 @@ end
 
 # ── Sums ──────────────────────────────────────────────────────────────────────
 
-# `sum(f, x)`, `reduce(+, x)` and others call this function if there is no `init`.
+# `sum(f, x; dims)`, `reduce(+, x)` and others call this function if there is no `init`.
 const _MapReduce = typeof(Base._mapreduce_dim)
 const _ReduceSum = Union{typeof(+),typeof(Base.add_sum)}
 
 function _is_primitive(
-    ::Type{DefaultCtx}, ::Type{M}, ::Type{Tuple{_MapReduce,F,O,Base._InitialValue,A,Colon}}
-) where {M<:Mode,F,O<:_ReduceSum,D,A<:AbstractArray{<:Any,D}}
+    ::Type{DefaultCtx}, ::Type{M}, ::Type{Tuple{_MapReduce,F,O,Base._InitialValue,A,Dims}}
+) where {M<:Mode,F,O<:_ReduceSum,D,A<:AbstractArray{<:Any,D},Dims}
     # In forward mode, the ordinary path is as fast for other functions.
     cheap = F <: Union{typeof(identity),typeof(abs2)}
-    cheap && A <: Union{Array{Float16},ContiguousSubVector{Float16}} && return true
+    cheap && A <: Union{Array{Float16},ContiguousSubVector{Float16}} && return Dims <: Colon
     return (cheap || M <: ReverseMode) && _map_eltype(F, Val(D), A) <: _BcastFloat
+end
+# The sums of the derivatives at `inds`, one per lane.
+@inline function _bcast_jvp_sum(::Type{T}, bc, v, inds, ::Val{N}) where {T,N}
+    dys = ntuple(_ -> zero(promote_type(T, Float32)), Val(N))
+    @inbounds @simd for I in inds
+        dys = dys .+ _bcast_jvp(bc, v, last(_bcast_eval(bc, I)), I, Val(N))
+    end
+    # Without the `map`, LLVM does not vectorise the loop.
+    return map(dy -> convert(T, dy), dys)
 end
 function frule!!(
     ::Lifted{_MapReduce,N},
@@ -601,17 +613,34 @@ function frule!!(
     op::Lifted{<:_ReduceSum},
     init::Lifted,
     x::Lifted,
-    ::Lifted{Colon},
+    dims::Lifted,
 ) where {N}
-    px = primal(x)
-    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, :)
-    bc, v = _map_broadcast(primal(f), axes(px), px), (tangent(x),)
-    dys = ntuple(_ -> zero(y), Val(N))
-    @inbounds @simd for I in eachindex(bc)
-        dys = dys .+ _bcast_jvp(bc, v, last(_bcast_eval(bc, I)), I, Val(N))
+    px, v = primal(x), (tangent(x),)
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, primal(dims))
+    bc = _map_broadcast(primal(f), axes(px), px)
+    if !(y isa Array)
+        return lift_lanes(y, _bcast_jvp_sum(typeof(y), bc, v, eachindex(bc), Val(N)))
     end
-    # Without the `map`, LLVM does not vectorise the loop.
-    return lift_lanes(y, map(dy -> oftype(y, dy), dys))
+    dy = zero_dual(Val(N), y)
+    ys = only(_map_broadcast(identity, axes(px), y).args)
+    block = Nfwd._block_storage(getfield(dy, :partials_block))
+    @inline function add!(I, dys)
+        _, i = _bcast_at(ys, dy, I)
+        for k in 1:N
+            @inbounds block[Nfwd._lane_index(dy, i, k)] += dys[k]
+        end
+    end
+    if ndims(y) > 0 && size(y, 1) == 1
+        for inds in _bcast_columns(bc)
+            isempty(inds) && continue
+            add!(first(inds), _bcast_jvp_sum(eltype(y), bc, v, inds, Val(N)))
+        end
+    else
+        @inbounds @simd for I in eachindex(bc)
+            add!(I, _bcast_jvp(bc, v, last(_bcast_eval(bc, I)), I, Val(N)))
+        end
+    end
+    return Lifted{typeof(y),N}(y, dy)
 end
 function rrule!!(
     ::CoDual{_MapReduce},
@@ -619,17 +648,18 @@ function rrule!!(
     op::CoDual{<:_ReduceSum},
     init::CoDual,
     x::CoDual,
-    ::CoDual{Colon},
+    dims::CoDual,
 )
     px, dx = primal(x), (tangent(x),)
-    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, :)
+    y = Base._mapreduce_dim(primal(f), primal(op), primal(init), px, primal(dims))
+    out = CoDual(y, y isa Array ? zero(y) : NoFData())
     bc = _map_broadcast(primal(f), axes(px), px)
     function sum_pb!!(dy)
-        dys = _map_broadcast(identity, axes(px), dy)
+        dys = _map_broadcast(identity, axes(px), dy isa NoRData ? tangent(out) : dy)
         _bcast_vjps(bc, dx, NoRData(), nothing, dys, eachindex(bc))
         return ntuple(_ -> NoRData(), Val(6))
     end
-    return zero_fcodual(y), sum_pb!!
+    return out, sum_pb!!
 end
 
 # ── Extrema ───────────────────────────────────────────────────────────────────
@@ -750,7 +780,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     ]
     append!(cases, (false, :stability, opts, materialize!, d, bc) for (d, bc) in dests)
     # Reductions. In forward mode, only `identity` and `abs2` have a rule for sums.
-    reduce_args(f, op, x) = (Base._mapreduce_dim, f, op, Base._InitialValue(), x, :)
+    function reduce_args(f, op, x, dims=:)
+        return Base._mapreduce_dim, f, op, Base._InitialValue(), x, dims
+    end
     for P in (Float64, Float32, Float16)
         flags = (P == Float16, :stability_and_allocs, nothing)
         for (f, sz) in ((identity, (11,)), (abs2, (11, 3)))
@@ -765,6 +797,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     end
     for (f, x) in ((exp, z), (sin, view(X, 1:1, :)))
         push!(cases, (flags..., (; mode=ReverseMode), reduce_args(f, +, x)...))
+    end
+    for (x, dims) in ((X, 1), (X, 2), (z, 1), (rand(rng, 2, 3, 2), (1, 3)))
+        push!(cases, (false, :stability, nothing, reduce_args(abs2, +, x, dims)...))
     end
     for (f, op, x) in (
         (identity, max, x),
