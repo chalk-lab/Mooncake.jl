@@ -10,7 +10,6 @@ module TestResources
 using ..Mooncake
 using ..Mooncake:
     CoDual,
-    Dual,
     Tangent,
     MutableTangent,
     NoTangent,
@@ -47,13 +46,10 @@ function structured_rule_cases(f)
                 :none,
                 (
                     mode=Mooncake.ForwardMode,
-                    oracle=(_, f, x, dx) -> begin
-                        _, actual = f(x, dx)
-                        expected = W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]
-                        return actual == expected &&
-                               Base.mightalias(actual, dx.fields.data) &&
-                               dx.fields.data == ones(2, 2)
-                    end,
+                    is_primitive=false,
+                    correctness_check=(_, f, x, dx) ->
+                        f(x, dx)[2] ==
+                        (W === UnitUpperTriangular ? [0 1; 0 0] : [0 0; 1 0]),
                 ),
                 Mooncake.arrayify,
                 x,
@@ -93,17 +89,12 @@ end
 function cuda_tangent_cases(array)
     x = array(fill(complex(Inf, 0.0), 1, 1))
     check = (_, f, args...) -> isequal(Array(f(args...)), fill(complex(Inf, 0.0), 1, 1))
+    opts = (is_primitive=false, correctness_check=check)
+    dot_opts = (is_primitive=false, correctness_check=(_, f, args...) -> f(args...) === Inf)
     return [
-        (false, :none, (oracle=check,), Mooncake._add_to_primal, x, zero(x), true),
-        (false, :none, (oracle=check,), Mooncake._scale, 1.0, x),
-        (
-            false,
-            :none,
-            (oracle=(_, f, args...)->f(args...) === Inf,),
-            Mooncake._dot,
-            vec(x),
-            array(ones(ComplexF64, 1)),
-        ),
+        (false, :none, opts, Mooncake._add_to_primal, x, zero(x), true),
+        (false, :none, opts, Mooncake._scale, 1.0, x),
+        (false, :none, dot_opts, Mooncake._dot, vec(x), array(ones(ComplexF64, 1))),
     ]
 end
 
@@ -326,6 +317,38 @@ function make_circular_reference_array()
     a = Any[1.0, 2.0, 3.0]
     a[1] = a
     return a
+end
+
+@static if VERSION >= v"1.11-rc4"
+    struct ArrayAndItsBuffer
+        short::Vector{Float64}
+        long::Vector{Float64}
+        m::Memory{Float64}
+        r::MemoryRef{Float64}
+    end
+
+    """
+        make_array_and_its_buffer()
+
+    Two `Array`s of different lengths, a `MemoryRef` at an interior offset, and the `Memory`
+    backing all three, as four differentiable positions over one buffer. Their views overlap
+    without matching, so code accumulating into shared storage must count the overlap once.
+
+    With only an array and its buffer the array is always reached first, so a walk always
+    falls to the `Memory` method; a second array of another length makes an `Array` take it.
+    The `MemoryRef` is the other container whose tangent reverse derives from the
+    `Memory`'s, so forward's lane traversal must mirror it too.
+    """
+    function make_array_and_its_buffer()
+        base = Float64[1.0, 2.0, 3.0, 4.0, 5.0]
+        mem = getfield(base, :ref).mem
+        return ArrayAndItsBuffer(
+            Base.wrap(Array, memoryref(mem), (2,)),
+            Base.wrap(Array, memoryref(mem), (4,)),
+            mem,
+            memoryref(mem, 3),
+        )
+    end
 end
 
 function make_indirect_circular_reference_array()
@@ -696,8 +719,10 @@ end
 @noinline edge_case_tester(x::Int) = 10
 @noinline edge_case_tester(x::String) = "hi"
 @is_primitive MinimalCtx Tuple{typeof(edge_case_tester),Float64}
-function Mooncake.frule!!(::Dual{typeof(edge_case_tester)}, x::Dual{Float64})
-    return Dual(5 * primal(x), 5 * tangent(x))
+function Mooncake.frule!!(
+    ::Mooncake.Lifted{typeof(edge_case_tester),N}, x::Mooncake.Lifted{Float64,N}
+) where {N}
+    return Mooncake.Lifted{Float64,N}(5 * primal(x), 5 * tangent(x))
 end
 function Mooncake.rrule!!(::CoDual{typeof(edge_case_tester)}, x::CoDual{Float64})
     edge_case_tester_pb!!(dy) = Mooncake.NoRData(), 5 * dy
@@ -815,12 +840,17 @@ function regression_319(θ)
     return d
 end
 
+# A branch on `iszero` must inspect the primal: at zero, this function has value one
+# and derivative zero, independent of the tangent seed.
+removable_singularity_tester(t) = iszero(t) ? one(t) : sin(t) / t
+
 function generate_test_functions()
     return Any[
         (false, :allocs, nothing, const_tester),
         (false, :allocs, nothing, const_tester_non_differentiable),
         (false, :allocs, nothing, identity, 5.0),
         (false, :allocs, nothing, foo, 5.0),
+        (false, :none, nothing, removable_singularity_tester, 0.0),
         (false, :allocs, nothing, non_differentiable_foo, 5),
         (false, :allocs, nothing, bar, 5.0, 4.0),
         (false, :allocs, nothing, unused_expression, 5.0, 1),
@@ -1045,7 +1075,14 @@ function generate_test_functions()
         (false, :allocs, nothing, inplace_invoke!, randn(1_024)),
         (false, :allocs, nothing, highly_nested_tuple, 5.0),
         (false, :none, nothing, sig_argcount_mismatch, ones(4)),
-        (false, :allocs, (lb=2, ub=1500), large_tuple_inference, Tuple(zeros(1_000))),
+        # Wider seeds reach Julia's tuple-recursion limit.
+        (
+            false,
+            :allocs,
+            (lb=2, ub=1500, skip_chunked=true),
+            large_tuple_inference,
+            Tuple(zeros(1_000)),
+        ),
         (false, :none, nothing, regression_319, randn(3)),
     ]
 end

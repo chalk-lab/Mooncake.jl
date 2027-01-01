@@ -76,6 +76,10 @@ end
 
 include(joinpath(@__DIR__, "..", "..", "front_matter.jl"))
 
+# A type-valued primal need not be concrete, even when its slot is.
+@test Lifted{Type{Union{Nothing,Float64}},1}(Union{Nothing,Float64}, Mooncake.NoDual()).primal ===
+    Union{Nothing,Float64}
+
 # The 1.10 segfault (julia#51016) surfaced in this suite's interface tests, which pass
 # mismatched arguments in debug mode. This testset checks rule building after a
 # world-counter advance.

@@ -30,10 +30,9 @@ import Mooncake:
     NoFData,
     NoRData,
     CoDual,
-    Dual,
+    Lifted,
     primal,
     tangent,
-    extract,
     zero_fcodual,
     MinimalCtx
 
@@ -50,40 +49,22 @@ Mooncake.rdata_type(::Type{P}) = P
 tangent(::NoFData, r::P) = r
 Mooncake._verify_rdata_value(::P, ::P) = nothing
 
-Mooncake.arrayify(x::Union{Dual{<:AbstractArray{P}},CoDual{<:AbstractArray{P}}}) =
+Mooncake.arrayify(x::CoDual{<:AbstractArray{P}}) =
     Mooncake.arrayify(primal(x), tangent(x))
 Mooncake.arrayify(x::A, dx::A) where {A<:Array{P}} = (x, dx)
-function Mooncake.arrayify(x::SubArray{P,B,C,D,E}, dx::Mooncake.TangentOrFData) where {B,C,D,E}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, SubArray{P,B,typeof(dt),D,E}(dt, x.indices, x.offset1, x.stride1)
-end
-function Mooncake.arrayify(x::Base.ReshapedArray{P,B,C,D}, dx::Mooncake.TangentOrFData) where {B,C,D}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, Base.ReshapedArray{P,B,typeof(dt),D}(dt, x.dims, x.mi)
-end
-function Mooncake.arrayify(x::Base.ReinterpretArray{P,N,S,A,R}, dx::Mooncake.TangentOrFData) where {N,S,A,R}
-    _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-    return x, R ? reinterpret(reshape, P, dt) : reinterpret(P, dt)
-end
-for (Wrapper, wrap) in ((LinearAlgebra.Adjoint, adjoint), (LinearAlgebra.Transpose, transpose))
-    @eval function Mooncake.arrayify(x::$Wrapper{P,<:AbstractArray{P}}, dx::Mooncake.TangentOrFData)
-        _, dt = Mooncake.arrayify(x.parent, Mooncake._fields(dx).parent)
-        return x, $wrap(dt)
-    end
-end
 
 Mooncake._is_ieee_or_bfloat(::Type{P}) = true
 
 Mooncake.@is_primitive MinimalCtx Mooncake._CPUStridedMulSig{P}
 
 @inline function Mooncake.frule!!(
-    ::Dual{typeof(mul!)},
-    c::Dual{<:Mooncake._CPUStridedOrAdjTransVecOrMat{P}},
-    a::Dual{<:Mooncake._CPUStridedOrAdjTransMatrix{P}},
-    b::Dual{<:Mooncake._CPUStridedOrAdjTransVecOrMat{P}},
-    alpha::Dual{<:Union{Bool,Base.IEEEFloat,P}},
-    beta::Dual{<:Union{Bool,Base.IEEEFloat,P}},
-)
+    ::Lifted{typeof(mul!),N},
+    c::Lifted{<:Mooncake._CPUStridedOrAdjTransVecOrMat{P},N},
+    a::Lifted{<:Mooncake._CPUStridedOrAdjTransMatrix{P},N},
+    b::Lifted{<:Mooncake._CPUStridedOrAdjTransVecOrMat{P},N},
+    alpha::Lifted{<:Union{Bool,Base.IEEEFloat,P},N},
+    beta::Lifted{<:Union{Bool,Base.IEEEFloat,P},N},
+) where {N}
     return Mooncake._mul_frule!!(c, a, b, alpha, beta)
 end
 
@@ -133,6 +114,51 @@ zero_rdata_from_type(::Type{P}) = zero(P)
 
 @inline nan_tangent_guard(dy::P, t::P) = iszero(dy) ? zero(P) : t
 
+# BFloat16 has no `NDual`: V holds one partial per lane.
+@foldable @inline function Mooncake.dual_type(::Val{N}, ::Type{P}) where {N}
+    return NTuple{N,P}
+end
+@foldable @inline function Mooncake.lifted_type(::Val{N}, ::Type{P}) where {N}
+    return Mooncake.Lifted{P,N,NTuple{N,P}}
+end
+# The width-1 tuple is a scalar leaf; structural recursion would index a fieldless primal.
+@inline Mooncake._lift_internal(x::P, ẋ::P, _) = Mooncake.Lifted{P,1}(x, (ẋ,))
+
+# `@intrinsic` already declares these intrinsics primitive in every mode.
+const neg_float = Mooncake.IntrinsicsWrappers.neg_float
+function Mooncake.frule!!(
+    ::Lifted{typeof(neg_float),N}, x::Lifted{P,N,NTuple{N,P}}
+) where {N}
+    return Lifted{P,N}(neg_float(primal(x)), map(-, tangent(x)))
+end
+
+for (op, derivative) in (
+    (Mooncake.IntrinsicsWrappers.add_float, :(dx + dy)),
+    (Mooncake.IntrinsicsWrappers.sub_float, :(dx - dy)),
+    (Mooncake.IntrinsicsWrappers.mul_float,
+     :(nan_tangent_guard(dx, dx * py) + nan_tangent_guard(dy, px * dy))),
+    (Mooncake.IntrinsicsWrappers.div_float,
+     :(nan_tangent_guard(dx, dx / py) - nan_tangent_guard(dy, (z / py) * dy))),
+)
+    @eval function Mooncake.frule!!(
+        ::Lifted{typeof($op),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{P,N,NTuple{N,P}}
+    ) where {N}
+        px, py = primal(x), primal(y)
+        z = $op(px, py)
+        dz = map((dx, dy) -> $derivative, tangent(x), tangent(y))
+        return Lifted{P,N}(z, dz)
+    end
+end
+
+# Count one dimension, not zero fields; nested basis walks need this scalar terminal too.
+@inline Mooncake.tangent_dim(::P, ::IdDict{Any,Any}) = 1
+@inline function Mooncake._basis_lifted_internal!!(
+    ::NTuple{N,P}, slots::NTuple, cursor, _
+) where {N}
+    c = cursor[] += 1
+    return ntuple(k -> Mooncake._seed_entry(P, slots[k], c), Val(N))
+end
+
 # Conversions
 
 Mooncake.to_cr_tangent(t::P) = t
@@ -151,8 +177,8 @@ end
 Mooncake.increment_and_get_rdata!(f, r::P, ::CRC.NotImplemented) = P(NaN)
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{Float32},P}
-function Mooncake.frule!!(::Dual{Type{Float32}}, x::Dual{P})
-    return Dual(Float32(primal(x)), Float32(tangent(x)))
+function Mooncake.frule!!(::Lifted{Type{Float32},N}, x::Lifted{P,N,NTuple{N,P}}) where {N}
+    return Mooncake.lift_lanes(Float32(primal(x)), map(Float32, tangent(x)))
 end
 function Mooncake.rrule!!(::CoDual{Type{Float32}}, x::CoDual{P})
     pb(dy::Float32) = NoRData(), P(dy)
@@ -160,8 +186,8 @@ function Mooncake.rrule!!(::CoDual{Type{Float32}}, x::CoDual{P})
 end
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{Float64},P}
-function Mooncake.frule!!(::Dual{Type{Float64}}, x::Dual{P})
-    return Dual(Float64(primal(x)), Float64(tangent(x)))
+function Mooncake.frule!!(::Lifted{Type{Float64},N}, x::Lifted{P,N,NTuple{N,P}}) where {N}
+    return Mooncake.lift_lanes(Float64(primal(x)), map(Float64, tangent(x)))
 end
 function Mooncake.rrule!!(::CoDual{Type{Float64}}, x::CoDual{P})
     pb(dy::Float64) = NoRData(), P(Float32(dy))
@@ -169,8 +195,8 @@ function Mooncake.rrule!!(::CoDual{Type{Float64}}, x::CoDual{P})
 end
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{P},Float32}
-function Mooncake.frule!!(::Dual{Type{P}}, x::Dual{Float32})
-    return Dual(P(primal(x)), P(tangent(x)))
+function Mooncake.frule!!(::Lifted{Type{P},N}, x::Lifted{Float32,N}) where {N}
+    return Lifted{P,N}(P(primal(x)), map(P, tangent(x).partials))
 end
 function Mooncake.rrule!!(::CoDual{Type{P}}, x::CoDual{Float32})
     pb(dy::P) = NoRData(), Float32(dy)
@@ -178,8 +204,8 @@ function Mooncake.rrule!!(::CoDual{Type{P}}, x::CoDual{Float32})
 end
 
 Mooncake.@is_primitive MinimalCtx Tuple{Type{P},Float64}
-function Mooncake.frule!!(::Dual{Type{P}}, x::Dual{Float64})
-    return Dual(P(Float32(primal(x))), P(Float32(tangent(x))))
+function Mooncake.frule!!(::Lifted{Type{P},N}, x::Lifted{Float64,N}) where {N}
+    return Lifted{P,N}(P(Float32(primal(x))), map(d -> P(Float32(d)), tangent(x).partials))
 end
 function Mooncake.rrule!!(::CoDual{Type{P}}, x::CoDual{Float64})
     pb(dy::P) = NoRData(), Float64(Float32(dy))
@@ -222,10 +248,10 @@ for (op, derivative) in (
 )
     @eval begin
         Mooncake.@is_primitive MinimalCtx Tuple{typeof($op),P}
-        function Mooncake.frule!!(::Dual{typeof($op)}, x::Dual{P})
-            _x, d = extract(x)
+        function Mooncake.frule!!(::Lifted{typeof($op),N}, x::Lifted{P,N,NTuple{N,P}}) where {N}
+            _x = primal(x)
             y = $op(_x)
-            return Dual(y, $derivative)
+            return Lifted{P,N}(y, map(d -> $derivative, tangent(x)))
         end
         function Mooncake.rrule!!(::CoDual{typeof($op)}, x::CoDual{P})
             _x = primal(x)
@@ -237,13 +263,15 @@ for (op, derivative) in (
 end
 
 Mooncake.@is_primitive MinimalCtx Tuple{typeof(hypot),P,P}
-function Mooncake.frule!!(::Dual{typeof(hypot)}, x::Dual{P}, y::Dual{P})
+function Mooncake.frule!!(
+    ::Lifted{typeof(hypot),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{P,N,NTuple{N,P}}
+) where {N}
     _x, _y = primal(x), primal(y)
     h = hypot(_x, _y)
-    dh =
-        nan_tangent_guard(tangent(x), _x * tangent(x)) +
-        nan_tangent_guard(tangent(y), _y * tangent(y))
-    return Dual(h, dh / h)
+    dh = map(tangent(x), tangent(y)) do dx, dy
+        (nan_tangent_guard(dx, _x * dx) + nan_tangent_guard(dy, _y * dy)) / h
+    end
+    return Lifted{P,N}(h, dh)
 end
 function Mooncake.rrule!!(::CoDual{typeof(hypot)}, x::CoDual{P}, y::CoDual{P})
     _x, _y = primal(x), primal(y)
@@ -255,17 +283,21 @@ function Mooncake.rrule!!(::CoDual{typeof(hypot)}, x::CoDual{P}, y::CoDual{P})
 end
 
 Mooncake.@is_primitive MinimalCtx Tuple{typeof(^),P,P}
-function Mooncake.frule!!(::Dual{typeof(^)}, x::Dual{P}, y::Dual{P})
+function Mooncake.frule!!(
+    ::Lifted{typeof(^),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{P,N,NTuple{N,P}}
+) where {N}
     _x, _y = primal(x), primal(y)
     z = _x^_y
     # Note: _x^(_y-1) is computed separately from z to correctly handle _x=0:
     # z/_x = 0/0 = NaN, whereas _x^(_y-1) gives the correct value at the boundary
     # (e.g. Inf when 0 < _y < 1, since d/dx(x^y)|_{x=0} diverges).
-    return Dual(z,
-        nan_tangent_guard(tangent(x), _y * _x^(_y - one(P)) * tangent(x)) +
-        # Guard on z (not tangent(y)): when _x=0, z=0 and log(_x)=-Inf, so
-        # z*log(_x)*tangent(y) = 0*(-Inf)*tangent(y) = NaN without this guard.
-        nan_tangent_guard(z, z * log(_x) * tangent(y)))
+    dz = map(tangent(x), tangent(y)) do dx, dy
+        nan_tangent_guard(dx, _y * _x^(_y - one(P)) * dx) +
+        # Guard on z (not dy): when _x=0, z=0 and log(_x)=-Inf, so
+        # z*log(_x)*dy = 0*(-Inf)*dy = NaN without this guard.
+        nan_tangent_guard(z, z * log(_x) * dy)
+    end
+    return Lifted{P,N}(z, dz)
 end
 function Mooncake.rrule!!(::CoDual{typeof(^)}, x::CoDual{P}, y::CoDual{P})
     _x, _y = primal(x), primal(y)
@@ -284,9 +316,11 @@ end
 for (op, x_wins) in ((:max, :>=), (:min, :<=))
     @eval begin
         Mooncake.@is_primitive MinimalCtx Tuple{typeof($op),P,P}
-        function Mooncake.frule!!(::Dual{typeof($op)}, x::Dual{P}, y::Dual{P})
+        function Mooncake.frule!!(
+            ::Lifted{typeof($op),N}, x::Lifted{P,N,NTuple{N,P}}, y::Lifted{P,N,NTuple{N,P}}
+        ) where {N}
             _x, _y = primal(x), primal(y)
-            return Dual($op(_x, _y), $x_wins(_x, _y) ? tangent(x) : tangent(y))
+            return Lifted{P,N}($op(_x, _y), $x_wins(_x, _y) ? tangent(x) : tangent(y))
         end
         function Mooncake.rrule!!(::CoDual{typeof($op)}, x::CoDual{P}, y::CoDual{P})
             _x_wins = $x_wins(primal(x), primal(y))

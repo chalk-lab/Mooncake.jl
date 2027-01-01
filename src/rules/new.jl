@@ -1,14 +1,65 @@
 @is_primitive MinimalCtx Tuple{typeof(_new_),Vararg}
 
-function frule!!(f::Dual{typeof(_new_)}, p::Dual{Type{P}}, x::Vararg{Dual,N}) where {P,N}
-    y = _new_(P, tuple_map(primal, x)...)
-    T = tangent_type(P)
-    dy = if T == NoTangent
-        NoTangent()
-    else
-        build_output_tangent(P, tuple_map(primal, x), tuple_map(tangent, x))
+# Keep construction and dual_type calls in returned code to respect call-world overloads.
+# Constructor-omitted fields use uninitialised backing, as in build_output_tangent.
+@generated function frule!!(
+    ::Lifted{typeof(_new_),Nw}, ::Lifted{Type{P},Nw}, x::Vararg{Lifted,M}
+) where {P,Nw,M}
+    if !isconcretetype(P)
+        msg = "_new_ Lifted: P=$P is not concrete"
+        return :(error($msg))
     end
-    return Dual(y, dy)
+    if P <: Union{Tuple,NamedTuple}
+        fields = :(tuple_map(tangent, x))
+        if P <: NamedTuple
+            fields = :(NamedTuple{$(P.parameters[1]::Tuple)}($fields))
+        end
+        return quote
+            y = _new_(P, tuple_map(primal, x)...)
+            # Non-differentiable tuples, including Tuple{}, collapse to whole NoDual.
+            dual_type(Val(Nw), P) === NoDual && return Lifted{P,Nw}(y, NoDual())
+            return Lifted{P,Nw}(y, $fields)
+        end
+    elseif fieldcount(P) == 0
+        return quote
+            y = _new_(P, tuple_map(primal, x)...)
+            return Lifted{P,Nw}(y, NoDual())
+        end
+    else
+        wrapper = ismutabletype(P) ? :MutableDual : :ImmutableDual
+        inits = always_initialised(P)
+        # Declared backing types preserve abstract fields and omitted-field wrappers.
+        field_exprs = map(1:fieldcount(P)) do i
+            i > M && return :(fieldtype(backing, $i)())
+            base = :(tangent(x[$i]))
+            inits[i] ? base : :(fieldtype(backing, $i)($base))
+        end
+        return quote
+            y = _new_(P, tuple_map(primal, x)...)
+            V = dual_type(Val(Nw), P)
+            V === NoDual && return Lifted{P,Nw}(y, NoDual())
+            backing = fieldtype(V, 1)
+            return Lifted{P,Nw}(y, $wrapper(backing(($(field_exprs...),))))
+        end
+    end
+end
+
+# A float or complex RefValue's V is an NDualRef, not a struct lift.
+function frule!!(
+    ::Lifted{typeof(_new_),Nw}, ::Lifted{Type{Base.RefValue{P}},Nw}, x::Lifted{P,Nw}
+) where {Nw,P<:FloatOrComplex}
+    pr = Base.RefValue{P}(primal(x))
+    parts = ntuple(k -> _nfwd_dual_partial(tangent(x), k), Val(Nw))
+    return Lifted{Base.RefValue{P},Nw}(
+        pr, NDualRef{P,Nw}(Base.RefValue{NTuple{Nw,P}}(parts))
+    )
+end
+# Uninitialised RefValue must use the same storage classification as the seed factories.
+function frule!!(
+    ::Lifted{typeof(_new_),Nw}, ::Lifted{Type{Base.RefValue{P}},Nw}
+) where {Nw,P<:FloatOrComplex}
+    pr = Base.RefValue{P}()
+    return Lifted{Base.RefValue{P},Nw}(pr, zero_dual(Val(Nw), pr))
 end
 
 function rrule!!(
@@ -53,6 +104,12 @@ function rrule!!(
     y = _new_(P, tuple_map(primal, x)...)
     return CoDual(y, tangent_type(P)()), NoPullback(f, p, x...)
 end
+function frule!!(
+    ::Lifted{typeof(_new_),Nw}, ::Lifted{Type{P},Nw}, x::Vararg{Lifted,N}
+) where {P<:IdDict,Nw,N}
+    y = _new_(P, tuple_map(primal, x)...)
+    return Lifted{P,Nw}(y, dual_type(Val(Nw), P)())
+end
 
 @inline function build_output_tangent(::Type{P}, x::Tuple, t::Tuple) where {P}
     return _build_output_tangent_cartesian(P, x, t, Val(fieldcount(P)), Val(fieldnames(P)))
@@ -92,11 +149,15 @@ end
     N = length(Tfdata.parameters)
     quote
         processed_fdata = Base.Cartesian.@ntuple(
-            $nfield, n -> let
+            $nfield,
+            n -> let
                 F = fdata_field_type(P, n)
                 if n <= $N
                     data = __get_data(P, x, fdata, n)
                     F <: PossiblyUninitTangent ? F(data) : data
+                elseif ismutabletype(P) && isbitstype(fieldtype(P, n))
+                    # The field holds garbage, so its tangent must be zeroed.
+                    F(zero_tangent_internal(Ref{fieldtype(P, n)}()[], NoCache()))
                 else
                     F()
                 end
@@ -129,6 +190,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:new})
     # Specialised test cases for _new_.
     specific_test_cases = Any[
         (false, :stability_and_allocs, nothing, _new_, @NamedTuple{}),
+        (false, :none, nothing, _new_, Base.RefValue{Union{}}),
+        # Mutable Ref construction allocates, so these rows omit allocation checks.
+        (false, :none, nothing, _new_, Base.RefValue{Float64}, 5.0),
+        (false, :none, nothing, _new_, Base.RefValue{ComplexF64}, 1.0 + 2.0im),
         (false, :stability_and_allocs, nothing, _new_, @NamedTuple{y::Float64}, 5.0),
         (false, :stability_and_allocs, nothing, _new_, @NamedTuple{y::Int, x::Int}, 5, 4),
         (

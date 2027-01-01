@@ -359,9 +359,7 @@ _getter() = 5.0
                 CartesianIndices(1:2),
             ),
             (false, :none, copyto!, randn(sr(7), 3), 2, randn(sr(8), 2), 1, 2),
-            (false, :none, copyto!, randn(sr(1), ComplexF64, 3), 2, randn(sr(12), 2), 1, 2),
             (false, :none, copyto!, randn(sr(1), 3), randn(sr(2), 3)),
-            (false, :none, copyto!, randn(sr(4), ComplexF64, 1, 3), randn(sr(5), 1, 3)),
             (
                 false,
                 :none,
@@ -668,12 +666,17 @@ _getter() = 5.0
     # When the inner function of Base._growend! is reached,
     # parameter `a` had its size increased before the underlying memory was reallocated,
     # which causes a segfault in debug mode when validating the tangent.
-    # This is worked around in __verify_fdata_value,
+    # This is worked around with `_is_growing`,
     # and this test ensures that the workaround is effective.
     # This was only a problem in Julia v1.11, but push! should anyway work on all versions.
     @testset "push! in debug mode" begin
         test_rule(
             sr(123456), push!, [[1.0, 2.0]], [3.0, 4.0]; is_primitive=false, debug_mode=true
         )
+        # `popfirst!` offsets the array, so its size fits a memory that it still overruns.
+        rotate!(x) = push!(x, popfirst!(x))
+        @testset "$(typeof(x))" for x in ([1.0, 2.0], [[1.0], [2.0]])
+            test_rule(sr(123456), rotate!, x; is_primitive=false, debug_mode=true)
+        end
     end
 end

@@ -70,30 +70,11 @@ DispatchDoctor.register_macro!(
 function _foreigncall_ end
 
 """
-    frule!!(f::Dual, x::Dual...)
+    frule!!(f::Lifted, x::Lifted...)
 
-Performs AD in forward mode, possibly modifying the inputs, and returns a `Dual`.
+Performs AD in forward mode, possibly modifying the inputs, and returns a `Lifted`.
 """
 function frule!! end
-
-"""
-    _fcache_derivative_chunked!!(
-        cache, ::Val{N}, x_dx::Tuple...; friendly_tangents=false
-    )
-
-Internal batched forward-mode interface used by chunked `value_and_derivative!!` and the
-forward-mode gradient cache. Conceptually:
-- `value_and_derivative!!` calls `_fcache_derivative_chunked!!` when the
-  user provides chunk tangents.
-- `value_and_gradient!!` seeds standard-basis chunk tangents internally, then repeatedly
-  calls `_fcache_derivative_chunked!!` and accumulates the lane
-  contributions into gradient buffers.
-
-The generic implementation evaluates one lane at a time via `frule!!` (aka ir-based
-forward) / derived forward rules. Specialized backends, such as `nfwd`, may override this
-to evaluate all lanes in one pass.
-"""
-function _fcache_derivative_chunked!! end
 
 """
     build_primitive_frule(sig::Type{<:Tuple})
@@ -190,9 +171,16 @@ build_primitive_rrule(@nospecialize(sig::Type)) = rrule!!
 @stable default_mode = "disable" default_union_limit = 2 begin
 include("utils.jl")
 include(joinpath("tangents", "tangents.jl"))
-include(joinpath("tangents", "dual.jl"))
 include(joinpath("tangents", "fwds_rvs_data.jl"))
 include(joinpath("tangents", "codual.jl"))
+include(joinpath("nfwd", "Nfwd.jl"))
+using .Nfwd:
+    NDual, NDualArray, PartialsBlock, NDualRef, tangent_view, _scalar_ndual,
+    _nfwd_dual_partial
+@static if VERSION >= v"1.11-rc4"
+    using .Nfwd: NDualMemoryRef
+end
+include(joinpath("tangents", "lifted.jl"))
 include("debug_mode.jl")
 include("stack.jl")
 
@@ -214,9 +202,6 @@ include("tools_for_rules.jl")
 @unstable include("test_utils.jl")
 @unstable include("test_resources.jl")
 include("interface.jl")
-include(joinpath("nfwd", "Nfwd.jl"))
-using .Nfwd: NDual
-include(joinpath("nfwd", "NfwdMooncake.jl"))
 
 include(joinpath("rules", "avoiding_non_differentiable_code.jl"))
 include(joinpath("rules", "blas.jl"))
@@ -261,7 +246,7 @@ end
 #! format: on
 
 @public Config, value_and_pullback!!, prepare_pullback_cache
-@public Dual
+@public Lifted
 
 # Public, exported
 export prepare_gradient_cache, value_and_gradient!!     # reverse

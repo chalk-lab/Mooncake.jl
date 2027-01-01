@@ -1,3 +1,9 @@
+# Non-differentiable by declaration, yet holding a differentiable field.
+struct MiscOpaqueBox
+    v::Vector{Float64}
+end
+Mooncake.tangent_type(::Type{MiscOpaqueBox}) = NoTangent
+
 @testset "misc" begin
     @testset "stop_gradient" begin
         # Primal pass-through: same object returned.
@@ -35,6 +41,15 @@
         y = (a=5.0, b=4)
         @test lgetfield(y, Val(:a)) == getfield(y, :a)
         @test lgetfield(y, Val(:b)) == getfield(y, :b)
+    end
+    @testset "a non-differentiable parent's field reads with zero partials" begin
+        # Finite differences cannot see small garbage, so check the partials exactly.
+        x = MiscOpaqueBox(collect(1.0:64.0))
+        for w in (1, 8), (f, name) in ((lgetfield, Val(:v)), (getfield, :v))
+            slots = map(z -> Mooncake.zero_lifted(Val(w), z), (f, x, name))
+            y = Mooncake.frule!!(slots...)
+            @test all(k -> all(iszero, tangent(y, k)), 1:w)
+        end
     end
     @testset "lsetfield!" begin
         x = TestResources.MutableFoo(5.0, randn(5))

@@ -1,7 +1,7 @@
 """
     Nfwd
 
-Low-level N-wide dual arithmetic used by Mooncake's `nfwd` machinery.
+Low-level N-wide dual arithmetic.
 
 ## High-level examples
 
@@ -51,48 +51,14 @@ julia> ndual_partials(y)  # (d/dx₁, d/dx₂)
 (2.0, 4.0)
 ```
 
-For Mooncake-interface rule construction on concrete signatures, see
-`Mooncake.NfwdMooncake.build_frule` and `Mooncake.NfwdMooncake.build_rrule`.
-`Nfwd.jl` provides the N-wide dual arithmetic and signature helpers; `NfwdMooncake`
-packages that machinery into Mooncake's `Dual` / `CoDual` rule interface.
+Mooncake runs scalar primitive rules and CUDA kernels on these numbers.
 """
 module Nfwd
 
 using Base: IEEEFloat
 using LinearAlgebra
 
-const FloatOrComplex = Union{IEEEFloat,Complex{<:IEEEFloat}}
-
-export NDual,
-    NDualUnsupportedError,
-    ndual_value,
-    ndual_partial,
-    ndual_partials,
-    Rule,
-    RRule,
-    rule_chunk_size,
-    UnsupportedError,
-    UnsupportedInputError,
-    UnsupportedOutputError,
-    _NFWD_PREFERRED_CHUNK_SIZE,
-    _nfwd_check_callable_sig,
-    _nfwd_check_chunk_size,
-    _nfwd_check_primal,
-    _nfwd_default_chunk_size,
-    _nfwd_fold_slots,
-    _nfwd_infer_scalar_output,
-    _nfwd_input_dof,
-    _nfwd_input_error,
-    _nfwd_is_supported_primal,
-    _nfwd_is_supported_scalar,
-    _nfwd_output_error,
-    _nfwd_resolve_chunk_size,
-    _nfwd_rule_sig,
-    _nfwd_sig_default_chunk_size,
-    _nfwd_sig_dof,
-    _nfwd_type_dof,
-    _nfwd_unfold_slots,
-    _nfwd_validate
+export NDual, NDualUnsupportedError, ndual_value, ndual_partial, ndual_partials
 
 #
 # ── Role of `ntuple` ──────────────────────────────────────────────────────────────
@@ -139,7 +105,6 @@ the same idea, stripped of the tag parameter and defined entirely within Mooncak
 
 | Type                         | Tangent width | Tag parameter | Use case                        |
 |------------------------------|---------------|---------------|---------------------------------|
-| `Dual{P,T}`                  | 1             | n/a           | Standard `frule!!` dispatch     |
 | `ForwardDiff.Dual{Tag,T,N}`  | N             | yes           | ForwardDiff chunk mode          |
 | `NDual{T,N}`                 | N             | no            | GPU kernel widening (this type) |
 
@@ -148,10 +113,7 @@ Removing the tag simplifies the type signature and eliminates the ForwardDiff
 dependency from GPU AD.  The arithmetic rules are identical: each operation applies
 the chain rule to all N slots at once.
 
-## NDual vs Dual: scalar leaves and flattening
-
-`Dual{P,T}` wraps any differentiable value `P` — it threads through Mooncake's
-tangent system and handles arbitrary structs transparently.
+## Scalar leaves and flattening
 
 `NDual{T,N}` only wraps **scalar IEEEFloat (or Complex{IEEEFloat}) leaves**.
 For a complex input type (e.g. a struct with several float fields), you must
@@ -194,145 +156,6 @@ To extend to a new scalar type S (non-IEEEFloat): define `_broadcast_elem_dof_ty
 and handle the wrapping / gradient extraction in `_leaf_effective_tangent`,
 `materialize_pb!!`, and `_gpu_fill_args_rdata` in `MooncakeCUDAExt.jl`.
 
-## Chunk-mode AD via NfwdMode{N}
-
-### Background: Mooncake forward mode is width-1
-
-Mooncake's forward mode computes one JVP per pass. `DerivedFRule` is called **once**
-with all arguments seeded simultaneously:
-
-```julia
-value_and_derivative!!(cache, (f, df), (x, dx), (y, dy))
-# computes:  ḟ = ∂f/∂f·df + ∂f/∂x·dx + ∂f/∂y·dy  — one direction
-```
-
-To recover the full Jacobian of `f : ℝⁿ → ℝᵐ`, the caller must invoke the rule **n
-times**, once per basis vector `eₖ`.  There is no built-in chunk loop.  This is why
-reverse mode is preferred for many-input scalar-output functions, and why NDual's GPU
-trick — packing N directions into one kernel launch — is only worthwhile at GPU kernel
-boundaries where each pass would otherwise incur a full launch overhead.
-
-### Why standard `frule!!` cannot carry NDual tangents
-
-`Dual{P,T}` enforces `T = tangent_type(P)`.  For `P = Float64`, `tangent_type` returns
-`Float64` (width-1).  Stuffing `NDual{Float64,N}` into the tangent slot would require
-`tangent_type(Float64) = NDual{Float64,N}` globally, infecting every `frule!!` in the
-call graph and breaking type coherence throughout.
-
-### NfwdMode{N}: NDual as the tangent type
-
-The clean solution is a new AD context that overrides `tangent_type` for scalar leaves:
-
-```julia
-struct NfwdMode{N} end
-
-# NDual is the tangent type — value field=0 by convention, partials carry N directions
-tangent_type(::NfwdMode{N}, ::Type{T}) where {N, T<:IEEEFloat}          = NDual{T,N}
-tangent_type(::NfwdMode{N}, ::Type{Complex{T}}) where {N, T<:IEEEFloat} = Complex{NDual{T,N}}
-
-zero_ntangent(::Val{N}, ::Type{T}) where {N,T<:IEEEFloat} =
-    NDual{T,N}(zero(T), ntuple(_ -> zero(T), Val(N)))
-seed_ntangent(::Val{N}, ::Type{T}, k::Int) where {N,T<:IEEEFloat} =
-    NDual{T,N}(zero(T), ntuple(i -> i == k ? one(T) : zero(T), Val(N)))
-```
-
-**The transform change is surgical**: `generate_dual_ir` calls `dual_type(P)` at 7
-sites to assign IR argument types.  Threading the mode through those calls is the only
-required modification — all statement rewriting (PhiNode, ReturnNode, GotoIfNot, …) is
-tangent-type-agnostic.  `is_primitive` dispatch is unchanged (it operates on primal
-signatures, not tangent types).
-
-### Scalar `frule!!`s and CPU compatibility
-
-Rules written generically in the tangent require no changes:
-
-```julia
-# Existing frule!! for sin — tangent(x)::NDual{T,N} in NfwdMode
-frule!!(::Dual{typeof(sin)}, x::Dual{T}) where {T<:IEEEFloat} =
-    Dual(sin(primal(x)), cos(primal(x)) * tangent(x))
-#                        ^^^^^^^^^^^^^^^^ T (scalar) * NDual{T,N} → NDual{T,N}  ✓
-```
-
-`cos(x) * NDual` scales the partials — already defined on NDual.  All chain rules
-composed of scalar multiplication and addition propagate the N directions automatically.
-
-**Two categories of CPU scalar rules:**
-
-1. **`@from_chainrules` rules** (`sin`, `cos`, `exp`, …) — routed through `frule_wrapper`
-   → `CRC.frule(tangents, primal...)`.  The ChainRules rule body does arithmetic like
-   `cos(x) * ẋ` where `ẋ::NDual`.  These work transparently with NDual because NDual
-   defines all the required scalar operations.
-
-2. **Hand-coded rules using `nan_tangent_guard`** (`log`, `sqrt`, `cbrt`, …) —
-   `nan_tangent_guard` is explicitly constrained to `IEEEFloat | Complex{<:IEEEFloat}`.
-   Passing an NDual tangent would produce a `MethodError`, so these functions need
-   dedicated NDual methods that preserve the same zero-mask behavior instead of calling
-   `nan_tangent_guard` directly.
-
-In practice `NfwdMode{N}` is designed for **GPU kernel boundaries** where each
-width-1 pass costs a full kernel launch.  For CPU scalar ops the overhead is negligible
-and there is no motivation to use chunk mode.
-
-### `frule!!` template in NfwdMode
-
-This pattern applies at any opaque boundary — most commonly a GPU kernel, but equally
-valid for any CPU operation that needs an explicit N-wide rule (e.g. to override a
-hand-coded rule that uses `nan_tangent_guard`, or to differentiate through an external
-library call).  The only difference between GPU and CPU versions is the array type
-(`CuArray` vs `Array`) and the absence of a kernel launch on CPU.
-
-In NfwdMode the tangent of a `CuArray{T}` arg is `CuArray{NDual{T,N}}`, so the
-NDual kernel input is built by a trivial merge — no `flatten_to_ndual` needed:
-
-```julia
-function frule!!(
-    ::Dual{typeof(my_kernel!)},
-    _out::Dual{<:CuArray{T}, <:CuArray{NDual{T,N}}},
-    _x  ::Dual{<:CuArray{T}, <:CuArray{NDual{T,N}}},
-) where {T<:IEEEFloat, N}
-    out, ∂out = primal(_out), tangent(_out)   # ∂out updated in-place
-    x,   ∂x  = primal(_x),   tangent(_x)
-
-    # Merge primal values with tangent directions into NDual kernel input.
-    # ∂x[i].value == 0 (convention); ∂x[i].partials holds the N seed directions.
-    x_nd   = map((v, t) -> NDual{T,N}(v, t.partials), x, ∂x)
-    out_nd = similar(out, NDual{T,N})
-    my_kernel!(out_nd, x_nd)   # one launch — all N directions at once
-
-    out  .= ndual_value.(out_nd)
-    ∂out .= map(d -> NDual{T,N}(zero(T), d.partials), out_nd)
-    return _out
-end
-```
-
-### Full Jacobian in one call
-
-```julia
-function full_jacobian(f!, out::CuArray{T}, x::CuArray{T}) where {T}
-    N  = length(x)
-    ∂x  = CuArray([seed_ntangent(Val(N), T, i) for i in 1:N])
-    ∂out = fill!(similar(out, NDual{T,N}), zero_ntangent(Val(N), T))
-
-    rule = build_frule(NfwdMode{N}(), typeof(f!), CuArray{T}, CuArray{T})
-    rule(Dual(f!, NoTangent()), Dual(out, ∂out), Dual(x, ∂x))
-
-    # ∂out[i].partials == (∂out[i]/∂x[1], …, ∂out[i]/∂x[N]) — full m×N Jacobian
-    J = [ndual_partial.(∂out, k) for k in 1:N]
-    return ndual_value.(out), J
-end
-```
-
-Versus N separate width-1 passes, NfwdMode{N} needs **one** pass.  NDual is the
-natural tangent type because its arithmetic is already register-friendly and no
-conversion is needed at the kernel boundary.
-
-### Open challenges
-
-- Non-float leaves (`Int`, `Bool`, …) carry zero partial and must bypass NDual wrapping.
-- Mixed-precision structs (`Float32` + `Float64` fields) require a promoted `T` or
-  separate NDual blocks per precision group.
-- `NfwdMode{N}` requires N to be chosen before compilation; adaptive chunk sizing
-  (as in ForwardDiff) would need dynamic dispatch or recompilation.
 """
 struct NDual{T<:IEEEFloat,N} <: AbstractFloat
     value::T
@@ -389,14 +212,8 @@ end
 @inline _pt_scale(p::NTuple{N,T}, s::T) where {N,T} = ntuple(i -> s * p[i], Val(N))
 # N=1 specializations avoid closure heap-allocation on the scalar (chunk_size=1) hot path.
 @inline _pt_scale(p::NTuple{1,T}, s::T) where {T} = (s * p[1],)
-# `_nfwd_zero_mask` plays the same role as `nan_tangent_guard` for scalar NDual algebra:
-# when the local seed / upstream factor `a` is zero, replace `b` by zero(b) before the
-# multiply so `0 * Inf` and `0 * NaN` collapse to zero instead of poisoning the tangent.
-# nfwd uses this in forward mode through `_pt_guarded_scale`, which masks zero NDual lanes
-# in singular formulas such as `log`, `sqrt`, `cbrt`, and `hypot`, and in reverse mode
-# through `_nfwd_real_dot`, which masks zero upstream cotangents before contracting them
-# against nfwd output tangents. This is the same strong-zero idea used in other AD systems,
-# including ForwardDiff, to keep inactive directions from turning into NaNs.
+# Zero lanes must stay zero at singular derivatives; mask before multiplication.
+# Scalar pullbacks use `nan_tangent_guard` for cotangents.
 @inline _nfwd_zero_mask(a, b) = ifelse(iszero(a), zero(b), b)
 @inline function _pt_guarded_scale(p::NTuple{N,T}, s::T) where {N,T}
     return ntuple(i -> begin
@@ -1238,7 +1055,6 @@ Base.complex(re::NDual{T,N}, im::NDual{T,N}) where {T,N} = Complex{NDual{T,N}}(r
 # ── Complex{NDual} math — explicit GPU-safe implementations ───────────────────────
 # Julia's generic Complex math (sin, cos, exp, log, sqrt) calls float(T::Type) and
 # has isnan-guard branches that do not compile cleanly to PTX for custom T.
-# Explicit implementations use only NDual scalar ops and compile without issues.
 
 @inline function Base.abs(z::Complex{NDual{T,N}}) where {T,N}
     return hypot(real(z), imag(z))
@@ -1278,25 +1094,12 @@ end
     return Complex(log(hypot(a, b)), atan(b, a))
 end
 
-# sqrt(a + bi) = sqrt((|z|+a)/2) + i·sign(b)·sqrt((|z|-a)/2)
-# Construct the NDual arguments to sqrt directly with _pt_scale to avoid an
-# unnecessary NDual*NDual product-rule evaluation (the factor 0.5 has zero partials).
+# Compute the derivative from sqrt's value; differentiating the textbook formula
+# loses derivatives when its real square-root arguments cancel.
 @inline function Base.sqrt(z::Complex{NDual{T,N}}) where {T,N}
-    a, b = real(z), imag(z)
-    r = hypot(a, b)
-    half = T(0.5)
-    re = sqrt(
-        NDual{T,N}(
-            (r.value + a.value) * half, _pt_scale(_pt_add(r.partials, a.partials), half)
-        ),
-    )
-    im =
-        copysign(one(NDual{T,N}), b) * sqrt(
-            NDual{T,N}(
-                (r.value - a.value) * half, _pt_scale(_pt_sub(r.partials, a.partials), half)
-            ),
-        )
-    return Complex(re, im)
+    y = sqrt(_nfwd_dual_value(z))
+    dz = ntuple(k -> _nfwd_dual_partial(z, k), Val(N))
+    return _scalar_ndual(y, _pt_guarded_scale(dz, inv(2 * y)))
 end
 
 # tan(z) = sin(z)/cos(z)
@@ -1315,6 +1118,64 @@ end
 #   • Replace the operation with a differentiable approximation.
 #   • Mark that argument as non-differentiable so NDual wrapping is skipped.
 #   • Open an issue if you believe the operation should have a subgradient rule.
+
+# Keep diagnostics local so Nfwd can load without Mooncake.
+@inline function _nfwd_boxed_message_width(io::IO, prefix::AbstractString)
+    cols = get(io, :displaysize, displaysize(io))[2]
+    return max(20, cols - textwidth(prefix))
+end
+
+function _nfwd_wrap_boxed_line(line, width::Int)
+    text = string(line)
+    isempty(text) && return (text,)
+    width < 1 && return (text,)
+    textwidth(text) <= width && return (text,)
+
+    wrapped = String[]
+    remaining = text
+    while textwidth(remaining) > width
+        split_idx = nothing
+        for idx in eachindex(remaining)
+            textwidth(SubString(remaining, 1, idx)) > width && break
+            remaining[idx] == ' ' && (split_idx = idx)
+        end
+        if isnothing(split_idx)
+            split_idx = firstindex(remaining)
+            for idx in eachindex(remaining)
+                textwidth(SubString(remaining, firstindex(remaining), idx)) > width && break
+                split_idx = idx
+            end
+        end
+        push!(wrapped, rstrip(SubString(remaining, firstindex(remaining), split_idx)))
+        remaining = lstrip(SubString(remaining, nextind(remaining, split_idx)))
+        isempty(remaining) && break
+    end
+    isempty(remaining) || push!(wrapped, remaining)
+    return Tuple(wrapped)
+end
+
+function _nfwd_print_boxed_error(io::IO, lines)
+    first_item = iterate(lines)
+    isnothing(first_item) && return nothing
+    line, state = first_item
+    rest_prefix = "  │ "
+    first_width = _nfwd_boxed_message_width(io, "")
+    rest_width = _nfwd_boxed_message_width(io, rest_prefix)
+    first_wrapped = _nfwd_wrap_boxed_line(line, first_width)
+    println(io, first(first_wrapped))
+    for wrapped_line in Base.tail(first_wrapped)
+        println(io, rest_prefix, wrapped_line)
+    end
+    while true
+        item = iterate(lines, state)
+        isnothing(item) && break
+        line, state = item
+        for wrapped_line in _nfwd_wrap_boxed_line(line, rest_width)
+            println(io, rest_prefix, wrapped_line)
+        end
+    end
+    print(io, "  └")
+end
 
 struct NDualUnsupportedError <: Exception
     op::Symbol
@@ -1639,105 +1500,9 @@ end
     return Base.mapreduce_impl(f, op, A, ifirst, ilast)
 end
 
-"""
-    Rule
-
-Callable forward-mode rule used by `nfwd`.
-
-`Rule` is built from a statically-known call signature. `buf` holds a reusable
-typed scratch buffer for in-place array lifting when a chunk-layout tangent is available.
-
-!!! warning
-    `Rule` owns mutable workspace. Reusing one instance avoids repeated wrapper
-    construction, but a single instance must not be shared across concurrent calls.
-    This is a general shared-mutable-state hazard, not something specific to `nfwd`.
-"""
-struct Rule{sig,N,Tbuf<:Base.RefValue}
-    buf::Tbuf
-end
-
-# Backward-compatible zero-arg constructor used by primitive rules in
-# rules_via_nfwd.jl.
-function Rule{sig,N}() where {sig,N}
-    Rule{sig,N,Base.RefValue{Any}}(Ref{Any}(nothing))
-end
-
-@inline rule_chunk_size(::Type{<:Rule{sig,N}}) where {sig,N} = N
-
-"""
-    RRule
-
-Callable reverse-mode rule used by `nfwd`.
-
-`RRule` is built from a statically-known call signature. Both direct
-[`build_rrule`](@ref) calls and primitive reverse-mode registration route through
-that signature-based construction path. `buf` holds reusable typed scratch buffers for
-cached scalar-output fast paths when that is available. `grad_buf` holds a separate
-pre-allocated gradient buffer for the single-array-input scalar-output fast paths, allowing
-the rrule to stay allocation-free at steady state without copying the computed gradient.
-
-The `scalar_out` type parameter is `true` when inference confirms at rule-build time that
-`f` returns an `IEEEFloat` scalar for the given input types. This allows the single-array
-rrule specialisation to skip the redundant primal type-check call, which otherwise costs
-one full function evaluation per gradient call.
-
-!!! warning
-    `RRule` owns mutable workspace in `buf` and `grad_buf`. Reusing one instance avoids
-    repeated wrapper construction, but a single instance must not be shared across
-    concurrent calls. This is a general shared-mutable-state hazard, not something
-    specific to `nfwd`.
-"""
-struct RRule{sig,N,Tbuf<:Base.RefValue,scalar_out,Tgbuf<:Base.RefValue}
-    buf::Tbuf
-    grad_buf::Tgbuf
-end
-
-# Backward-compatible zero-arg constructor used by primitive rules in
-# rules_via_nfwd.jl.
-function RRule{sig,N}() where {sig,N}
-    buf = Ref{Any}(nothing)
-    grad_buf = Ref{Any}(nothing)
-    return RRule{sig,N,typeof(buf),false,typeof(grad_buf)}(buf, grad_buf)
-end
-
-# Infer at rule-build time whether `sig` has a scalar IEEEFloat output.
-# Used to set the `scalar_out` type parameter on `RRule`, allowing the hot-path
-# rrule to skip the redundant primal type-check call for known-scalar functions.
-#
-# Uses `Base.return_types`, which is a best-effort hint: it may return `[Any]` for
-# type-unstable functions or under some world-age conditions. In those cases this
-# function safely returns `false`, and the rrule falls through to the runtime primal
-# check (`scalar_out=false` path). There is no correctness risk from a missed inference
-# and only a missed optimisation.
-function _nfwd_infer_scalar_output(sig::Type{<:Tuple})
-    F = sig.parameters[1]
-    Base.issingletontype(F) || return false
-    argtypes = Tuple{(sig.parameters[i] for i in 2:length(sig.parameters))...}
-    rt = Base.return_types(F.instance, argtypes)
-    return !isempty(rt) && rt[1] <: IEEEFloat
-end
-
 @inline function _nfwd_check_chunk_size(chunk_size::Integer)
     chunk_size > 0 && return Int(chunk_size)
     throw(ArgumentError("`chunk_size` must be a positive integer, got $chunk_size."))
-end
-
-# Shared preamble for frule/rrule builders: validate chunk_size, callable sig, and
-# debug_mode.
-@inline function _nfwd_validate(sig, chunk_size::Integer; debug_mode=false)
-    chunk_size = _nfwd_check_chunk_size(chunk_size)
-    _nfwd_check_callable_sig(sig)
-    debug_mode && throw(ArgumentError("nfwd does not currently support `debug_mode=true`."))
-    return chunk_size
-end
-
-# Conservative SIMD-friendly default: 8 lanes covers one AVX-512 register (8×Float64)
-# and two AVX2 registers. Chunk sizes beyond 8 add register pressure without
-# proportional throughput gains on most hardware.
-const _NFWD_PREFERRED_CHUNK_SIZE = 8
-
-@inline function _nfwd_default_chunk_size(x::Tuple)
-    return max(1, min(sum(_nfwd_input_dof, x), _NFWD_PREFERRED_CHUNK_SIZE))
 end
 
 # Type-level DOF: returns the number of differentiable scalar components for a
@@ -1749,298 +1514,6 @@ end
 @inline _nfwd_type_dof(::Type{<:AbstractArray}) = nothing
 @inline _nfwd_type_dof(::Type) = 0
 
-@inline function _nfwd_sig_dof(::Type{sig}) where {sig<:Tuple}
-    params = sig.parameters
-    total = 0
-    for i in 2:length(params)
-        d = _nfwd_type_dof(params[i])
-        d === nothing && return nothing
-        total += d
-    end
-    return total
-end
-
-@inline function _nfwd_sig_default_chunk_size(::Type{sig}) where {sig<:Tuple}
-    dof = _nfwd_sig_dof(sig)
-    preferred = _NFWD_PREFERRED_CHUNK_SIZE
-    return dof === nothing ? preferred : max(1, min(dof, preferred))
-end
-
-@inline function _nfwd_resolve_chunk_size(chunk_size, x::Tuple)
-    return if isnothing(chunk_size)
-        _nfwd_default_chunk_size(x)
-    else
-        _nfwd_check_chunk_size(chunk_size)
-    end
-end
-
-@inline _nfwd_is_supported_scalar(::Type{<:IEEEFloat}) = true
-@inline _nfwd_is_supported_scalar(::Type{<:Complex{<:IEEEFloat}}) = true
-@inline _nfwd_is_supported_scalar(::Type) = false
-
-@inline _nfwd_tuple_primal_supported(::Tuple{}) = true
-@inline function _nfwd_tuple_primal_supported(x::Tuple)
-    return _nfwd_is_supported_primal(first(x)) && _nfwd_tuple_primal_supported(Base.tail(x))
-end
-
-@inline _nfwd_is_supported_primal(::IEEEFloat) = true
-@inline _nfwd_is_supported_primal(::Complex{<:IEEEFloat}) = true
-@inline function _nfwd_is_supported_primal(x::Array{ET}) where {ET}
-    _nfwd_is_supported_scalar(ET)
-end
-@inline _nfwd_is_supported_primal(x::Tuple) = _nfwd_tuple_primal_supported(x)
-@inline _nfwd_is_supported_primal(::Any) = false
-
-abstract type UnsupportedError <: Exception end
-
-struct UnsupportedInputError <: UnsupportedError
-    msg::String
-end
-
-struct UnsupportedOutputError <: UnsupportedError
-    msg::String
-end
-
-# Keep diagnostics local so Nfwd can load without Mooncake.
-@inline function _nfwd_boxed_message_width(io::IO, prefix::AbstractString)
-    cols = get(io, :displaysize, displaysize(io))[2]
-    return max(20, cols - textwidth(prefix))
-end
-
-function _nfwd_wrap_boxed_line(line, width::Int)
-    text = string(line)
-    isempty(text) && return (text,)
-    width < 1 && return (text,)
-    textwidth(text) <= width && return (text,)
-
-    wrapped = String[]
-    remaining = text
-    while textwidth(remaining) > width
-        split_idx = nothing
-        for idx in eachindex(remaining)
-            textwidth(SubString(remaining, 1, idx)) > width && break
-            remaining[idx] == ' ' && (split_idx = idx)
-        end
-        if isnothing(split_idx)
-            split_idx = firstindex(remaining)
-            for idx in eachindex(remaining)
-                textwidth(SubString(remaining, firstindex(remaining), idx)) > width && break
-                split_idx = idx
-            end
-        end
-        push!(wrapped, rstrip(SubString(remaining, firstindex(remaining), split_idx)))
-        remaining = lstrip(SubString(remaining, nextind(remaining, split_idx)))
-        isempty(remaining) && break
-    end
-    isempty(remaining) || push!(wrapped, remaining)
-    return Tuple(wrapped)
-end
-
-function _nfwd_print_boxed_error(io::IO, lines)
-    first_item = iterate(lines)
-    isnothing(first_item) && return nothing
-    line, state = first_item
-    rest_prefix = "  │ "
-    first_width = _nfwd_boxed_message_width(io, "")
-    rest_width = _nfwd_boxed_message_width(io, rest_prefix)
-    first_wrapped = _nfwd_wrap_boxed_line(line, first_width)
-    println(io, first(first_wrapped))
-    for wrapped_line in Base.tail(first_wrapped)
-        println(io, rest_prefix, wrapped_line)
-    end
-    while true
-        item = iterate(lines, state)
-        isnothing(item) && break
-        line, state = item
-        for wrapped_line in _nfwd_wrap_boxed_line(line, rest_width)
-            println(io, rest_prefix, wrapped_line)
-        end
-    end
-    print(io, "  └")
-end
-
-@inline function Base.showerror(
-    io::IO, err::Union{UnsupportedInputError,UnsupportedOutputError}
-)
-    return _nfwd_print_boxed_error(io, split(err.msg, '\n'))
-end
-
-@inline _nfwd_supported_input_summary() = "IEEEFloat scalars, Complex{<:IEEEFloat} scalars, and dense Arrays with those element types"
-
-@inline _nfwd_supported_output_summary() = "IEEEFloat scalars, Complex{<:IEEEFloat} scalars, dense Arrays with those element types, and tuples thereof"
-
-@inline _nfwd_shape_summary(::IEEEFloat) = "scalar"
-@inline _nfwd_shape_summary(::Complex{<:IEEEFloat}) = "scalar"
-@inline _nfwd_shape_summary(x::AbstractArray) = "size $(size(x))"
-@inline _nfwd_shape_summary(x::Tuple) = "tuple length $(length(x))"
-@inline _nfwd_shape_summary(::Any) = "not size-bearing"
-
-@inline _nfwd_value_summary(x) = "$(typeof(x)) ($(_nfwd_shape_summary(x)))"
-
-@inline function _nfwd_inputs_summary(xs::Tuple)
-    isempty(xs) && return "  (none)"
-    return join(ntuple(i -> "  $i. $(_nfwd_value_summary(xs[i]))", Val(length(xs))), '\n')
-end
-
-@inline _nfwd_input_error(x) = throw(
-    UnsupportedInputError(
-        "nfwd input unsupported.\n" *
-        "Supported nfwd inputs: $(_nfwd_supported_input_summary()).\n" *
-        "Input:\n" *
-        "  $(_nfwd_value_summary(x))",
-    ),
-)
-
-@inline function _nfwd_output_error(y)
-    throw(
-        UnsupportedOutputError(
-            "nfwd output unsupported.\n" *
-            "Supported nfwd inputs: $(_nfwd_supported_input_summary()).\n" *
-            "Supported nfwd outputs: $(_nfwd_supported_output_summary()).\n" *
-            "Output:\n" *
-            "  $(_nfwd_value_summary(y))",
-        ),
-    )
-end
-
-@inline function _nfwd_output_error(xs::Tuple, y)
-    throw(
-        UnsupportedOutputError(
-            "nfwd output unsupported.\n" *
-            "Supported nfwd inputs: $(_nfwd_supported_input_summary()).\n" *
-            "Supported nfwd outputs: $(_nfwd_supported_output_summary()).\n" *
-            "Inputs:\n" *
-            "$(_nfwd_inputs_summary(xs))\n" *
-            "Output:\n" *
-            "  $(_nfwd_value_summary(y))",
-        ),
-    )
-end
-
-@inline function _nfwd_check_primal(x)
-    _nfwd_is_supported_primal(x) || _nfwd_input_error(x)
-    return x
-end
-
-@inline function _nfwd_check_callable_sig(sig::Type{<:Tuple})
-    F = sig.parameters[1]
-    Base.issingletontype(F) || throw(
-        ArgumentError(
-            "nfwd only supports stateless callables for rule construction. Got $F. " *
-            "Stateless callables are required because nfwd re-evaluates the function " *
-            "multiple times with different tangent seeds; a mutable callable would " *
-            "produce incorrect gradients on the second and subsequent evaluations.",
-        ),
-    )
-    f = F.instance
-    argsig = Tuple{(sig.parameters[i] for i in 2:length(sig.parameters))...}
-    hasmethod(f, argsig) && return sig
-    throw(ArgumentError("nfwd rule construction expected a callable signature, got $sig."))
-end
-
-@inline _nfwd_rule_sig(::Rule{sig}) where {sig} = sig
-@inline _nfwd_rule_sig(::RRule{sig}) where {sig} = sig
-
-#
-# ── Canonical slot traversal ──────────────────────────────────────────────────────
-#
-# Every supported nfwd primal decomposes into a fixed number of scalar "slots" in
-# a canonical order:
-#   • IEEEFloat              → 1 slot  (the value itself)
-#   • Complex{<:IEEEFloat}   → 2 slots (real, imag)
-#   • AbstractArray{<:above} → one slot per scalar component, in eachindex order
-#   • Tuple of the above     → concatenation, left to right
-#
-# `_nfwd_fold_slots` and `_nfwd_unfold_slots` define this order exactly once.
-# All DOF counting, basis seeding, and gradient scatter must use these helpers so
-# that the slot order is guaranteed to agree everywhere.
-
-"""
-    _nfwd_fold_slots(f, init, x, state) -> (acc, state)
-
-Left-fold over the scalar slots of `x` in canonical order.  Each slot corresponds
-to one differentiable scalar degree of freedom.  Real IEEE-float values contribute
-one floating-point slot.  Complex IEEE-float values contribute two scalar slots,
-visited as real then imaginary.  Tuples are visited left to right, and arrays are
-visited in `eachindex` order.
-
-Each slot visit calls `(acc, state) = f(acc, x_leaf, slot_index_within_leaf, state)`
-and returns the updated accumulator and state.  The slot cursor should be threaded
-through `state` by the caller.
-"""
-@inline function _nfwd_fold_slots(f::F, init, x::IEEEFloat, state) where {F}
-    return f(init, x, 1, state)
-end
-
-@inline function _nfwd_fold_slots(f::F, init, x::Complex{<:IEEEFloat}, state) where {F}
-    acc, state = f(init, x, 1, state)  # real part
-    return f(acc, x, 2, state)          # imag part
-end
-
-@inline function _nfwd_fold_slots(
-    f::F, init, x::AbstractArray{T}, state
-) where {F,T<:IEEEFloat}
-    acc = init
-    @inbounds for i in eachindex(x)
-        acc, state = f(acc, x, i, state)
-    end
-    return acc, state
-end
-
-@inline function _nfwd_fold_slots(
-    f::F, init, x::AbstractArray{Complex{T}}, state
-) where {F,T<:IEEEFloat}
-    acc = init
-    @inbounds for i in eachindex(x)
-        acc, state = f(acc, x, 2i - 1, state)  # real part of element i
-        acc, state = f(acc, x, 2i, state)       # imag part of element i
-    end
-    return acc, state
-end
-
-@inline _nfwd_fold_slots(f::F, init, x::Tuple{}, state) where {F} = (init, state)
-@inline function _nfwd_fold_slots(f::F, init, x::Tuple, state) where {F}
-    acc, state = _nfwd_fold_slots(f, init, first(x), state)
-    return _nfwd_fold_slots(f, acc, Base.tail(x), state)
-end
-
-"""
-    _nfwd_unfold_slots(f, x, state) -> (rebuilt, state)
-
-Map-like structural rebuild over the primitive leaves of `x`.  Each slot
-corresponds to one differentiable scalar degree of freedom (same semantics as
-`_nfwd_fold_slots`).  Each leaf visit calls `(result, state) = f(x_leaf, state)` and
-returns the rebuilt value for that leaf position.  For tuples, the unfold recurses
-left to right and collects per-leaf results into a new tuple.
-
-The returned value at each leaf position may have a different type from the input
-leaf (e.g. seeding produces NTuples from scalar inputs).  The slot cursor should
-be threaded through `state` by the caller.
-
-`_nfwd_fold_slots` and `_nfwd_unfold_slots` agree on traversal order: tuples left to right,
-arrays in `eachindex` order.  Within each leaf, the number of slots consumed equals
-`_nfwd_input_dof(leaf)`.
-"""
-@inline function _nfwd_unfold_slots(
-    f::F,
-    x::Union{
-        IEEEFloat,
-        Complex{<:IEEEFloat},
-        AbstractArray{<:IEEEFloat},
-        AbstractArray{<:Complex{<:IEEEFloat}},
-    },
-    state,
-) where {F}
-    return f(x, state)
-end
-
-@inline _nfwd_unfold_slots(f::F, x::Tuple{}, state) where {F} = ((), state)
-@inline function _nfwd_unfold_slots(f::F, x::Tuple, state) where {F}
-    head, state = _nfwd_unfold_slots(f, first(x), state)
-    tail, state = _nfwd_unfold_slots(f, Base.tail(x), state)
-    return (head, tail...), state
-end
-
 # ── DOF counting ─────────────────────────────────────────────────────────────────
 
 @inline _nfwd_input_dof(x::IEEEFloat) = 1
@@ -2048,5 +1521,488 @@ end
 @inline _nfwd_input_dof(x::AbstractArray{<:IEEEFloat}) = length(x)
 @inline _nfwd_input_dof(x::AbstractArray{<:Complex{<:IEEEFloat}}) = 2 * length(x)
 @inline _nfwd_input_dof(x::Tuple) = sum(_nfwd_input_dof, x; init=0)
+
+# ──────────────────────────────────────────────────────────────────────────
+# `NDualArray{Element,N,D,A,Wrapped,B}` is the canonical array V.
+# The primal aliases user storage and remains usable by BLAS/LAPACK; partials are slot-local.
+# B = _block_type(A) holds lanes in element-major shape (N, size(primal)...), so each
+# element's lanes are contiguous. Memory primals use rank-2 blocks.
+# Wrapped is NDual{T,N} for real T, Complex{NDual{T,N}} for Complex{T}; element access
+# constructs it lazily while the AbstractArray supertype preserves generic dispatch.
+# Lane views are strided; consumers needing dense arrays (ccall/pointer/setfield!) must use
+# the block. Mooncake methods live in tangents/lifted.jl.
+
+export NDualArray
+const FloatOrComplex = Union{IEEEFloat,Complex{<:IEEEFloat}}
+
+# The coherent wrapped-element type for an `NDualArray` of `Element` at width `N` — what
+# `getindex` actually returns. Used by the inner constructor to reject an incoherent `Wrapped`.
+@inline _wrapped_eltype(::Type{Element}, ::Val{N}) where {Element<:IEEEFloat,N} = NDual{
+    Element,N
+}
+@inline function _wrapped_eltype(
+    ::Type{Element}, ::Val{N}
+) where {T<:IEEEFloat,Element<:Complex{T},N}
+    return Complex{NDual{T,N}}
+end
+
+# ──────────────────────────────────────────────────────────────────────────
+# `PartialsBlock{T, D}` — the element-major partials block, one type on every supported Julia.
+#
+# A header over a flat Vector keeps storage resizable on Julia 1.10, where Base.reshape would
+# mark it shared; the trailing dimension follows the parent's length. `DenseArray` keeps
+# StridedArray/BLAS dispatch.
+
+struct PartialsBlock{T,D} <: DenseArray{T,D}
+    parent::Vector{T}
+    dims::NTuple{D,Int}
+end
+@inline function PartialsBlock{T,D}(::UndefInitializer, dims::Vararg{Int,D}) where {T,D}
+    return PartialsBlock{T,D}(Vector{T}(undef, prod(dims)), dims)
+end
+
+# `dims` with the trailing entry recomputed from the parent's current length. A zero leading
+# product means an empty block, which never grows, so the stored entry stands.
+@inline function _derived_dims(dims::NTuple{D,Int}, len::Int) where {D}
+    lead = 1
+    @inbounds for i in 1:(D - 1)
+        lead *= dims[i]
+    end
+    lead == 0 && return dims
+    return (Base.front(dims)..., len ÷ lead)
+end
+
+@inline function Base.size(b::PartialsBlock)
+    return _derived_dims(getfield(b, :dims), length(getfield(b, :parent)))
+end
+Base.length(b::PartialsBlock) = length(getfield(b, :parent))
+Base.IndexStyle(::Type{<:PartialsBlock}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(b::PartialsBlock, i::Int) = getfield(b, :parent)[i]
+Base.@propagate_inbounds function Base.setindex!(b::PartialsBlock, v, i::Int)
+    getfield(b, :parent)[i] = v
+    return b
+end
+Base.strides(b::PartialsBlock) = Base.size_to_strides(1, size(b)...)
+Base.elsize(::Type{<:PartialsBlock{T}}) where {T} = sizeof(T)
+# `cconvert` hands a `ccall` the parent `Array` rather than the block, so the argument the GC roots
+# is a real heap object and the block header itself need never be boxed.
+Base.cconvert(::Type{Ptr{T}}, b::PartialsBlock{T}) where {T} = getfield(b, :parent)
+function Base.unsafe_convert(::Type{Ptr{T}}, b::PartialsBlock{T}) where {T}
+    return Base.unsafe_convert(Ptr{T}, getfield(b, :parent))
+end
+Base.dataids(b::PartialsBlock) = Base.dataids(getfield(b, :parent))
+Base.copy(b::PartialsBlock) = PartialsBlock(copy(getfield(b, :parent)), getfield(b, :dims))
+Base.fill!(b::PartialsBlock, x) = (fill!(getfield(b, :parent), x); b)
+function Base.convert(::Type{PartialsBlock{S,D}}, b::PartialsBlock{T,D}) where {S,T,D}
+    return PartialsBlock{S,D}(convert(Vector{S}, getfield(b, :parent)), getfield(b, :dims))
+end
+# Reshaping a block is a new header over the same parent, so it neither copies nor marks the
+# parent shared (which would break the resize primitives on 1.10).
+function Base.reshape(b::PartialsBlock{T}, dims::NTuple{D,Int}) where {T,D}
+    prod(dims) == length(b) || throw(
+        DimensionMismatch("cannot reshape a block of length $(length(b)) to size $dims")
+    )
+    return PartialsBlock{T,D}(getfield(b, :parent), dims)
+end
+
+# Access the flat parent to keep hot stores on one array; the fallback serves CUDA blocks.
+@inline _block_storage(b::PartialsBlock) = getfield(b, :parent)
+@inline _block_storage(b) = b
+
+@static if VERSION >= v"1.11-rc4"  # `Memory` does not exist on Julia 1.10.
+    # A window into `memblock` covering the `prod(dims) ÷ N` columns starting at the backing
+    # `Memory`'s slot `off`. The block is element-major, so slot j owns flat entries
+    # `(j-1)*N+1 : j*N`; sharing that storage is what makes a lane written through an `Array`'s V
+    # visible through its backing `Memory`'s V, mirroring the primal aliasing.
+    #
+    # Traced growth keeps the window aligned by following the primal's `:ref`/`:size`
+    # writes; a Base `resize!` of the block places data by its own length, so it drifts
+    # from the primal.
+    @inline function _window_block(
+        memblock::PartialsBlock{E,2}, ::Val{N}, off::Int, dims::NTuple{D,Int}
+    ) where {E,N,D}
+        parent_ref = getfield(getfield(memblock, :parent), :ref)
+        len = prod(dims)
+        ref = _block_column_ref(parent_ref, off, N)
+        return PartialsBlock{E,D}(Base.wrap(Array, ref, (len,))::Vector{E}, dims)
+    end
+end
+
+# Unknown containers must define _block_type rather than silently getting CPU storage.
+# Backends with different orientation override _lane_index and tangent_view.
+# Memory is one-dimensional and uses a rank-2 block.
+@inline _block_type(::Type{Array{Element,D}}) where {Element,D} = PartialsBlock{
+    Element,D + 1
+}
+@static if VERSION >= v"1.11-rc4"  # `Memory` does not exist on Julia 1.10.
+    @inline _block_type(::Type{Memory{Element}}) where {Element} = PartialsBlock{Element,2}
+end
+@inline _block_dims(N::Int, p) = (N, size(p)...)
+@inline _block_shape_ok(block, N::Int, p) = size(block) == (N, size(p)...)
+
+@inline _allocate_block(::Val{N}, p::A) where {N,A} = _block_type(A)(
+    undef, _block_dims(N, p)...
+)
+@static if VERSION >= v"1.11-rc4"
+    @inline function _allocate_block(w::Val{N}, p::Array{E}) where {N,E}
+        ref = getfield(p, :ref)
+        dims = _block_dims(N, p)
+        length(ref.mem) == length(p) && return _block_type(typeof(p))(undef, dims...)
+        # Growth can reuse either end of the backing Memory; unseeded capacity stays zero.
+        block = fill!(PartialsBlock{E,2}(undef, N, length(ref.mem)), zero(E))
+        return _window_block(block, w, Core.memoryrefoffset(ref), dims)
+    end
+end
+
+@noinline function _throw_block_shape_error(block_size, N, primal_size)
+    return throw(
+        DimensionMismatch(
+            "NDualArray partials block has size $block_size; expected $N lanes over a " *
+            "primal of size $primal_size.",
+        ),
+    )
+end
+
+struct NDualArray{
+    Element<:FloatOrComplex,
+    N,
+    D,
+    A<:AbstractArray{Element,D},
+    Wrapped,
+    B<:AbstractArray{Element},
+} <: AbstractArray{Wrapped,D}
+    primal::A
+    partials_block::B
+    # Enforce coherent element and block types; static checks constant-fold, shape is O(1).
+    function NDualArray{Element,N,D,A,Wrapped,B}(
+        primal::A, partials_block::B
+    ) where {
+        Element<:FloatOrComplex,
+        N,
+        D,
+        A<:AbstractArray{Element,D},
+        Wrapped,
+        B<:AbstractArray{Element},
+    }
+        Wrapped === _wrapped_eltype(Element, Val(N)) || throw(
+            ArgumentError(
+                "NDualArray Wrapped parameter $Wrapped is incoherent: expected " *
+                "$(_wrapped_eltype(Element, Val(N))) for Element=$Element, N=$N.",
+            ),
+        )
+        B === _block_type(A) || throw(
+            ArgumentError(
+                "NDualArray block parameter $B is incoherent: expected " *
+                "$(_block_type(A)) for A=$A.",
+            ),
+        )
+        # Pass the size, not the block: passing a fresh block escapes it and allocates.
+        _block_shape_ok(partials_block, N, primal) ||
+            _throw_block_shape_error(size(partials_block), N, size(primal))
+        return new{Element,N,D,A,Wrapped,B}(primal, partials_block)
+    end
+end
+
+# Pack per-lane same-shape arrays into a fresh element-major block: lane `k` of element
+# `j` lands at linear block index `(j - 1) * N + k` (the block's leading dim is the lane).
+# Every block packer calls this, so no seed shape can leave a partial unwritten.
+function _check_seed_axes(p, ts)
+    for t in ts
+        axes(t) == axes(p) || throw(
+            DimensionMismatch(
+                "a seed with axes $(axes(t)) cannot carry the partials of a primal with " *
+                "axes $(axes(p))",
+            ),
+        )
+    end
+end
+@inline function _pack_block(
+    p::A, ts::NTuple{N,<:AbstractArray{Element}}
+) where {Element,N,A<:AbstractArray{Element}}
+    _check_seed_axes(p, ts)
+    block = _allocate_block(Val(N), p)
+    @inbounds for k in 1:N
+        tk = ts[k]
+        for j in 1:length(p)
+            block[(j - 1) * N + k] = tk[j]
+        end
+    end
+    return block
+end
+
+# Per-lane arrays are packed into a fresh block. The 5-/6-parameter forms keep the caller's
+# `Wrapped` and `B` so the inner constructor still rejects incoherent ones.
+@inline function NDualArray{Element,N,D,A}(
+    p::A, ts::NTuple{N,<:AbstractArray{Element}}
+) where {Element<:FloatOrComplex,N,D,A<:AbstractArray{Element,D}}
+    return NDualArray{Element,N,D,A,_wrapped_eltype(Element, Val(N)),_block_type(A)}(
+        p, _pack_block(p, ts)
+    )
+end
+@inline function NDualArray{Element,N,D,A,Wrapped}(
+    p::A, ts::NTuple{N,<:AbstractArray{Element}}
+) where {Element<:FloatOrComplex,N,D,A<:AbstractArray{Element,D},Wrapped}
+    return NDualArray{Element,N,D,A,Wrapped,_block_type(A)}(p, _pack_block(p, ts))
+end
+@inline function NDualArray{Element,N,D,A,Wrapped,B}(
+    p::A, ts::NTuple{N,<:AbstractArray{Element}}
+) where {Element<:FloatOrComplex,N,D,A<:AbstractArray{Element,D},Wrapped,B}
+    return NDualArray{Element,N,D,A,Wrapped,B}(p, _pack_block(p, ts)::B)
+end
+
+# Block-accepting outer constructor: adopt an existing element-major block AS the partials
+# storage (no copy — the caller passes a block deliberately, usually to share storage with
+# another V so mutations through either are visible through both).
+@inline function NDualArray{Element,N,D,A}(
+    p::A, block::AbstractArray{Element}
+) where {Element<:FloatOrComplex,N,D,A<:AbstractArray{Element,D}}
+    return NDualArray{Element,N,D,A,_wrapped_eltype(Element, Val(N)),_block_type(A)}(
+        p, block
+    )
+end
+
+# Zero-init seed: allocate a fresh slot-local zero block matching the primal.
+@inline function NDualArray{Element,N,D,A}(
+    p::A
+) where {Element<:FloatOrComplex,N,D,A<:AbstractArray{Element,D}}
+    block = fill!(_allocate_block(Val(N), p), zero(Element))
+    return NDualArray{Element,N,D,A,_wrapped_eltype(Element, Val(N)),_block_type(A)}(
+        p, block
+    )
+end
+
+# The canonical NDualArray V-type for a primal array type `A` at width `N` — the single source
+# of the type's parameter arity, so `dual_type`/`lifted_type` don't spell out the block param.
+@inline _ndual_array_V(::Type{A}, ::Val{N}) where {Element<:FloatOrComplex,D,A<:AbstractArray{Element,D},N} = NDualArray{
+    Element,N,D,A,_wrapped_eltype(Element, Val(N)),_block_type(A)
+}
+
+# Centralise element-major lane addressing here. Duplicating the formula would
+# silently address the wrong lane.
+@inline _lane_index(::NDualArray{Element,N}, elem::Int, lane::Int) where {Element,N} =
+    (elem - 1) * N + lane
+
+# Strided view of lane `k`; writes go through to the block.
+@inline function tangent_view(a::NDualArray{Element,N,D}, k::Integer) where {Element,N,D}
+    _check_block(a)
+    return view(getfield(a, :partials_block), k, axes(getfield(a, :primal))...)
+end
+
+# Shape follows the primal; resize mutates primal and block together while preserving
+# the immutable wrapper's field identities.
+Base.size(a::NDualArray) = size(a.primal)
+function Base.IndexStyle(::Type{<:NDualArray{<:Any,<:Any,<:Any,A}}) where {A}
+    return IndexStyle(A)
+end
+
+# Reads past the block are unchecked, so a primal grown outside a forward rule must throw.
+@inline _check_block(a::NDualArray{<:Any,N}) where {N} = _check_storage(
+    length(getfield(a, :partials_block)), N, length(getfield(a, :primal))
+)
+# Element-wise V arrays share the check with `N == 1` and one V entry per element.
+@inline function _check_storage(entries::Int, N::Int, len::Int)
+    entries >= N * len || _throw_storage_mismatch()
+    return nothing
+end
+@noinline function _throw_storage_mismatch()
+    throw(
+        ArgumentError(
+            "A value no longer matches its forward derivative storage: it was replaced " *
+            "or resized by a call without a derivative (e.g. in a `sprint` callback), " *
+            "while threads wrote to one object, or after the rule was built (e.g. a " *
+            "global). After changing a global, prepare the cache with " *
+            "`config=Mooncake.Config(empty_cache=true)`, or call " *
+            "`Mooncake.empty_mooncake_caches!()` before building a rule directly.",
+        ),
+    )
+end
+
+# The primal's linear index for `i`, which `_lane_index` turns into a block address.
+# `LinearIndices` accepts both the linear and the cartesian index forms and bounds-checks them,
+# so the block access itself can be `@inbounds`.
+@inline function _linear_elem(a::NDualArray, i::Vararg{Int})
+    _check_block(a)
+    return LinearIndices(getfield(a, :primal))[i...]
+end
+
+# Assemble the scalar V of one element from its primal and its primal-typed lanes.
+@inline _scalar_ndual(y::T, parts::NTuple{N,T}) where {T<:IEEEFloat,N} = NDual{T,N}(
+    y, parts
+)
+@inline function _scalar_ndual(
+    y::Complex{R}, parts::NTuple{N,Complex{R}}
+) where {R<:IEEEFloat,N}
+    return Complex(
+        NDual{R,N}(real(y), ntuple(k -> real(parts[k]), Val(N))),
+        NDual{R,N}(imag(y), ntuple(k -> imag(parts[k]), Val(N))),
+    )
+end
+
+# _scalar_ndual handles real/complex elements; setindex! dispatches on their distinct V types.
+@inline function Base.getindex(a::NDualArray{Element,N}, i::Vararg{Int}) where {Element,N}
+    block = _block_storage(getfield(a, :partials_block))
+    e = _linear_elem(a, i...)
+    return _scalar_ndual(
+        a.primal[i...], ntuple(k -> @inbounds(block[_lane_index(a, e, k)]), Val(N))
+    )
+end
+@inline function Base.setindex!(
+    a::NDualArray{Element,N}, x::NDual{Element,N}, i::Vararg{Int}
+) where {Element<:IEEEFloat,N}
+    a.primal[i...] = x.value
+    block = _block_storage(getfield(a, :partials_block))
+    e = _linear_elem(a, i...)
+    @inbounds for k in 1:N
+        block[_lane_index(a, e, k)] = x.partials[k]
+    end
+    return a
+end
+# Complex eltype: the V element is `Complex{NDual{T,N}}` (real/imag each an `NDual`). The primal
+# and the block hold `Complex{T}`, so split/recombine the real and imaginary parts.
+@inline function Base.setindex!(
+    a::NDualArray{Element,N}, x::Complex{NDual{T,N}}, i::Vararg{Int}
+) where {T<:IEEEFloat,Element<:Complex{T},N}
+    a.primal[i...] = Complex(x.re.value, x.im.value)
+    block = _block_storage(getfield(a, :partials_block))
+    e = _linear_elem(a, i...)
+    @inbounds for k in 1:N
+        block[_lane_index(a, e, k)] = Complex(x.re.partials[k], x.im.partials[k])
+    end
+    return a
+end
+# A real dual stored into a complex array (e.g. `copyto!(::complex, ::real)`) promotes: the
+# imaginary part of the value and of every partial is zero.
+@inline function Base.setindex!(
+    a::NDualArray{Element,N}, x::NDual{T,N}, i::Vararg{Int}
+) where {T<:IEEEFloat,Element<:Complex{T},N}
+    a.primal[i...] = Complex(x.value)
+    block = _block_storage(getfield(a, :partials_block))
+    e = _linear_elem(a, i...)
+    @inbounds for k in 1:N
+        block[_lane_index(a, e, k)] = Complex(x.partials[k])
+    end
+    return a
+end
+# No element-type convert: it would copy the primal and sever user-storage aliasing.
+# Converting stores must rebuild V over the destination,
+# or fail with MethodError. Scalar NDual conversion is safe because storage is inline.
+
+# ──────────────────────────────────────────────────────────────────────────
+# `NDualRef{P,N}` keeps partials in a separate Ref for parallel raw-pointer access.
+# Its distinct type prevents generic struct re-lifting; seeds, materialisation, field
+# access and pointer rules handle it explicitly. The primal Ref lives in Lifted.
+export NDualRef
+struct NDualRef{P<:FloatOrComplex,N}
+    partials::Base.RefValue{NTuple{N,P}}
+    # Suppress the implicit constructor: at N=0 its unbound P would fail Aqua.
+    function NDualRef{P,N}(partials::Base.RefValue{NTuple{N,P}}) where {P<:FloatOrComplex,N}
+        return new{P,N}(partials)
+    end
+end
+# Zero-init seed: fresh slot-local partials.
+@inline function NDualRef{P,N}() where {P<:FloatOrComplex,N}
+    return NDualRef{P,N}(Base.RefValue{NTuple{N,P}}(ntuple(_ -> zero(P), Val(N))))
+end
+
+# ──────────────────────────────────────────────────────────────────────────
+# `NDualMemoryRef{Element,N,M}` covers MemoryRef, which is not an AbstractArray.
+# Keep the primal ref usable by ccall and the shared (N,ncols) partials block as a flat
+# backing ref at column 1, lane 1. col selects the element; memoryrefnew advances it by i-1.
+# Sharing with Memory/Array V preserves mutation aliasing. Column col+j pairs with primal
+# slot memoryrefoffset(primal)+j: Memory factories cover the full backing, whereas
+# Array-projected refs stop at the array's logical end.
+
+@static if VERSION >= v"1.11-rc4"
+    export NDualMemoryRef
+
+    # A flat MemoryRef keeps the V type rank-independent and Array.ref projection alloc-free.
+    # Reconstruct shaped blocks only for bulk operations, off the hot path.
+    struct NDualMemoryRef{Element<:FloatOrComplex,N,M<:Memory{Element}}
+        primal::MemoryRef{Element}
+        partials_ref::MemoryRef{Element}
+        ncols::Int
+        col::Int
+        function NDualMemoryRef{Element,N,M}(
+            primal::MemoryRef{Element},
+            partials_ref::MemoryRef{Element},
+            ncols::Int,
+            col::Int,
+        ) where {Element<:FloatOrComplex,N,M<:Memory{Element}}
+            # Validate against seeded columns, not backing capacity: Array refs may have slack.
+            # Column ncols+1 is formable but not dereferenceable, including an empty array's ref.
+            1 <= col <= ncols + 1 || throw(
+                ArgumentError(
+                    "NDualMemoryRef column $col is past the $ncols partials columns. The " *
+                    "offset is inside the backing `Memory` but past the seeded array's " *
+                    "length, so there is no partials column for it.",
+                ),
+            )
+            return new{Element,N,M}(primal, partials_ref, ncols, col)
+        end
+    end
+
+    # Convenience for the block-shaped construction sites and the Memory-seed factory:
+    # validate the block's lane rows, then adopt its backing ref and column count.
+    @inline function NDualMemoryRef{Element,N,M}(
+        primal::MemoryRef{Element}, block::PartialsBlock{Element,2}, col::Int
+    ) where {Element<:FloatOrComplex,N,M<:Memory{Element}}
+        size(block, 1) == N || throw(
+            DimensionMismatch(
+                "NDualMemoryRef partials block has $(size(block, 1)) rows; " *
+                "expected the chunk width N = $N (lane-leading layout).",
+            ),
+        )
+        return NDualMemoryRef{Element,N,M}(
+            primal, getfield(getfield(block, :parent), :ref), size(block, 2), col
+        )
+    end
+
+    # Zero-init seed: a fresh zero block covering the whole backing `Memory` (column j ↔ mem
+    # slot j), so the referenced element's column is the ref's offset. Element types in
+    # `FloatOrComplex` are bits types, so undef iteration is not needed.
+    @inline function NDualMemoryRef{Element,N,M}(
+        p::MemoryRef{Element}
+    ) where {Element<:FloatOrComplex,N,M<:Memory{Element}}
+        block = fill!(PartialsBlock{Element,2}(undef, N, length(p.mem)), zero(Element))
+        return NDualMemoryRef{Element,N,M}(p, block, Core.memoryrefoffset(p))
+    end
+
+    # Column col starts at lane 1; n columns occupy n*N contiguous entries.
+    # Skip bounds checks: construction confines col to 1:ncols+1 and lanes stay in 1:N.
+    # Dereferencing the end ref is primal UB; checking every lane would tax scalar access.
+    @inline function _block_column_ref(partials_ref::MemoryRef, col::Int, N::Int)
+        col == 1 && return partials_ref
+        return Core.memoryrefnew(partials_ref, (col - 1) * N + 1, false)
+    end
+    @inline function _column_ref(v::NDualMemoryRef{E,N}) where {E,N}
+        return _block_column_ref(getfield(v, :partials_ref), getfield(v, :col), N)
+    end
+
+    # Read the `N` contiguous lanes starting at `colref` (position 1 == `colref` itself), and
+    # write them. Alloc-free (`memoryref` ops + an isbits `ntuple`).
+    @inline function _read_lanes(colref::MemoryRef, ::Val{N}) where {N}
+        return ntuple(
+            k -> Core.memoryrefget(Core.memoryrefnew(colref, k, false), :not_atomic, false),
+            Val(N),
+        )
+    end
+    @inline function _write_lanes!(colref::MemoryRef, vals, ::Val{N}) where {N}
+        for k in 1:N
+            Core.memoryrefset!(
+                Core.memoryrefnew(colref, k, false), vals[k], :not_atomic, false
+            )
+        end
+        return nothing
+    end
+
+    # Reconstruct the whole `(N, ncols)` block sharing the ref's backing (bulk/interface ops
+    # only — off the hot path). `partials_ref` is col-1 lane-1, so wrapping `N * ncols` entries
+    # from it reproduces the original block exactly.
+    @inline function _reconstruct_block(v::NDualMemoryRef{E,N}) where {E,N}
+        ncols = getfield(v, :ncols)
+        flat = Base.wrap(Array, getfield(v, :partials_ref), (N * ncols,))::Vector{E}
+        return PartialsBlock{E,2}(flat, (N, ncols))
+    end
+end
 
 end

@@ -209,8 +209,8 @@ Requires that `y`, `x1`, and `x2` have the same size.
 function _map_if_assigned!(
     f::F, y::DenseArray, x1::DenseArray{P}, x2::DenseArray
 ) where {F,P}
-    @assert size(y) == size(x1)
-    @assert size(y) == size(x2)
+    size(y) == size(x1) == size(x2) ||
+        throw(DimensionMismatch("Arrays must have the same size."))
     @inbounds for n in eachindex(y)
         if isbitstype(P) || isassigned(x1, n)
             y[n] = f(x1[n], x2[n])
@@ -218,6 +218,9 @@ function _map_if_assigned!(
     end
     return y
 end
+
+# `isbitstype` folds, so arrays of bits do not compile the code for unassigned entries.
+_all_assigned(x) = isbitstype(eltype(x)) || all(Base.Fix1(isassigned, x), eachindex(x))
 
 """
     _map(f, x...)
@@ -487,59 +490,6 @@ end
 end
 
 """
-    _copytrito!(B::AbstractMatrix, A::AbstractMatrix, uplo::AbstractChar)
-
-Literally just copied over from Julia's LinearAlgebra std lib, in order to produce a method
-which works on 1.10.
-"""
-function _copytrito!(B::AbstractMatrix, A::AbstractMatrix, uplo::AbstractChar)
-    @static if VERSION >= v"1.11"
-        return copytrito!(B, A, uplo)
-    end
-    Base.require_one_based_indexing(A, B)
-    BLAS.chkuplo(uplo)
-    m, n = size(A)
-    m1, n1 = size(B)
-    A = Base.unalias(B, A)
-    if uplo == 'U'
-        if n < m
-            (m1 < n || n1 < n) && throw(
-                DimensionMismatch(
-                    lazy"B of size ($m1,$n1) should have at least size ($n,$n)"
-                ),
-            )
-        else
-            (m1 < m || n1 < n) && throw(
-                DimensionMismatch(
-                    lazy"B of size ($m1,$n1) should have at least size ($m,$n)"
-                ),
-            )
-        end
-        for j in 1:n, i in 1:min(j, m)
-            @inbounds B[i, j] = A[i, j]
-        end
-    else # uplo == 'L'
-        if m < n
-            (m1 < m || n1 < m) && throw(
-                DimensionMismatch(
-                    lazy"B of size ($m1,$n1) should have at least size ($m,$m)"
-                ),
-            )
-        else
-            (m1 < m || n1 < n) && throw(
-                DimensionMismatch(
-                    lazy"B of size ($m1,$n1) should have at least size ($m,$n)"
-                ),
-            )
-        end
-        for j in 1:n, i in j:m
-            @inbounds B[i, j] = A[i, j]
-        end
-    end
-    return B
-end
-
-"""
     _copy(x)
 
 !!! warning
@@ -553,7 +503,7 @@ Utility for copying AD-related data structures (e.g. rules, caches, and other in
 
 Currently, `_copy` has the following behaviours for specific types:
 
-- `CoDual`, `Dual` types → no copying needed  
+- `CoDual`, `Lifted` types → no copying needed
 - `Stack` types → create a new empty instance  
 - Composite types (e.g. `Tuple`, `NamedTuple`) → recursively copy elements  
 - Misty closure → construct a new Misty closure with deep copy of captured data  

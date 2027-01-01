@@ -37,7 +37,7 @@ The overall target is: correct by construction where possible, aggressively test
 - Prefer writing rules at the lowest practical level, often around foreign-call boundaries (see `src/rules/blas.jl`), to reduce the total number of rules that need to be maintained.
 - Where code takes a numerical shortcut that drops a derivative (e.g. stdlib `mul!` branching on α, β ∈ {0, 1}; special functions such as `xlogx`, `xlog1py`, `gamma_inc`), first try a manual rule that runs the derived rule and corrects the affected derivatives; write a rule from scratch only when no such correction is possible.
 - Implement both `frule!!` and `rrule!!` for new primitives where possible; rules that cover only one mode limit composability.
-- Every custom rule must be accompanied by an `@is_primitive` declaration; without it, the AD will not dispatch to the rule.
+- Every custom rule must be accompanied by an `@is_primitive` declaration; without it, the AD will not dispatch to the rule. Keep the declaration within the signatures covered by the rule methods.
 - Use `@zero_derivative` for rules with a zero derivative rather than writing a manual rule. Check `src/rules/` for other convenience macros before writing a rule from scratch.
 - When choosing a tangent type: use `NoTangent` for non-differentiable types (e.g. integers, booleans, symbols); use `ZeroTangent` when the type is differentiable, but the derivative is structurally zero in a given rule.
 - Prefer the narrowest rule signature that covers the intended cases; overly broad signatures can silently shadow more specific rules or cause method ambiguity errors.
@@ -55,6 +55,12 @@ The overall target is: correct by construction where possible, aggressively test
 - Prefer clear, concise names for variables, types, and methods.
 - When fixing bugs or performance issues (allocations, type instability), prefer minimal inline fixes over new helper functions; make multiple pruning passes before committing to arrive at the smallest correct diff. Use the `minimise` skill before committing.
 
+## Forward Representation
+
+- `frule!!` takes and returns `Lifted{P,N,V}` slots carrying `N` tangent lanes, where `V = dual_type(Val(N), P)`: `NDual` for IEEE floats, `NDualArray` (primal plus an element-major partials block) for numeric arrays, and field-wise recursion for structs and tuples. Return the canonical `V`, using `zero_lifted(Val(N), y)` for a zero derivative; use `lift`/`unlift` at the width-one boundary. Details: `docs/src/developer_documentation/forwards_mode_design.md`.
+- Read lanes with `tangent_view`, or with `lane_buffer`, `lane_gather!` and `lane_scatter!` where BLAS or LAPACK needs the primal's strides; build a result from its lanes with `lift_lanes`. See "Reading and building lanes" in `docs/src/utilities/defining_rules.md`.
+- Every entry point that chooses storage from an element type goes through `_storage_kind`; only concrete `FloatOrComplex` elements get numeric storage.
+
 ## Consistency
 
 - When changing Julia version support, update `Project.toml`, `.github/workflows/CI.yml`, and `SUPPORT_POLICY.md` together.
@@ -66,6 +72,7 @@ The overall target is: correct by construction where possible, aggressively test
 - Prefer constructing a minimal working example (MWE) first, then running the smallest focused test group that validates the fix, and only then broader test groups if needed.
 - Before adding a new test or test helper, check whether the behaviour is already covered; prefer extending an existing case over introducing a new one, make multiple pruning passes, and keep additions minimal.
 - Use the canonical test utilities: `Mooncake.TestUtils.test_rule` for new differentiation rules; `TestUtils.test_tangent_splitting` on a concrete value (add constructors to `src/test_resources.jl`) for tangent/fdata/rdata correctness rather than direct `@test tangent_type(...)` assertions; `TestUtils.test_data` for custom tangent type implementations.
+- For custom forward representations, run `test_lifted` alongside `test_data`; use `cache_free=false` for cyclic values.
 - Do not disable tests or weaken performance assertions just to get CI green; if that appears necessary, stop and ask for confirmation first.
 - Ensure supported primal types and their tangent types are exercised against the relevant rules for compatibility and composability.
 - Mooncake has a debug mode which is useful for testing malformed rules and diagnosing rule failures; see `docs/src/utilities/debug_mode.md`.

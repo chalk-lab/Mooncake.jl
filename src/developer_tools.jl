@@ -43,7 +43,8 @@ end
 """
     dual_ir(
         sig::Type{<:Tuple};
-        interp=get_interpreter(), debug_mode::Bool=false, do_inline::Bool=true,
+        interp=get_interpreter(ForwardMode), debug_mode::Bool=false, do_inline::Bool=true,
+        chunk_size::Int=1,
     )
 
 !!! warning
@@ -74,14 +75,16 @@ true
     by this function. This is `true` by default, but setting it to `false` can sometimes be
     helpful if you need to understand what function calls are generated in order to perform
     AD, before lots of it gets inlined away.
+- `chunk_size::Int=1`: number of tangent lanes carried by each forward slot.
 """
 function dual_ir(
     sig::Type{<:Tuple};
     interp=get_interpreter(ForwardMode),
     debug_mode::Bool=false,
     do_inline::Bool=true,
+    chunk_size::Int=1,
 )
-    return generate_dual_ir(interp, sig; debug_mode, do_inline)[1]
+    return generate_dual_ir(interp, sig; debug_mode, do_inline, chunk_size)[1]
 end
 
 """

@@ -44,6 +44,25 @@ Mooncake.rrule!!
 Mooncake.build_primitive_rrule
 ```
 
+## Adding methods to `frule!!` and `build_primitive_frule`
+
+A new primitive generally needs both a reverse rule and a forward rule. A signature
+declared primitive in only one mode is transformed in the other, which requires
+its implementation to use operations supported by that mode.
+
+Declare forward coverage explicitly, for example with
+`@is_primitive MinimalCtx ForwardMode Tuple{typeof(f),P}`, then implement one of:
+
+```@docs; canonical=false
+Mooncake.frule!!
+Mooncake.build_primitive_frule
+```
+
+A forward rule takes and returns [`Mooncake.Lifted`](@ref) slots. Write it for a
+general lane count `N`. For a primal result `y`, return the representation specified
+by `dual_type(Val(N), typeof(y))`. Use `zero_lifted(Val(N), y)` for a zero-derivative
+slot; `zero_dual(Val(N), y)` gives only its representation.
+
 ## Canonicalising Tangent Types
 
 For some differentiation rules, Mooncake performs an explicit canonicalisation step inside `frule!!`/`rrule!!` that collapses heterogeneous array and tangent types into a small set of canonical representations. By canonicalising at the rule boundary, a single implementation can support many combinations of argument and tangent types without duplicating logic or relying on complex dispatch. This allows the remainder of the rule to assume a single, well-defined tangent representation.
@@ -82,6 +101,24 @@ end
 The key insight is that `matrixify` is one of several canonicalisation utilities (alongside `arrayify`) used to reconcile heterogeneous tangent representations into simple, uniform forms. In this case, tangents associated with vectors, matrices, views, `Diagonal`, `Symmetric`, `PDMat`, and other array wrappers are converted into a standard dense matrix representation that the rule can consume directly. Without this step, the rule would require multiple specialised methods or intricate dispatch logic to account for every admissible tangent representation.
 
 Although this pattern is especially visible in BLAS- and LAPACK-backed rules—where performance-critical kernels must accommodate many array wrappers—it is not specific to linear algebra. Canonicalisation is a general rule-design technique: it isolates type heterogeneity at the boundary of the rule, simplifies the core logic, and improves maintainability across any domain where primitives admit many equivalent tangent representations (e.g. broadcasting, structured arrays, or custom numeric types).
+
+### Reading and building lanes
+
+A forward rule at width `N` reads each argument lane by lane and assembles its result from
+`N` directional derivatives. A lane carries the wrappers of the primal, such as `Adjoint`,
+`SubArray` or `Symmetric`.
+
+- `tangent_view(x, k)` is a view of lane `k`: a write to it updates the slot. `arrayify(x)`
+  returns the primal with the views of all lanes. Above width 1 a CPU lane has `N` times
+  the primal's stride, which suits loops and broadcasts but not BLAS or LAPACK.
+- `lane_gather!(s, x, k)` returns lane `k` with the strides of the primal. Allocate its
+  storage once, before the loop over lanes, with `s = lane_buffer(x)`. An in-place rule
+  writes a modified lane back with `lane_scatter!(x, s, k)`. At width 1 nothing is copied.
+- `lane_gather(x)` copies all lanes into one dense `(rows, N, cols)` array `S`.
+  `matrixify(S, side)` views it as a matrix, so that one BLAS call acts on every lane, and
+  `lane_scatter!(x, S)` writes the lanes back.
+- `lift_lanes(y, dys)` builds the slot of a new result `y` from the tuple `dys` of
+  its `N` directional derivatives, each a tangent of `y`.
 
 ## Customising Friendly Gradients
 

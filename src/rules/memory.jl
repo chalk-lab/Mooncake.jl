@@ -26,6 +26,14 @@ function zero_tangent_internal(x::Memory{P}, dict::MaybeCache) where {P}
     # If we've seen this primal before, then we have a circular reference, and must return
     # the tangent which has already been allocated for it.
     haskey(dict, x) && return dict[x]::T
+    @static if VERSION < v"1.12-"
+        owner = _storage_id(x)
+        if owner !== x
+            t = _tangent_memory_window(x, zero_tangent_internal(owner, dict))
+            dict[x] = t
+            return t::T
+        end
+    end
 
     # We have not seen this primal before, so allocate + store the tangent for it, and zero
     # out the elements.
@@ -37,7 +45,14 @@ end
 function randn_tangent_internal(rng::AbstractRNG, x::Memory, dict::MaybeCache)
     T = tangent_type(typeof(x))
     haskey(dict, x) && return dict[x]::T
-
+    @static if VERSION < v"1.12-"
+        owner = _storage_id(x)
+        if owner !== x
+            t = _tangent_memory_window(x, randn_tangent_internal(rng, owner, dict))
+            dict[x] = t
+            return t::T
+        end
+    end
     t = T(undef, length(x))
     dict[x] = t
     return _map_if_assigned!(x -> randn_tangent_internal(rng, x, dict), t, x)::T
@@ -105,7 +120,7 @@ function primal_to_tangent_internal!!(
 ) where {T}
     haskey(c, x) && return c[x]::Memory{T}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end
@@ -244,24 +259,69 @@ function primal_to_tangent_internal!!(
 ) where {T,N}
     haskey(c, x) && return c[x]::Array{T,N}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end
 
 # Rules
 
+# Pointer comparisons choose copy direction without exposing derivative storage.
+function _memory_copy_forward(dest, doffs, src, soffs, n)
+    destp = pointer(dest, doffs)
+    srcp = pointer(src, soffs)
+    endp = pointer(src, soffs + n - 1)
+    return destp < srcp || destp > endp
+end
+@zero_derivative MinimalCtx Tuple{typeof(_memory_copy_forward),Memory,Any,Memory,Any,Any}
+
+# A covering overlay hides Base's methods, so restate the same-eltype one.
+@mooncake_overlay function Base.unsafe_copyto!(
+    dest::Memory{T}, doffs, src::Memory{T}, soffs, n
+) where {T}
+    n == 0 && return dest
+    unsafe_copyto!(memoryref(dest, doffs), memoryref(src, soffs), n)
+    return dest
+end
+
+@mooncake_overlay function Base.unsafe_copyto!(dest::Memory, doffs, src::Memory, soffs, n)
+    n == 0 && return dest
+    indices = _memory_copy_forward(dest, doffs, src, soffs, n) ? (1:n) : (n:-1:1)
+    @inbounds for i in indices
+        if isassigned(src, soffs + i - 1)
+            dest[doffs + i - 1] = src[soffs + i - 1]
+        else
+            Base._unsetindex!(dest, doffs + i - 1)
+        end
+    end
+    return dest
+end
+
 @is_primitive(
     MinimalCtx, Tuple{typeof(unsafe_copyto!),MemoryRef{P},MemoryRef{P},Int} where {P}
 )
 function frule!!(
-    ::Dual{typeof(unsafe_copyto!)},
-    dest::Dual{MemoryRef{P}},
-    src::Dual{MemoryRef{P}},
-    n::Dual{Int},
+    ::Lifted{typeof(unsafe_copyto!)},
+    dest::Lifted{MemoryRef{P},<:Any,<:MemoryRef},
+    src::Lifted{MemoryRef{P},<:Any,<:MemoryRef},
+    n::Lifted{Int},
 ) where {P}
+    _fence_inline_store(eltype(tangent(dest)))
     unsafe_copyto!(primal(dest), primal(src), primal(n))
     unsafe_copyto!(tangent(dest), tangent(src), primal(n))
+    return dest
+end
+function frule!!(
+    ::Lifted{typeof(unsafe_copyto!)},
+    dest::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    src::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    n::Lifted{Int},
+) where {P,Nw}
+    unsafe_copyto!(primal(dest), primal(src), primal(n))
+    if primal(n) > 0
+        dsrc = Nfwd._column_ref(tangent(src))
+        unsafe_copyto!(Nfwd._column_ref(tangent(dest)), dsrc, Nw * primal(n))
+    end
     return dest
 end
 function rrule!!(
@@ -415,16 +475,27 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(lmemoryrefget),MemoryRef,Val,Val}
 @inline function frule!!(
-    ::Dual{typeof(lmemoryrefget)},
-    x::Dual{<:MemoryRef},
-    _ordering::Dual{<:Val},
-    _boundscheck::Dual{<:Val},
-)
+    ::Lifted{typeof(lmemoryrefget),Nw},
+    x::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    _ordering::Lifted{<:Val},
+    _boundscheck::Lifted{<:Val},
+) where {Nw,P}
     ordering = primal(_ordering)
     bc = primal(_boundscheck)
     y = memoryrefget(primal(x), _val(ordering), _val(bc))
-    dy = memoryrefget(tangent(x), _val(ordering), _val(bc))
-    return Dual(y, dy)
+    dy = Nfwd._read_lanes(Nfwd._column_ref(tangent(x)), Val(Nw))
+    return Lifted{P,Nw}(y, Nfwd._scalar_ndual(y, dy))
+end
+@inline function frule!!(
+    ::Lifted{typeof(lmemoryrefget),Nw},
+    x::Lifted{<:MemoryRef,Nw,<:MemoryRef},
+    _ordering::Lifted{<:Val},
+    _boundscheck::Lifted{<:Val},
+) where {Nw}
+    ordering = _val(primal(_ordering))
+    bc = _val(primal(_boundscheck))
+    y = memoryrefget(primal(x), ordering, bc)
+    return _read_lifted(Val(Nw), y, memoryrefget(tangent(x), ordering, bc))
 end
 @inline function rrule!!(
     ::CoDual{typeof(lmemoryrefget)},
@@ -446,16 +517,17 @@ end
 end
 
 @inline Base.@propagate_inbounds function frule!!(
-    ::Dual{typeof(memoryrefget)},
-    x::Dual{<:MemoryRef},
-    _ordering::Dual{Symbol},
-    _boundscheck::Dual{Bool},
-)
-    ordering = primal(_ordering)
-    boundscheck = primal(_boundscheck)
-    y = memoryrefget(primal(x), ordering, boundscheck)
-    dy = memoryrefget(tangent(x), ordering, boundscheck)
-    return Dual(y, dy)
+    ::Lifted{typeof(memoryrefget),Nw},
+    x::Lifted{<:MemoryRef,Nw},
+    _ordering::Lifted{Symbol},
+    _boundscheck::Lifted{Bool},
+) where {Nw}
+    return frule!!(
+        zero_lifted(Val(Nw), lmemoryrefget),
+        x,
+        zero_lifted(Val(Nw), Val(primal(_ordering))),
+        zero_lifted(Val(Nw), Val(primal(_boundscheck))),
+    )
 end
 @inline Base.@propagate_inbounds function rrule!!(
     ::CoDual{typeof(memoryrefget)},
@@ -475,8 +547,16 @@ end
 
 # Core.memoryrefmodify!
 
-@inline function frule!!(::Dual{typeof(memoryrefnew)}, x::Dual{<:Memory})
-    return Dual(memoryrefnew(primal(x)), memoryrefnew(tangent(x)))
+@inline function frule!!(
+    ::Lifted{typeof(memoryrefnew),Nw},
+    x::Lifted{Memory{P},Nw,<:NDualArray},
+    args::Vararg{Lifted,K},
+) where {Nw,P,K}
+    y = memoryrefnew(primal(x), map(primal, args)...)
+    block = getfield(tangent(x), :partials_block)
+    return Lifted{MemoryRef{P},Nw}(
+        y, NDualMemoryRef{P,Nw,Memory{P}}(y, block, memoryrefoffset(y))
+    )
 end
 @inline function rrule!!(f::CoDual{typeof(memoryrefnew)}, x::CoDual{<:Memory})
     return CoDual(memoryrefnew(x.x), memoryrefnew(x.dx)), NoPullback(f, x)
@@ -484,9 +564,28 @@ end
 
 # JuliaLang/julia#58768 adds indexed construction directly from Memory in Julia 1.13.
 @inline function frule!!(
-    ::Dual{typeof(memoryrefnew)}, x::Dual{<:Union{Memory,MemoryRef}}, ii::Dual{Int}
-)
-    return Dual(memoryrefnew(primal(x), primal(ii)), memoryrefnew(tangent(x), primal(ii)))
+    ::Lifted{typeof(memoryrefnew),Nw},
+    x::Lifted{<:Union{Memory,MemoryRef},Nw,<:Union{Memory,MemoryRef}},
+    args::Vararg{Lifted,K},
+) where {Nw,K}
+    y = memoryrefnew(primal(x), map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, memoryrefnew(tangent(x), map(primal, args)...))
+end
+@inline function frule!!(
+    ::Lifted{typeof(memoryrefnew),Nw},
+    x::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    ii::Lifted,
+    rest::Vararg{Lifted,K},
+) where {Nw,P,K}
+    y = memoryrefnew(primal(x), primal(ii), map(primal, rest)...)
+    v = tangent(x)
+    col = getfield(v, :col) + primal(ii) - 1
+    return Lifted{MemoryRef{P},Nw}(
+        y,
+        NDualMemoryRef{P,Nw,Memory{P}}(
+            y, getfield(v, :partials_ref), getfield(v, :ncols), col
+        ),
+    )
 end
 @inline function rrule!!(
     f::CoDual{typeof(memoryrefnew)}, x::CoDual{<:Union{Memory,MemoryRef}}, ii::CoDual{Int}
@@ -494,16 +593,6 @@ end
     return CoDual(memoryrefnew(x.x, ii.x), memoryrefnew(x.dx, ii.x)), NoPullback(f, x, ii)
 end
 
-@inline function frule!!(
-    ::Dual{typeof(memoryrefnew)},
-    x::Dual{<:Union{Memory,MemoryRef}},
-    ii::Dual{Int},
-    boundscheck::Dual{Bool},
-)
-    y = memoryrefnew(primal(x), primal(ii), primal(boundscheck))
-    dy = memoryrefnew(tangent(x), primal(ii), primal(boundscheck))
-    return Dual(y, dy)
-end
 @inline function rrule!!(
     f::CoDual{typeof(memoryrefnew)},
     x::CoDual{<:Union{Memory,MemoryRef}},
@@ -528,12 +617,25 @@ end
 @is_primitive MinimalCtx Tuple{typeof(lmemoryrefset!),MemoryRef,Any,Val,Val}
 
 @inline function frule!!(
-    ::Dual{typeof(lmemoryrefset!)},
-    x::Dual{<:MemoryRef{P},<:MemoryRef{V}},
-    value::Dual,
-    ::Dual{Val{ordering}},
-    ::Dual{Val{boundscheck}},
-) where {P,V,ordering,boundscheck}
+    ::Lifted{typeof(lmemoryrefset!),Nw},
+    x::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    value::Lifted{P,Nw},
+    ::Lifted{Val{ordering}},
+    ::Lifted{Val{boundscheck}},
+) where {Nw,P,ordering,boundscheck}
+    memoryrefset!(primal(x), primal(value), ordering, boundscheck)
+    dvalue = ntuple(k -> tangent(value, k), Val(Nw))
+    Nfwd._write_lanes!(Nfwd._column_ref(tangent(x)), dvalue, Val(Nw))
+    return value
+end
+@inline function frule!!(
+    ::Lifted{typeof(lmemoryrefset!),Nw},
+    x::Lifted{<:MemoryRef,Nw,<:MemoryRef},
+    value::Lifted,
+    ::Lifted{Val{ordering}},
+    ::Lifted{Val{boundscheck}},
+) where {Nw,ordering,boundscheck}
+    _fence_inline_store(eltype(tangent(x)))
     memoryrefset!(primal(x), primal(value), ordering, boundscheck)
     memoryrefset!(tangent(x), tangent(value), ordering, boundscheck)
     return value
@@ -591,18 +693,18 @@ function isbits_lmemoryrefset!_rule(x::CoDual, value::CoDual, ordering::Val, bc:
 end
 
 @inline function frule!!(
-    ::Dual{typeof(memoryrefset!)},
-    x::Dual{<:MemoryRef{P},<:MemoryRef{V}},
-    value::Dual,
-    ordering::Dual{Symbol},
-    boundscheck::Dual{Bool},
-) where {P,V}
+    ::Lifted{typeof(memoryrefset!),Nw},
+    x::Lifted{<:MemoryRef,Nw},
+    value::Lifted,
+    ordering::Lifted{Symbol},
+    boundscheck::Lifted{Bool},
+) where {Nw}
     return frule!!(
-        zero_dual(lmemoryrefset!),
+        zero_lifted(Val(Nw), lmemoryrefset!),
         x,
         value,
-        zero_dual(Val(primal(ordering))),
-        zero_dual(Val(primal(boundscheck))),
+        zero_lifted(Val(Nw), Val(primal(ordering))),
+        zero_lifted(Val(Nw), Val(primal(boundscheck))),
     )
 end
 @inline function rrule!!(
@@ -626,8 +728,12 @@ end
 # `Base._unsetindex!` clears a slot by writing nulls through pointer arithmetic sized to the
 # primal's element layout, which does not match the tangent's, so unset each separately.
 @is_primitive MinimalCtx Tuple{typeof(Base._unsetindex!),MemoryRef}
-function frule!!(::Dual{typeof(Base._unsetindex!)}, x::Dual{<:MemoryRef})
+function frule!!(::Lifted{typeof(Base._unsetindex!)}, x::Lifted{<:MemoryRef{P}}) where {P}
     Base._unsetindex!(primal(x))
+    # `_unsetindex!` leaves isbits unions and pointer-free inline elements in place.
+    arrayelem = Base.datatype_arrayelem(Memory{P})
+    (arrayelem == 2 || (arrayelem == 0 && Base.datatype_pointerfree(P::DataType))) &&
+        return x
     Base._unsetindex!(tangent(x))
     return x
 end
@@ -672,25 +778,26 @@ end
 @static if VERSION >= v"1.12-"
     @is_primitive MinimalCtx Tuple{typeof(Core.memorynew),Type{<:Memory},Int}
     function frule!!(
-        ::Dual{typeof(Core.memorynew)}, ::Dual{Type{Memory{P}}}, n::Dual{Int}
-    ) where {P}
+        ::Lifted{typeof(Core.memorynew),Nw}, ::Lifted{Type{Memory{P}},Nw}, n::Lifted{Int}
+    ) where {Nw,P}
         x = Core.memorynew(Memory{P}, primal(n))
-        dx = Core.memorynew(Memory{tangent_type(P)}, primal(n))
-        return Dual(x, dx)
+        return Lifted{Memory{P},Nw}(x, zero_dual(Val(Nw), x))
     end
     function rrule!!(
         ::CoDual{typeof(Core.memorynew)}, ::CoDual{Type{Memory{P}}}, n::CoDual{Int}
     ) where {P}
         x = Core.memorynew(Memory{P}, primal(n))
-        dx = Core.memorynew(Memory{tangent_type(P)}, primal(n))
+        dx = zero_tangent_internal(x, NoCache())
         return CoDual(x, dx), NoPullback((NoRData(), NoRData(), NoRData()))
     end
 end
 
 @is_primitive MinimalCtx Tuple{Type{<:Memory},UndefInitializer,Int}
-function frule!!(::Dual{Type{Memory{P}}}, ::Dual{UndefInitializer}, n::Dual{Int}) where {P}
+function frule!!(
+    ::Lifted{Type{Memory{P}},Nw}, ::Lifted{UndefInitializer,Nw}, n::Lifted{Int}
+) where {Nw,P}
     x = Memory{P}(undef, primal(n))
-    return Dual(x, zero_tangent_internal(x, NoCache()))
+    return Lifted{Memory{P},Nw}(x, zero_dual(Val(Nw), x))
 end
 function rrule!!(
     ::CoDual{Type{Memory{P}}}, ::CoDual{UndefInitializer}, n::CoDual{Int}
@@ -716,14 +823,26 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_new_)},
-    ::Dual{Type{Array{P,N}}},
-    ref::Dual{MemoryRef{P}},
-    size::Dual{<:NTuple{N,Int}},
-) where {P,N}
+    ::Lifted{typeof(_new_),Nw},
+    ::Lifted{Type{Array{P,N}}},
+    ref::Lifted{MemoryRef{P},Nw,<:MemoryRef},
+    size::Lifted{<:NTuple{N,Int}},
+) where {Nw,P,N}
     y = _new_(Array{P,N}, primal(ref), primal(size))
-    dy = _new_(Array{tangent_type(P),N}, tangent(ref), primal(size))
-    return Dual(y, dy)
+    dy = _new_(Array{dual_type(Val(Nw), P),N}, tangent(ref), primal(size))
+    return Lifted{Array{P,N},Nw}(y, dy)
+end
+function frule!!(
+    ::Lifted{typeof(_new_),Nw},
+    ::Lifted{Type{Array{P,N}}},
+    ref::Lifted{MemoryRef{P},Nw,<:NDualMemoryRef},
+    size::Lifted{<:NTuple{N,Int}},
+) where {Nw,P,N}
+    y = _new_(Array{P,N}, primal(ref), primal(size))
+    # Share the ref's backing from its column onward so array/ref V mutations alias.
+    flat = _new_(Vector{P}, Nfwd._column_ref(tangent(ref)), (Nw * length(y),))
+    dy = NDualArray{P,Nw,N,Array{P,N}}(y, PartialsBlock(flat, (Nw, primal(size)...)))
+    return Lifted{Array{P,N},Nw}(y, dy)
 end
 function rrule!!(
     ::CoDual{typeof(_new_)},
@@ -737,15 +856,15 @@ function rrule!!(
 end
 
 function frule!!(
-    ::Dual{typeof(_foreigncall_)},
-    ::Dual{Val{:jl_genericmemory_copy}},
-    ::Dual,
-    ::Dual{Tuple{Val{Any}}},
-    ::Dual{Val{0}},
-    ::Dual{Val{:ccall}},
-    x::Dual{<:Memory},
+    ::Lifted{typeof(_foreigncall_)},
+    ::Lifted{Val{:jl_genericmemory_copy}},
+    ::Lifted,
+    ::Lifted{Tuple{Val{Any}}},
+    ::Lifted{Val{0}},
+    ::Lifted{Val{:ccall}},
+    x::Lifted{<:Memory},
 )
-    return Dual(primal(copy(x)), tangent(copy(x)))
+    return copy(x)
 end
 function rrule!!(
     ::CoDual{typeof(_foreigncall_)},
@@ -768,21 +887,6 @@ end
 
 # getfield / lgetfield rules for Memory, MemoryRef, and Array.
 
-function frule!!(
-    ::Dual{typeof(lgetfield)},
-    x::Dual{<:Memory,<:Memory},
-    ::Dual{Val{name}},
-    ::Dual{Val{order}},
-) where {name,order}
-    y = getfield(primal(x), name, order)
-    wants_length = name === 1 || name === :length
-    dy = if wants_length
-        NoTangent()
-    else
-        _build_tangent_ptr(tangent(x).ptr, primal(x), tangent(x))
-    end
-    return Dual(y, dy)
-end
 function rrule!!(
     ::CoDual{typeof(lgetfield)},
     x::CoDual{<:Memory,<:Memory},
@@ -795,18 +899,6 @@ function rrule!!(
     return CoDual(y, dy), NoPullback(ntuple(_ -> NoRData(), 4))
 end
 
-function frule!!(
-    ::Dual{typeof(lgetfield)},
-    x::Dual{<:MemoryRef,<:MemoryRef},
-    ::Dual{Val{name}},
-    ::Dual{Val{order}},
-) where {name,order}
-    y = getfield(primal(x), name, order)
-    wants_offset = name === 1 || name === :ptr_or_offset
-    dx = tangent(x)
-    dy = wants_offset ? _build_tangent_ptr(dx.ptr_or_offset, primal(x).mem, dx.mem) : dx.mem
-    return Dual(y, dy)
-end
 function rrule!!(
     ::CoDual{typeof(lgetfield)},
     x::CoDual{<:MemoryRef,<:MemoryRef},
@@ -819,17 +911,6 @@ function rrule!!(
     return CoDual(y, dy), NoPullback(ntuple(_ -> NoRData(), 4))
 end
 
-function frule!!(
-    ::Dual{typeof(lgetfield)},
-    x::Dual{<:Array,<:Array},
-    ::Dual{Val{name}},
-    ::Dual{Val{order}},
-) where {name,order}
-    y = getfield(primal(x), name, order)
-    wants_size = name === 2 || name === :size
-    dy = wants_size ? NoTangent() : tangent(x).ref
-    return Dual(y, dy)
-end
 function rrule!!(
     ::CoDual{typeof(lgetfield)},
     x::CoDual{<:Array,<:Array},
@@ -844,11 +925,6 @@ end
 
 const _MemTypes = Union{Memory,MemoryRef,DenseArray,Array}
 
-function frule!!(
-    f::Dual{typeof(lgetfield)}, x::Dual{<:_MemTypes,<:_MemTypes}, name::Dual{<:Val}
-)
-    return frule!!(f, x, name, zero_dual(Val(:not_atomic)))
-end
 function rrule!!(
     f::CoDual{typeof(lgetfield)}, x::CoDual{<:_MemTypes,<:_MemTypes}, name::CoDual{<:Val}
 )
@@ -857,16 +933,6 @@ function rrule!!(
     return y, ternary_lgetfield_adjoint
 end
 
-function frule!!(
-    ::Dual{typeof(getfield)},
-    x::Dual{<:_MemTypes,<:_MemTypes},
-    name::Dual{<:Union{Int,Symbol}},
-    order::Dual{Symbol},
-)
-    return frule!!(
-        zero_dual(lgetfield), x, zero_dual(Val(primal(name))), zero_dual(Val(primal(order)))
-    )
-end
 function rrule!!(
     ::CoDual{typeof(getfield)},
     x::CoDual{<:_MemTypes,<:_MemTypes},
@@ -883,13 +949,6 @@ function rrule!!(
     return y, getfield_adjoint
 end
 
-function frule!!(
-    ::Dual{typeof(getfield)},
-    x::Dual{<:_MemTypes,<:_MemTypes},
-    name::Dual{<:Union{Int,Symbol}},
-)
-    return frule!!(zero_dual(lgetfield), x, zero_dual(Val(primal(name))))
-end
 function rrule!!(
     f::CoDual{typeof(getfield)},
     x::CoDual{<:_MemTypes,<:_MemTypes},
@@ -901,10 +960,30 @@ function rrule!!(
 end
 
 @inline function frule!!(
-    ::Dual{typeof(lsetfield!)}, value::Dual{<:Array,<:Array}, ::Dual{Val{name}}, x::Dual
+    ::Lifted{typeof(lsetfield!)},
+    value::Lifted{<:Array,<:Any,<:Array},
+    ::Lifted{Val{name}},
+    x::Lifted,
 ) where {name}
     setfield!(primal(value), name, primal(x))
     setfield!(tangent(value), name, (name === :size || name === 2) ? primal(x) : tangent(x))
+    return x
+end
+# Retarget the block in place so V aliases survive; growth sets `ref` and `size` separately.
+@inline function frule!!(
+    ::Lifted{typeof(lsetfield!),Nw},
+    value::Lifted{<:Array,Nw,<:NDualArray},
+    ::Lifted{Val{name},Nw},
+    x::Lifted,
+) where {Nw,name}
+    setfield!(primal(value), name, primal(x))
+    block = getfield(tangent(value), :partials_block)
+    parent = getfield(block, :parent)
+    if name === :size || name === 2
+        setfield!(parent, :size, (Nw * prod(primal(x)),))
+    else
+        setfield!(parent, :ref, Nfwd._column_ref(tangent(x)))
+    end
     return x
 end
 @inline function rrule!!(
@@ -928,7 +1007,7 @@ end
 # Misc. other rules which are required for correctness.
 
 @is_primitive MinimalCtx Tuple{typeof(copy),Array}
-frule!!(::Dual{typeof(copy)}, a::Dual{<:Array}) = Dual(copy(primal(a)), copy(tangent(a)))
+frule!!(::Lifted{typeof(copy)}, a::Lifted{<:Array}) = copy(a)
 function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Array})
     dx = tangent(a)
     dy = copy(dx)
@@ -943,9 +1022,10 @@ end
 @is_primitive MinimalCtx Tuple{typeof(fill!),Array{<:Union{UInt8,Int8}},Integer}
 @is_primitive MinimalCtx Tuple{typeof(fill!),Memory{<:Union{UInt8,Int8}},Integer}
 function frule!!(
-    ::Dual{typeof(fill!)}, a::Dual{T}, x::Dual{<:Integer}
-) where {V<:Union{UInt8,Int8},T<:Union{Array{V},Memory{V}}}
-    return Dual(fill!(primal(a), primal(x)), tangent(a))
+    ::Lifted{typeof(fill!),Nw}, a::Lifted{<:Union{Array{V},Memory{V}},Nw}, x::Lifted
+) where {Nw,V<:Union{UInt8,Int8}}
+    fill!(primal(a), primal(x))
+    return a
 end
 function rrule!!(
     ::CoDual{typeof(fill!)}, a::CoDual{T}, x::CoDual{<:Integer}
@@ -1026,7 +1106,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:memory})
 
         # Rules for `Memory`
         (true, :stability, nothing, Memory{Float64}, undef, 5),
+        (true, :stability, nothing, Memory{Union{}}, undef, 0),
         (true, :stability, nothing, Memory{Memory{Float64}}, undef, 5),
+        # Isbits elements are seeded with zero duals.
+        (true, :stability, nothing, Memory{Tuple{Float64,Int}}, undef, 4),
         [(false, :stability_and_allocs, nothing, lgetfield, m, Val(:length)) for m in mems],
         [(false, :stability_and_allocs, nothing, lgetfield, m, Val(1)) for m in mems],
         [(false, :none, nothing, getfield, m, :length) for m in mems],
@@ -1151,6 +1234,10 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:memory})
             f in [Val(:ref), Val(:size), Val(1), Val(2)]
         ],
         [(false, :none, nothing, getfield, randn(rng, 10), f) for f in [:ref, :size, 1, 2]],
+        [
+            (false, :none, nothing, getfield, [randn(rng, 2) for _ in 1:3], f) for
+            f in [:ref, :size, 1, 2]
+        ],
         (
             false,
             :stability_and_allocs,
@@ -1168,6 +1255,15 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:memory})
             randn(rng, 10),
             Val(1),
             randn(rng, 10).ref,
+        ),
+        (
+            false,
+            :none,
+            nothing,
+            lsetfield!,
+            [randn(rng, 2) for _ in 1:3],
+            Val(1),
+            [randn(rng, 2) for _ in 1:3].ref,
         ),
         (
             false,
@@ -1244,7 +1340,26 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
         (true, :none, nothing, Base._growend!, randn(5), 3),
         (true, :none, nothing, Base._growat!, randn(5), 2, 2),
         (false, :none, nothing, sizehint!, randn(5), 10),
+        # Complex growth goes through `NDualMemoryRef`.
+        (
+            false,
+            :none,
+            nothing,
+            x -> (v=ComplexF64[]; push!(v, x); push!(v, 2x); sum(abs2, v)),
+            ComplexF64(1.0, 2.0),
+        ),
         (false, :none, nothing, unsafe_copyto!, randn(4), 2, randn(3), 1, 2),
+        (
+            false,
+            :none,
+            nothing,
+            unsafe_copyto!,
+            Memory{ComplexF64}(zeros(3)),
+            2,
+            Memory{Float64}([1, 2, 3]),
+            1,
+            2,
+        ),
         (
             false,
             :none,
@@ -1267,6 +1382,8 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
             1,
             3,
         ),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 3), 2, randn(2), 1, 2),
+        (false, :none, nothing, copyto!, randn(ComplexF64, 1, 3), randn(1, 3)),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x, 1), memoryref(x), 3), x),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x), memoryref(x), 3), x),
         (false, :none, nothing, x -> unsafe_copyto!(memoryref(x), memoryref(x, 2), 3), x),
@@ -1302,7 +1419,20 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
+            x -> (
+                v=[(x=x, n=nothing)];
+                GC.@preserve v unsafe_load(Ptr{Float64}(pointer(v)))
+            ),
+            2.0,
+        ),
+        (
+            false,
+            :none,
+            (
+                mode=ForwardMode,
+                throws=(; err=ArgumentError, msg="values and partials are interleaved"),
+            ),
             x -> (
                 v=[(x=x, n=nothing)];
                 GC.@preserve v unsafe_load(Ptr{Float64}(pointer(v)))
@@ -1328,6 +1458,79 @@ function derived_rule_test_cases(rng_ctor, ::Val{:memory})
         push!(test_cases, (false, :none, nothing, pushfirst!, v, first(v)))
         push!(test_cases, (false, :none, nothing, insert!, v, 2, first(v)))
     end
+    function memory_pointer_copy(m)
+        y = copy(m)
+        y[1] = m[2]
+        GC.@preserve m y unsafe_copyto!(pointer(y), pointer(m), 1)
+        return y[1]
+    end
+    for m in (Memory{Float64}([1, 2]), Memory{Tuple{Float64,Float64}}([(1, 2), (3, 4)]))
+        push!(test_cases, (false, :none, (chunk_size=1,), memory_pointer_copy, m))
+    end
+    for (perf, f) in (
+        (:none, memoryref_across_realloc),
+        (:none, memoryref_mem_across_realloc),
+        (:none, memoryref_mem_projected_then_realloc),
+        (:allocs, memoryref_mem_sum),
+    )
+        push!(test_cases, (false, perf, (mode=ForwardMode,), f, collect(1.0:4.0)))
+    end
+    # Growth seeded through a tuple lift: an empty or popped vector keeps its storage offset.
+    for len in (0, 1)
+        v = [1.0, 2.0]
+        for _ in 1:(2 - len)
+            popfirst!(v)
+        end
+        f = ax -> (push!(ax[1], ax[2]); sum(ax[1]))
+        push!(test_cases, (false, :none, (mode=ForwardMode,), f, (v, 3.0)))
+    end
+    # Growth into primal capacity needs structural V of the same capacity and offset.
+    for p in ([2, 3], [[2.0], [3.0]]), offset in (false, true)
+        v = sizehint!(copy(p), 20)
+        offset && popfirst!(v)
+        push!(test_cases, (false, :none, nothing, push!, v, first(v)))
+        p isa Vector{Int} &&
+            push!(test_cases, (false, :none, nothing, insert!, v, 2, first(v)))
+    end
     memory = Any[]
     return test_cases, memory
+end
+
+# A ref held across reallocation must retain OLD derivative storage (JVP 4, not 1).
+function memoryref_across_realloc(v)
+    r = getfield(v, :ref)
+    push!(v, 0.0)
+    pop!(v)
+    return 3.0 * v[1] + Core.memoryrefget(Core.memoryrefnew(r, 2), :not_atomic, false)
+end
+
+# The resize follows the projection, so the block must already be pinned to old storage.
+function memoryref_mem_projected_then_realloc(v)
+    r = getfield(v, :ref)
+    m = getfield(r, :mem)
+    push!(v, 0.0)
+    pop!(v)
+    v[1] = 7.0 * v[1]
+    return Core.memoryrefget(Core.memoryrefnew(m), :not_atomic, false)
+end
+
+# Projecting .mem must not allocate: bounds checks can project once per element.
+function memoryref_mem_sum(v)
+    m = getfield(getfield(v, :ref), :mem)
+    r = Core.memoryrefnew(m)
+    y = 0.0
+    for i in 1:length(m)
+        y += Core.memoryrefget(Core.memoryrefnew(r, i, false), :not_atomic, false)
+    end
+    return y
+end
+
+# Projecting .mem after resizing must retain old storage (derivative 1, not 7).
+function memoryref_mem_across_realloc(v)
+    r = getfield(v, :ref)
+    push!(v, 0.0)
+    pop!(v)
+    v[1] = 7.0 * v[1]
+    m = getfield(r, :mem)
+    return Core.memoryrefget(Core.memoryrefnew(m), :not_atomic, false)
 end

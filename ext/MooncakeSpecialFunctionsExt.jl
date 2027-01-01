@@ -10,18 +10,18 @@ import Mooncake:
     @from_rrule,
     @zero_derivative,
     @is_primitive,
-    Dual,
+    Lifted,
     CoDual,
     rrule!!,
     zero_fcodual,
     NoRData,
     nan_tangent_guard,
     frule!!,
-    Tangent,
     primal,
+    tangent,
     notimplemented_tangent_guard,
     ForwardMode,
-    extract
+    lift_lanes
 
 @from_chainrules DefaultCtx Tuple{typeof(airyai),IEEEFloat}
 @from_chainrules DefaultCtx Tuple{typeof(airyaix),IEEEFloat}
@@ -146,21 +146,6 @@ an unimplemented partial is mathematically required.
 @from_rrule DefaultCtx Tuple{
     typeof(expintx),Union{IEEEFloat,<:Complex},Union{IEEEFloat,<:Complex}
 }
-
-# Ensure the frule return type matches the primal type.
-function real_or_complex_valued(y::L, primal_eltype, dy_val) where {L<:IEEEFloat}
-    return Dual(y, primal_eltype(dy_val))
-end
-function real_or_complex_valued(y::Complex{L}, primal_eltype, dy_val) where {L<:IEEEFloat}
-    return Dual(y, Complex(primal_eltype(real(dy_val)), primal_eltype(imag(dy_val))))
-end
-
-function real_or_complex_valued(y::L, primal_eltype, dy_val) where {L<:Complex}
-    return Dual(
-        y,
-        Mooncake.Tangent((re=primal_eltype(real(dy_val)), im=primal_eltype(imag(dy_val)))),
-    )
-end
 
 # Both partials are supported for finite positive shapes and positive x. At a=0 or
 # x=0, use one-sided first derivatives; at x=Inf, both partials are zero. Infinite
@@ -414,26 +399,29 @@ for f in (beta_inc, SpecialFunctions._beta_inc)
 end
 
 function frule!!(
-    _f::Dual{<:Union{typeof(beta_inc),typeof(SpecialFunctions._beta_inc)}},
-    _a::Dual{T},
-    _b::Dual{S},
-    _x::Dual{U},
-    _y::Vararg{Dual{<:IEEEFloat},N},
-) where {T<:IEEEFloat,S<:IEEEFloat,U<:IEEEFloat,N}
-    a, adot = extract(_a)
-    b, bdot = extract(_b)
-    x, xdot = extract(_x)
-    y, ydot = isempty(_y) ? (1-x, -xdot) : extract(only(_y))
+    _f::Lifted{<:Union{typeof(beta_inc),typeof(SpecialFunctions._beta_inc)},Nw},
+    _a::Lifted{T,Nw},
+    _b::Lifted{S,Nw},
+    _x::Lifted{U,Nw},
+    _y::Vararg{Lifted{<:IEEEFloat,Nw},N},
+) where {Nw,T<:IEEEFloat,S<:IEEEFloat,U<:IEEEFloat,N}
+    a, b, x = primal(_a), primal(_b), primal(_x)
+    y = isempty(_y) ? 1 - x : primal(only(_y))
     pq = primal(_f)(a, b, x, map(primal, _y)...)
     A, B, D = beta_inc_partials(promote(a, b, x, map(primal, _y)...)..., pq)
-    # The fourth argument is 1-x; use the smaller coordinate for its tangent.
-    seed = x <= y ? xdot : -ydot
-    dp = typeof(pq[1])(
-        nan_tangent_guard(adot, A*adot) +
-        nan_tangent_guard(bdot, B*bdot) +
-        nan_tangent_guard(seed, D*seed),
-    )
-    return Dual(pq, (dp, -dp))
+    dps = ntuple(Val(Nw)) do k
+        adot, bdot, xdot = tangent(_a, k), tangent(_b, k), tangent(_x, k)
+        ydot = isempty(_y) ? -xdot : tangent(only(_y), k)
+        # The fourth argument is 1-x; use the smaller coordinate for its tangent.
+        seed = x <= y ? xdot : -ydot
+        dp = typeof(pq[1])(
+            nan_tangent_guard(adot, A*adot) +
+            nan_tangent_guard(bdot, B*bdot) +
+            nan_tangent_guard(seed, D*seed),
+        )
+        return (dp, -dp)
+    end
+    return lift_lanes(pq, dps)
 end
 
 function rrule!!(
@@ -463,16 +451,18 @@ end
 @is_primitive DefaultCtx Tuple{typeof(gamma_inc),IEEEFloat,IEEEFloat,Integer}
 
 function frule!!(
-    ::Dual{typeof(gamma_inc)}, _a::Dual{T}, _x::Dual{S}, _ind::Dual{I}
-) where {T<:IEEEFloat,S<:IEEEFloat,I<:Integer}
-    a, adot = extract(_a)
-    x, xdot = extract(_x)
-    ind = primal(_ind)
+    ::Lifted{typeof(gamma_inc),Nw}, _a::Lifted{T,Nw}, _x::Lifted{S,Nw}, _ind::Lifted{I,Nw}
+) where {Nw,T<:IEEEFloat,S<:IEEEFloat,I<:Integer}
+    a, x, ind = primal(_a), primal(_x), primal(_ind)
     y = gamma_inc(a, x, ind)
     A, D = gamma_inc_partials(promote(a, x)..., iszero(ind) ? y : gamma_inc(a, x))
-    dx = isfinite(D) ? D * xdot : nan_tangent_guard(xdot, D * xdot)
-    dp = typeof(y[1])(A * adot + dx)
-    return Dual(y, (dp, -dp))
+    dps = ntuple(Val(Nw)) do k
+        adot, xdot = tangent(_a, k), tangent(_x, k)
+        dx = isfinite(D) ? D * xdot : nan_tangent_guard(xdot, D * xdot)
+        dp = typeof(y[1])(A * adot + dx)
+        return (dp, -dp)
+    end
+    return lift_lanes(y, dps)
 end
 
 function rrule!!(
@@ -502,20 +492,16 @@ for (f, derivative) in (
     @eval begin
         @is_primitive DefaultCtx ForwardMode Tuple{typeof($f),FloatOrComplex,FloatOrComplex}
         function frule!!(
-            ::Dual{typeof($f)}, _a::Dual{T}, _x::Dual{P}
-        ) where {L<:IEEEFloat,T<:Union{L,Complex{L}},P<:FloatOrComplex}
-            a, da = extract(_a)
-            x, dx = extract(_x)
-
+            ::Lifted{typeof($f),Nw}, _a::Lifted{T,Nw}, _x::Lifted{P,Nw}
+        ) where {Nw,L<:IEEEFloat,T<:Union{L,Complex{L}},P<:FloatOrComplex}
+            a, x = primal(_a), primal(_x)
             y = $f(a, x) # primal is always complex for complex inputs.
-            primal_eltype = eltype(y isa Complex ? y.re : y)
-
-            # ∂f/∂a - NotImplemented Gradient
-            ∂a = Mooncake.notimplemented_tangent_guard(da)
             ∂x = $derivative
-
-            dy_val = ∂a + ∂x * dx
-            return real_or_complex_valued(y, primal_eltype, dy_val)
+            # ∂f/∂a is not implemented.
+            dys = ntuple(Val(Nw)) do k
+                notimplemented_tangent_guard(tangent(_a, k)) + ∂x * tangent(_x, k)
+            end
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -536,21 +522,16 @@ for (f, derivative) in (
     @eval begin
         @is_primitive DefaultCtx ForwardMode Tuple{typeof($f),IEEEFloat,FloatOrComplex}
         function frule!!(
-            ::Dual{typeof($f)}, _v::Dual{T}, _x::Dual{P}
-        ) where {T<:IEEEFloat,P<:FloatOrComplex}
-            v, dv = extract(_v)
-            x, dx = extract(_x)
-
+            ::Lifted{typeof($f),Nw}, _v::Lifted{T,Nw}, _x::Lifted{P,Nw}
+        ) where {Nw,T<:IEEEFloat,P<:FloatOrComplex}
+            v, x = primal(_v), primal(_x)
             y = $f(v, x)
-            primal_eltype = eltype(y isa Complex ? y.re : y)
-
-            # ∂f/∂v - NotImplemented Gradient
-            ∂v = Mooncake.notimplemented_tangent_guard(dv)
             ∂x = $derivative
-
-            dy_val = ∂v + ∂x * dx
-            # All Bessel functions return complex values only for complex inputs.
-            return real_or_complex_valued(y, primal_eltype, dy_val)
+            # ∂f/∂v is not implemented.
+            dys = ntuple(Val(Nw)) do k
+                notimplemented_tangent_guard(tangent(_v, k)) + ∂x * tangent(_x, k)
+            end
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -566,23 +547,19 @@ for (f, op, part) in
     @eval begin
         @is_primitive DefaultCtx ForwardMode Tuple{typeof($f),IEEEFloat,FloatOrComplex}
         function frule!!(
-            ::Dual{typeof($f)}, _v::Dual{T}, _x::Dual{P}
-        ) where {T<:IEEEFloat,P<:FloatOrComplex}
-            v, dv = extract(_v)
-            x, dx = extract(_x)
-
+            ::Lifted{typeof($f),Nw}, _v::Lifted{T,Nw}, _x::Lifted{P,Nw}
+        ) where {Nw,T<:IEEEFloat,P<:FloatOrComplex}
+            v, x = primal(_v), primal(_x)
             y = $f(v, x)
-            primal_eltype = eltype(y isa Complex ? y.re : y)
-
-            # ∂f/∂v - NotImplemented Gradient
-            ∂v = Mooncake.notimplemented_tangent_guard(dv)
             # ∂f/∂x - Recurrence relations for derivatives w.r.t. x.
             ∂x_1 = $op($f(v - 1, x), $f(v + 1, x)) / 2
             ∂x_2 = -sign($part(x)) * y
-
-            # Non Holomorphic scaling
-            dy_val = ∂v + ∂x_1 * dx + ∂x_2 * $part(dx)
-            return real_or_complex_valued(y, primal_eltype, dy_val)
+            # ∂f/∂v is not implemented; the scaling is not holomorphic.
+            dys = ntuple(Val(Nw)) do k
+                dx = tangent(_x, k)
+                notimplemented_tangent_guard(tangent(_v, k)) + ∂x_1 * dx + ∂x_2 * $part(dx)
+            end
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end

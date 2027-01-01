@@ -1,7 +1,7 @@
 # See https://sethaxen.com/blog/2021/02/differentiating-the-lu-decomposition/ for details.
 @is_primitive(MinimalCtx, Tuple{typeof(LAPACK.getrf!),AbstractMatrix{<:BlasFloat}})
 function frule!!(
-    ::Dual{typeof(LAPACK.getrf!)}, A_dA::Dual{<:AbstractMatrix{P}}
+    ::Lifted{typeof(LAPACK.getrf!)}, A_dA::Lifted{<:AbstractMatrix{P}}
 ) where {P<:BlasFloat}
     _, ipiv, info = LAPACK.getrf!(primal(A_dA))
     return _getrf_fwd(A_dA, ipiv, info)
@@ -31,10 +31,10 @@ end
     Tuple{typeof(Core.kwcall),NamedTuple,typeof(LAPACK.getrf!),AbstractMatrix{<:BlasFloat}},
 )
 function frule!!(
-    ::Dual{typeof(Core.kwcall)},
-    _kwargs::Dual{<:NamedTuple},
-    ::Dual{typeof(getrf!)},
-    A_dA::Dual{<:AbstractMatrix{P}},
+    ::Lifted{typeof(Core.kwcall)},
+    _kwargs::Lifted{<:NamedTuple},
+    ::Lifted{typeof(getrf!)},
+    A_dA::Lifted{<:AbstractMatrix{P}},
 ) where {P<:BlasFloat}
     check = primal(_kwargs).check
     _, ipiv, info = LAPACK.getrf!(primal(A_dA); check)
@@ -64,17 +64,34 @@ function rrule!!(
     return CoDual((_A.x, ipiv, code), (_A.dx, dipiv, NoFData())), getrf_pb!!
 end
 
-function _getrf_fwd(A_dA, ipiv, info)
-    A, dA = arrayify(A_dA)
+function _getrf_fwd(A_dA::Lifted{<:Any,N}, ipiv, info) where {N}
+    A = primal(A_dA)
+    T = eltype(A)
 
-    # Compute Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    U = UpperTriangular(A)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(A, 2))
-    F = rdiv!(ldiv!(L, dA[p, :]), U)
-    dA .= L * tril(F, -1) + triu(F) * U
+    # Compute Fréchet derivative: with F = L \ P dA / U, dA := L tril(F, -1) + triu(F) U.
+    p = LinearAlgebra.ipiv2perm(ipiv, LinearAlgebra.checksquare(A))
+    if N == 1
+        L = UnitLowerTriangular(A)
+        U = UpperTriangular(A)
+        dA = tangent_view(A_dA, 1)
+        F = rdiv!(ldiv!(L, dA[p, :]), U)
+        dA .= L * tril(F, -1) + triu(F) * U
+    else
+        F = lane_gather(A_dA)[p, :, :]
+        BLAS.trsm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
+        BLAS.trsm!('R', 'U', 'N', 'N', one(T), A, matrixify(F, 'R'))
+        FU = copy(F)
+        for k in 1:N
+            triu!(view(FU,:,k,:))
+            tril!(view(F,:,k,:), -1)
+        end
+        BLAS.trmm!('L', 'L', 'N', 'U', one(T), A, matrixify(F, 'L'))
+        BLAS.trmm!('R', 'U', 'N', 'N', one(T), A, matrixify(FU, 'R'))
+        lane_scatter!(A_dA, F .+= FU)
+    end
 
-    return Dual((A, ipiv, info), (tangent(A_dA), zero_tangent(ipiv), NoTangent()))
+    y = (A, ipiv, info)
+    return Lifted{typeof(y),N}(y, (tangent(A_dA), zero_dual(Val(N), ipiv), NoDual()))
 end
 
 function _getrf_pb!(A, dA, ipiv, A_copy)
@@ -105,40 +122,28 @@ end
     } where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(trtrs!)},
-    _uplo::Dual{Char},
-    _trans::Dual{Char},
-    _diag::Dual{Char},
-    A_dA::Dual{<:AbstractMatrix{P}},
-    B_dB::Dual{<:AbstractVecOrMat{P}},
-) where {P<:BlasRealFloat}
+    ::Lifted{typeof(trtrs!),N},
+    _uplo::Lifted{Char},
+    _trans::Lifted{Char},
+    _diag::Lifted{Char},
+    A_dA::Lifted{<:AbstractMatrix{P}},
+    B_dB::Lifted{<:AbstractVecOrMat{P}},
+) where {P<:BlasRealFloat,N}
 
     # Extract data.
     uplo = primal(_uplo)
     trans = primal(_trans)
     diag = primal(_diag)
-    A, dA = arrayify(A_dA)
-    B, dB = arrayify(B_dB)
-
-    # Compute Fréchet derivative.
-    LAPACK.trtrs!(uplo, trans, diag, A, dB)
-    tmp = copy(B)
-    LAPACK.trtrs!(uplo, trans, diag, A, tmp) # tmp now contains inv(A) B.
-
-    tmp2 = copy(tmp)
-    if diag == 'N'
-        a = uplo == 'L' ? LowerTriangular(dA) : UpperTriangular(dA)
-        lmul!(trans == 'N' ? a : a', tmp)
-    else
-        a = uplo == 'L' ? UnitLowerTriangular(dA) : UnitUpperTriangular(dA)
-        lmul!(trans == 'N' ? a : a', tmp)
-        tmp .-= tmp2
-    end
-    LAPACK.trtrs!(uplo, trans, diag, A, tmp) # tmp is now α inv(A) dA inv(A) B.
-    dB .-= tmp
+    A, B = primal(A_dA), primal(B_dB)
+    dB = lane_gather(B_dB)
 
     # Run primal computation.
     LAPACK.trtrs!(uplo, trans, diag, A, B)
+
+    # Compute Fréchet derivative: dB := op(A) \ (dB - op(dA) B), one solve for every lane.
+    _add_triangular_product!(dB, 'L', uplo, trans, diag, -one(P), A_dA, B)
+    LAPACK.trtrs!(uplo, trans, diag, A, matrixify(dB, 'L'))
+    lane_scatter!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -185,38 +190,28 @@ end
     } where {P<:BlasRealFloat}
 )
 function frule!!(
-    ::Dual{typeof(getrs!)},
-    _trans::Dual{Char},
-    A_dA::Dual{<:AbstractMatrix{P}},
-    _ipiv::Dual{<:AbstractVector{Int}},
-    B_dB::Dual{<:AbstractVecOrMat{P}},
-) where {P<:BlasRealFloat}
+    ::Lifted{typeof(getrs!),N},
+    _trans::Lifted{Char},
+    A_dA::Lifted{<:AbstractMatrix{P}},
+    _ipiv::Lifted{<:AbstractVector{Int}},
+    B_dB::Lifted{<:AbstractVecOrMat{P}},
+) where {P<:BlasRealFloat,N}
 
     # Extract data.
     trans = primal(_trans)
-    A, dA = arrayify(A_dA)
+    A, B = primal(A_dA), primal(B_dB)
     ipiv = primal(_ipiv)
-    B, dB = arrayify(B_dB)
+    dB = lane_gather(B_dB)
+    D = _lu_lanes(A_dA, ipiv)
+    trans == 'N' || (D = permutedims(D, (3, 2, 1)))
 
     # Run primal computation.
     LAPACK.getrs!(trans, A, ipiv, B)
 
     # Compute Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    dL_plus_I = UnitLowerTriangular(dA)
-    U = UpperTriangular(A)
-    dU = UpperTriangular(dA)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(dB, 1))
-    tmp = dL_plus_I * U
-    tmp .-= U
-    tmp2 = mul!(tmp, L, dU, one(P), one(P))[invperm(p), :]
-    if trans == 'N'
-        mul!(dB, tmp2, B, -one(P), one(P))
-    else
-        mul!(dB, tmp2', B, -one(P), one(P))
-    end
-    LAPACK.getrs!(trans, A, ipiv, dB)
-
+    _add_product!(dB, 'L', -one(P), D, B)
+    LAPACK.getrs!(trans, A, ipiv, matrixify(dB, 'L'))
+    lane_scatter!(B_dB, dB)
     return B_dB
 end
 function rrule!!(
@@ -303,31 +298,34 @@ end
     MinimalCtx, Tuple{typeof(getri!),AbstractMatrix{<:BlasRealFloat},AbstractVector{Int}},
 )
 function frule!!(
-    ::Dual{typeof(getri!)},
-    A_dA::Dual{<:AbstractMatrix{P}},
-    _ipiv::Dual{<:AbstractVector{Int}},
-) where {P<:BlasRealFloat}
+    ::Lifted{typeof(getri!),N},
+    A_dA::Lifted{<:AbstractMatrix{P}},
+    _ipiv::Lifted{<:AbstractVector{Int}},
+) where {P<:BlasRealFloat,N}
     # Extract args.
-    A, dA = arrayify(A_dA)
+    A = primal(A_dA)
     ipiv = primal(_ipiv)
-
-    # Compute part of Fréchet derivative.
-    L = UnitLowerTriangular(A)
-    dL_plus_I = UnitLowerTriangular(dA)
-    U = UpperTriangular(A)
-    dU = UpperTriangular(dA)
-    p = LinearAlgebra.ipiv2perm(ipiv, size(dA, 1))
-    tmp = dL_plus_I * U
-    tmp .-= U
-    tmp2 = mul!(tmp, L, dU, one(P), one(P))[invperm(p), :]
+    D = _lu_lanes(A_dA, ipiv)
 
     # Perform primal computation.
     LAPACK.getri!(A, ipiv)
 
-    # Compute Fréchet derivative.
-    dA .= (-A * tmp2 * A)
-
+    # Compute Fréchet derivative: dA := -A D A, `A` now holding the inverse.
+    W = similar(D)
+    BLAS.gemm!('N', 'N', one(P), matrixify(D, 'R'), A, zero(P), matrixify(W, 'R'))
+    BLAS.gemm!('N', 'N', -one(P), A, matrixify(W, 'L'), zero(P), matrixify(D, 'L'))
+    lane_scatter!(A_dA, D)
     return A_dA
+end
+
+# Lanes of P⁻¹(dL U + L dU), the change in the matrix whose LU factors `A_dA` holds.
+function _lu_lanes(A_dA::Lifted{<:AbstractMatrix{P}}, ipiv) where {P}
+    A = primal(A_dA)
+    dLU = lane_gather(S -> tril!(S, -1), A_dA)
+    LdU = lane_gather(triu!, A_dA)
+    BLAS.trmm!('R', 'U', 'N', 'N', one(P), A, matrixify(dLU, 'R'))
+    BLAS.trmm!('L', 'L', 'N', 'U', one(P), A, matrixify(LdU, 'L'))
+    return (dLU .+= LdU)[invperm(LinearAlgebra.ipiv2perm(ipiv, size(A, 1))), :, :]
 end
 function rrule!!(
     ::CoDual{typeof(getri!)},
@@ -367,33 +365,37 @@ end
 
 @is_primitive(MinimalCtx, Tuple{typeof(potrf!),Char,AbstractMatrix{<:BlasRealFloat}})
 function frule!!(
-    ::Dual{typeof(potrf!)}, _uplo::Dual{Char}, A_dA::Dual{<:AbstractMatrix{<:BlasRealFloat}}
-)
+    ::Lifted{typeof(potrf!),N},
+    _uplo::Lifted{Char},
+    A_dA::Lifted{<:AbstractMatrix{<:BlasRealFloat}},
+) where {N}
     # Extract args and take a copy of A.
     uplo = primal(_uplo)
-    A, dA = arrayify(A_dA)
+    A = primal(A_dA)
 
     # Run primal computation.
     _, info = LAPACK.potrf!(uplo, A)
 
-    # Compute Fréchet derivative.
-    if uplo == 'L'
-        L = LowerTriangular(A)
-        tmp = LowerTriangular(ldiv!(L, Symmetric(dA, :L) / L'))
-        @inbounds for n in 1:size(A, 1)
-            tmp[n, n] = tmp[n, n] / 2
+    # Compute Fréchet derivative: for `uplo == 'L'`, dL := L Φ(L \ dA / Lᵀ), where Φ takes
+    # the lower triangle and halves the diagonal.
+    T, lo = eltype(A), uplo == 'L'
+    F = lane_gather(S -> LinearAlgebra.copytri!(S, uplo), A_dA)
+    BLAS.trsm!('L', uplo, lo ? 'N' : 'T', 'N', one(T), A, matrixify(F, 'L'))
+    BLAS.trsm!('R', uplo, lo ? 'T' : 'N', 'N', one(T), A, matrixify(F, 'R'))
+    for k in 1:N
+        Fk = tri!(view(F,:,k,:), uplo, 'N')
+        Fk[diagind(Fk)] ./= 2
+    end
+    BLAS.trmm!(lo ? 'L' : 'R', uplo, 'N', 'N', one(T), A, matrixify(F, lo ? 'L' : 'R'))
+    for k in 1:N
+        dA = tangent_view(A_dA, k)
+        @inbounds for j in axes(A, 2), i in (lo ? (j:size(A, 1)) : (1:j))
+            dA[i, j] = F[i, k, j]
         end
-        _copytrito!(dA, lmul!(L, tmp), 'L')
-    else
-        U = UpperTriangular(A)
-        tmp = UpperTriangular(rdiv!(U' \ Symmetric(dA, :U), U))
-        @inbounds for n in 1:size(A, 1)
-            tmp[n, n] = tmp[n, n] / 2
-        end
-        _copytrito!(dA, rmul!(tmp, U), 'U')
     end
 
-    return Dual((A, info), (tangent(A_dA), NoTangent()))
+    y = (A, info)
+    return Lifted{typeof(y),N}(y, (tangent(A_dA), NoDual()))
 end
 function rrule!!(
     ::CoDual{typeof(potrf!)}, _uplo::CoDual{Char}, _A::CoDual{<:AbstractMatrix{P}}
@@ -465,33 +467,44 @@ end
     } where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(potrs!)},
-    _uplo::Dual{Char},
-    A_dA::Dual{<:AbstractMatrix{P}},
-    B_dB::Dual{<:AbstractVecOrMat{P}},
-) where {P<:BlasRealFloat}
+    ::Lifted{typeof(potrs!),N},
+    _uplo::Lifted{Char},
+    A_dA::Lifted{<:AbstractMatrix{P}},
+    B_dB::Lifted{<:AbstractVecOrMat{P}},
+) where {P<:BlasRealFloat,N}
 
     # Extract args and take a copy of B.
     uplo = primal(_uplo)
-    A, dA = arrayify(A_dA)
-    B, dB = arrayify(B_dB)
+    A, B = primal(A_dA), primal(B_dB)
 
     # Run primal computation.
     LAPACK.potrs!(uplo, A, B)
 
     # Compute Fréchet derivative.
-    if uplo == 'L'
-        L = LowerTriangular(A)
-        dL = LowerTriangular(dA)
-        mul!(dB, Symmetric(dL * L' + L * dL'), B, -one(P), one(P))
-        LAPACK.potrs!(uplo, A, dB)
+    if N == 1
+        dA = tangent_view(A_dA, 1)
+        dB = tangent_view(B_dB, 1)
+        if uplo == 'L'
+            L = LowerTriangular(A)
+            dL = LowerTriangular(dA)
+            mul!(dB, Symmetric(dL * L' + L * dL'), B, -one(P), one(P))
+            LAPACK.potrs!(uplo, A, dB)
+        else
+            U = UpperTriangular(A)
+            dU = UpperTriangular(dA)
+            mul!(dB, Symmetric(U'dU + dU'U), B, -one(P), one(P))
+            LAPACK.potrs!(uplo, A, dB)
+        end
     else
-        U = UpperTriangular(A)
-        dU = UpperTriangular(dA)
-        mul!(dB, Symmetric(U'dU + dU'U), B, -one(P), one(P))
-        LAPACK.potrs!(uplo, A, dB)
+        # dB := A \ (dB - (W + Wᵀ) B), W = dL Lᵀ or Uᵀ dU.
+        dB = lane_gather(B_dB)
+        lo = uplo == 'L'
+        W = lane_gather(S -> tri!(S, uplo, 'N'), A_dA)
+        BLAS.trmm!(lo ? 'R' : 'L', uplo, 'T', 'N', one(P), A, matrixify(W, lo ? 'R' : 'L'))
+        _add_product!(dB, 'L', -one(P), W .+ PermutedDimsArray(W, (3, 2, 1)), B)
+        LAPACK.potrs!(uplo, A, matrixify(dB, 'L'))
+        lane_scatter!(B_dB, dB)
     end
-
     return B_dB
 end
 function rrule!!(
@@ -539,17 +552,21 @@ end
         } where {P<:BlasFloat},
     )
     function frule!!(
-        ::Dual{typeof(LAPACK.lacpy!)},
-        B_dB::Dual{<:AbstractMatrix{P}},
-        A_dA::Dual{<:AbstractMatrix{P}},
-        _uplo::Dual{Char},
-    ) where {P<:BlasFloat}
-        B, dB = arrayify(B_dB)
-        A, dA = arrayify(A_dA)
+        ::Lifted{typeof(LAPACK.lacpy!),N},
+        B_dB::Lifted{<:AbstractMatrix{P}},
+        A_dA::Lifted{<:AbstractMatrix{P}},
+        _uplo::Lifted{Char},
+    ) where {P<:BlasFloat,N}
+        B, A = primal(B_dB), primal(A_dA)
+        sB, sA = lane_buffer(B_dB), lane_buffer(A_dA)
 
         uplo = _blas_flag(_uplo)
         LAPACK.lacpy!(B, A, uplo)
-        LAPACK.lacpy!(dB, dA, uplo)
+        for k in 1:N
+            dA = lane_gather!(sA, A_dA, k)
+            LAPACK.lacpy!(lane_gather!(sB, B_dB, k), dA, uplo)
+            lane_scatter!(B_dB, sB, k)
+        end
         return B_dB
     end
     function rrule!!(
@@ -666,7 +683,7 @@ The factor of 2 for off-diagonal entries arises because `A[i,j]` represents both
 
 This accumulator is shared by the `logdet`, `det`, and `logabsdet` rules:
 - `logdet`:     calls with scalar `ȳ`
-- `det`:        calls with scalar `ȳ * det(S)`  (chain rule through `exp ∘ logdet`)
+- `det`:        calls with scalar `ȳ` and the adjugate of `S` in place of `Sinv`
 - `logabsdet`:  calls with scalar `ȳ[1]`        (sign component has zero derivative)
 
 When `ddata` is a `Symmetric` matrix, `uplo` and the backing store are extracted
@@ -714,12 +731,12 @@ w.r.t. the underlying data array `A`.
     Tuple{typeof(logdet),Symmetric{P,<:StridedMatrix{P}}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(logdet)}, _S::Dual{<:Symmetric{P,<:StridedMatrix{P}}}
+    ::Lifted{typeof(logdet)}, _S::Lifted{<:Symmetric{P,<:StridedMatrix{P}}}
 ) where {P<:BlasRealFloat}
-    S, d_data = arrayify(_S)
+    S, d_datas = arrayify(_S)
     F = bunchkaufman(S)
     Sinv = inv(F)
-    return Dual(logdet(F), dot(Sinv, d_data))
+    return lift_lanes(logdet(F), map(d_data -> dot(Sinv, d_data), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(logdet)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
@@ -740,43 +757,44 @@ end
 
 Primitive rule for `det` of a real symmetric matrix.
 
-Given `S = Symmetric(A, uplo)`, the Fréchet derivative follows from `det = exp ∘ logdet`:
+Given `S = Symmetric(A, uplo)`, the Fréchet derivative is:
 
-    d/dt det(S + t·dS)|_{t=0} = det(S) · dot(S⁻¹, Symmetric(dA, uplo))
+    d/dt det(S + t·dS)|_{t=0} = dot(adj(S), Symmetric(dA, uplo))
 
-The reverse-mode cotangent is accumulated via [`_accum_sym_logdet!`](@ref) with scalar
-`ȳ · det(S)`.
+where the adjugate `adj(S)` is `det(S) · S⁻¹` if `S` is invertible, and is nonzero at rank
+`n - 1`. The reverse-mode cotangent is accumulated via [`_accum_sym_logdet!`](@ref).
 """
 @is_primitive(
     MinimalCtx, Tuple{typeof(det),Symmetric{P,<:StridedMatrix{P}}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(det)}, _S::Dual{<:Symmetric{P,<:StridedMatrix{P}}}
+    ::Lifted{typeof(det)}, _S::Lifted{<:Symmetric{P,<:StridedMatrix{P}}}
 ) where {P<:BlasRealFloat}
-    S, d_data = arrayify(_S)
-    F = bunchkaufman(S; check=false)
-    d = det(F)
-    # Zero tangent for singular S. Strictly correct only for rank ≤ n-2; at rank n-1
-    # the true derivative is the adjugate (nonzero), but exact floating-point zeros are
-    # measure-zero in practice.
-    iszero(d) && return Dual(d, zero(P))
-    Sinv = inv(F)
-    return Dual(d, d * dot(Sinv, d_data))
+    S, d_datas = arrayify(_S)
+    d, G = _det_and_grad(S)
+    return lift_lanes(d, map(d_data -> dot(G, d_data), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
 ) where {P<:BlasRealFloat}
     S, ddata = arrayify(_S)
-    F = bunchkaufman(S; check=false)
-    d = det(F)
-    Sinv = iszero(d) ? nothing : inv(F)
+    d, G = _det_and_grad(S)
     function det_sym_pb!!(ȳ::P)
-        # Zero gradient for singular S (approximate; see frule!! for details).
-        isnothing(Sinv) && return NoRData(), NoRData()
-        _accum_sym_logdet!(ddata, Sinv, ȳ * d)
+        _accum_sym_logdet!(ddata, G, ȳ)
         return NoRData(), NoRData()
     end
     return CoDual(d, NoFData()), det_sym_pb!!
+end
+
+# The value comes from Bunch-Kaufman, which LinearAlgebra uses unless `S` is diagonal. The
+# dense method supplies the adjugate where `det(S) * inv(S)` is undefined or inaccurate.
+function _det_and_grad(S::Symmetric{P}) where {P}
+    F = bunchkaufman(S; check=false)
+    d = det(F)
+    if floatmin(P) <= abs(d) <= floatmax(P) || !all(isfinite, S)
+        return d, iszero(d) ? zeros(P, size(S)) : rmul!(inv(F), d)
+    end
+    return d, last(_det_and_grad(Matrix(S)))
 end
 
 """
@@ -790,21 +808,23 @@ to that of `logdet`:
     d/dt log|det(S + t·dS)||_{t=0} = dot(S⁻¹, Symmetric(dA, uplo))
 
 The sign component has zero derivative w.r.t. `A`. In reverse mode only `ȳ[1]` (the
-cotangent of the log-magnitude) contributes; `ȳ[2]` is ignored.
+cotangent of the log-magnitude) contributes; `ȳ[2]` is ignored. At a singular `S`, where the
+derivative is unbounded, the rules throw if one is needed.
 """
 @is_primitive(
     MinimalCtx,
     Tuple{typeof(logabsdet),Symmetric{P,<:StridedMatrix{P}}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(logabsdet)}, _S::Dual{<:Symmetric{P,<:StridedMatrix{P}}}
-) where {P<:BlasRealFloat}
-    S, d_data = arrayify(_S)
+    ::Lifted{typeof(logabsdet),N}, _S::Lifted{<:Symmetric{P,<:StridedMatrix{P}}}
+) where {P<:BlasRealFloat,N}
+    S, d_datas = arrayify(_S)
     F = bunchkaufman(S; check=false)
     ld, s = logabsdet(F)
-    iszero(s) && return Dual((ld, s), (zero(P), zero(P)))
+    foreach(d_data -> _check_logabsdet(s, d_data), d_datas)
+    iszero(s) && return zero_lifted(Val(N), (ld, s))
     Sinv = inv(F)
-    return Dual((ld, s), (dot(Sinv, d_data), zero(P)))
+    return lift_lanes((ld, s), map(d_data -> (dot(Sinv, d_data), zero(s)), d_datas))
 end
 function rrule!!(
     ::CoDual{typeof(logabsdet)}, _S::CoDual{<:Symmetric{P,<:StridedMatrix{P}}}
@@ -812,9 +832,9 @@ function rrule!!(
     S, ddata = arrayify(_S)
     F = bunchkaufman(S; check=false)
     ld, s = logabsdet(F)
-    Sinv = iszero(s) ? nothing : inv(F)
+    Sinv = iszero(s) ? zeros(P, size(S)) : inv(F)
     function logabsdet_sym_pb!!(ȳ::Tuple{P,P})
-        isnothing(Sinv) && return NoRData(), NoRData()
+        _check_logabsdet(s, ȳ[1])
         _accum_sym_logdet!(ddata, Sinv, ȳ[1])
         return NoRData(), NoRData()
     end
@@ -855,6 +875,9 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, trtrs!, ul, tA, diag, A, B)
             end
         end...,
+        let opts = (mode=ForwardMode, correctness_check=_check_last_row_finite)
+            (false, :none, opts, trtrs!, 'U', 'N', 'N', ones(2, 2), [Inf, 1.0])
+        end,
 
         # getrs
         map_prod(['N', 'T', 'C'], [1, 5], [-1, 1, 2], Ps) do (trans, N, Nrhs, P)
@@ -956,22 +979,16 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 return collect(V * Diagonal(λs) * V')
             end
             Ss = map(A -> Symmetric(A, Symbol(uplo)), As)
+            # Float32 central differences resolve this large determinant only to 2e-3.
+            det_opts = (N, uplo, P) == (4, 'U', Float32) ? (; rtol=2e-3) : nothing
             return vcat(
-                map(S -> (false, :none, nothing, det, S), Ss),
+                map(S -> (false, :none, det_opts, det, S), Ss),
                 map(S -> (false, :none, nothing, logabsdet, S), Ss),
             )
         end...,
 
-        # Singular inputs: logabsdet returns (-Inf, 0.0) without throwing.
-        # FD is not meaningful at a singular point, so interface_only = true.
-        # The gradient is zero (iszero(s) guard), which is also not FD-verifiable.
-        map_prod([2, 3], ['U', 'L'], Ps) do (N, uplo, P)
-            # rank-1 outer-product: v*v' is symmetric and singular for N ≥ 2
-            v = ones(P, N)
-            A = v * v'
-            S = Symmetric(A, Symbol(uplo))
-            return [(true, :none, nothing, logabsdet, S)]
-        end...,
+        # At rank n - 1 the gradient of det is the adjugate. The unread triangle differs.
+        (false, :none, nothing, det, Symmetric([1.0 2.0; 9.0 4.0], :U)),
     )
     @static if VERSION > v"1.11-"
         test_cases = vcat(
@@ -1002,6 +1019,15 @@ function derived_rule_test_cases(rng_ctor, ::Val{:lapack})
             end
         end...,
 
+        # A vector can still grow after a rule has used or returned it
+        map((
+            x -> (b=[x, 2x]; getrs!('N', [2.0 1; 1 3], [1, 2], b); push!(b, x); sum(b)),
+            x -> (y=[2.0 x; 1 3] \ [x, 2x]; y.*=2; push!(y, x); sum(y)),
+            x -> (a=[x, 2x]; C=mul!(zeros(2, 2), a, [x, 1]'); push!(a, x); sum(C)),
+        )) do f
+            (false, :none, nothing, f, 1.5)
+        end...,
+
         # real logdet
         map([Float64, Float32]) do P
             As = positive_definite_blas_matrices(rng, P, 3)
@@ -1017,6 +1043,16 @@ function derived_rule_test_cases(rng_ctor, ::Val{:lapack})
                 (false, :none, nothing, real ∘ logdet ∘ complex, A)
             end
         end...,
+
+        # At a singular matrix, reverse mode refuses only the log-magnitude's derivative.
+        (
+            false,
+            :none,
+            (throws=(; err=ArgumentError, msg="singular matrix"),),
+            first ∘ logabsdet,
+            Symmetric(ones(2, 2)),
+        ),
+        (true, :none, (; mode=ReverseMode), last ∘ logabsdet, Symmetric(ones(2, 2))),
     )
     memory = Any[]
     return test_cases, memory

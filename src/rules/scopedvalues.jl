@@ -24,7 +24,7 @@ tangent_type(::Type{Scope}) = NoTangent
 for f in (Base.ScopedValues.get, isassigned)
     @eval begin
         @is_primitive MinimalCtx Tuple{typeof($f),AbstractScopedValue}
-        function frule!!(::Dual{typeof($f)}, ::Dual{<:AbstractScopedValue})
+        function frule!!(::Lifted{typeof($f)}, ::Lifted{<:AbstractScopedValue})
             throw_scopedvalue_error()
         end
         function rrule!!(::CoDual{typeof($f)}, ::CoDual{<:AbstractScopedValue})
@@ -33,5 +33,5 @@ for f in (Base.ScopedValues.get, isassigned)
     end
 end
 
-frule!!(::Dual{typeof(Core.current_scope)}) = throw_scopedvalue_error()
+frule!!(::Lifted{typeof(Core.current_scope)}) = throw_scopedvalue_error()
 rrule!!(::CoDual{typeof(Core.current_scope)}) = throw_scopedvalue_error()

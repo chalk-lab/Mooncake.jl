@@ -79,4 +79,11 @@
         )
         @test result isa T_wrapper
     end
+
+    @testset "reusing a tangent without a `tangent_type`" begin
+        a, t = TestRecursive(1.0), TestRecursiveTangent{Float64}(0.0)
+        @test Mooncake._is_reusable_tangent((a,), (t,), true)
+        # Without an `IdDict`, a method for the tangent type would be skipped.
+        @test !Mooncake._is_reusable_tangent(nothing, a, t, true)
+    end
 end

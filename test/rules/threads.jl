@@ -19,7 +19,8 @@ end
 @testset "threads" begin
     x = randn(4)
 
-    for f in (threaded_sin_sum, locked_update!)
+    spin_locked(x) = @lock Threads.SpinLock() sum(sin, x)
+    for f in (threaded_sin_sum, locked_update!, spin_locked)
         TestUtils.test_rule(StableRNG(123), f, x; is_primitive=false, mode=ForwardMode)
     end
     for (f, x, mode, msg) in (

@@ -20,7 +20,8 @@ using AbstractGPs,
     Zygote
 
 using Mooncake:
-    Dual,
+    Lifted,
+    lift,
     CoDual,
     hand_written_rule_test_cases,
     derived_rule_test_cases,
@@ -28,12 +29,12 @@ using Mooncake:
     _typeof,
     primal,
     tangent,
-    zero_dual,
+    zero_lifted,
     zero_codual
 
 using Mooncake.TestUtils: _deepcopy
 
-to_benchmark(__frule!!::R, dx::Vararg{Dual,N}) where {R,N} = __frule!!(dx...)
+to_benchmark(__frule!!::R, dx::Vararg{Lifted,N}) where {R,N} = __frule!!(dx...)
 
 function to_benchmark(__rrule!!::R, dx::Vararg{CoDual,N}) where {R,N}
     dx_f = Mooncake.tuple_map(x -> CoDual(primal(x), Mooncake.fdata(tangent(x))), dx)
@@ -230,7 +231,7 @@ function benchmark_rules!!(
             # Benchmark AD via Mooncake.
             @info "Mooncake (Forward)"
             rule = Mooncake.build_frule(args...)
-            duals = map(x -> x isa CoDual ? Dual(x.x, x.dx) : zero_dual(x), args)
+            duals = map(x -> x isa CoDual ? lift(x.x, x.dx) : zero_lifted(Val(1), x), args)
             to_benchmark(rule, copy_coduals(duals...)...)
             include_other_frameworks && GC.gc(true)
             suite["mooncake_fwd"] = Chairmarks.benchmark(
@@ -331,7 +332,7 @@ function combine_results(result, tag, _range, default_range)
         ReverseDiff=rd_time / primal_time,
         enzyme_time=ez_time,
         Enzyme=ez_time / primal_time,
-        range=_range === nothing ? default_range : _range,
+        range=_range === nothing ? default_range : merge(default_range, _range),
     )
 end
 
@@ -349,6 +350,10 @@ function benchmark_hand_written_rrules!!(rng_ctor)
         :new,
     ]) do s
         test_cases, memory = hand_written_rule_test_cases(rng_ctor, Val(s))
+        # Rows limited to one mode or expected to throw cannot be timed in both modes.
+        test_cases = filter(test_cases) do (_, _, opts)
+            opts === nothing || !(haskey(opts, :mode) || haskey(opts, :throws))
+        end
         ranges = map(x -> x[3], test_cases)
         tags = fill(nothing, length(test_cases))
         return map(x -> x[4:end], test_cases), memory, ranges, tags

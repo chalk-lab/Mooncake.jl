@@ -23,14 +23,14 @@ function _hessian_column(f, x::Vector{Float64}, i::Int)
     x_tangent[i] = 1.0
     fill!(x_fdata, 0.0)
 
-    result = frule(
-        zero_dual(_compute_grad),
-        zero_dual(rule),
-        zero_dual(f),
-        Dual(x, x_tangent),
-        Dual(x_fdata, zeros(length(x))),
+    return value_and_derivative!!(
+        frule,
+        (_compute_grad, NoTangent()),
+        (rule, zero_tangent(rule)),
+        (f, NoTangent()),
+        (x, x_tangent),
+        (x_fdata, zeros(length(x))),
     )
-    return primal(result), tangent(result)
 end
 
 function _compute_hessian(f, x::Vector{Float64})
@@ -40,6 +40,11 @@ function _compute_hessian(f, x::Vector{Float64})
         _, H[:, i] = _hessian_column(f, x, i)
     end
     return H
+end
+
+# Custom V needs both cached and cache-free seed factories; test_lifted checks both.
+let rule = build_rrule(Tuple{typeof(_throw_empty_fdata_exception),Float64})
+    test_lifted(Xoshiro(123456), rule)
 end
 
 @testset "hessian_scalar_functions" begin
@@ -136,7 +141,7 @@ end
             value_and_gradient!!(rvscache, f, y)[2][2]
         end
         fwdcache = prepare_derivative_cache(grad, x; config)
-        hvp(y) = tangent(value_and_derivative!!(fwdcache, zero_dual(grad), Dual(x, y)))
+        hvp(y) = last(value_and_derivative!!(fwdcache, (grad, NoTangent()), (x, y)))
         n = length(x)
         H = zeros(n, n)
         for i in 1:n
@@ -227,7 +232,7 @@ end
     end
 
     @testset "cache reuse across multiple HVP calls" begin
-        # The `DerivedFoRRule`'s cached `Dual` is reused across calls without copying.
+        # The `DerivedFoRRule`'s cached `Lifted` is reused across calls without copying.
         f(x) = sum(x .* x)  # H = 2I
         x = [1.0, 2.0, 3.0]
         cache = prepare_hvp_cache(f, x)
@@ -295,6 +300,10 @@ end
         _, _, H = value_gradient_and_hessian!!(prepare_hessian_cache(f, x), f, x)
         @test H ≈ [6.0 0.0; 0.0 6.0]
     end
+
+    grow(x) = push!(Float64[], x[1]^2)[1]
+    @test value_and_hvp!!(prepare_hvp_cache(grow, [3.0]), grow, [1.0], [3.0]) ==
+        (9.0, [6.0], [2.0])
 
     @test Mooncake.tangent_type(typeof(get_interpreter(ForwardMode))) == Mooncake.NoTangent
 end

@@ -67,14 +67,8 @@ _scale_internal(::MaybeCache, a::Float64, t::T) where {T<:CF} = T(a * t)
 
 TestUtils.populate_address_map_internal(m::TestUtils.AddressMap, ::P, ::P) where {P<:CF} = m
 
+# Forward mode uses the generic `lgetfield` frule: a `Complex{NDual}` V projects by field.
 @is_primitive MinimalCtx Tuple{typeof(lgetfield),Complex{P},Val} where {P<:IEEEFloat}
-function frule!!(
-    ::Dual{typeof(lgetfield)}, x::Dual{<:CF,<:CF}, ::Dual{Val{FieldName}}
-) where {FieldName}
-    y = getfield(primal(x), FieldName)
-    dy = getfield(tangent(x), FieldName)
-    return Dual(y, dy)
-end
 function rrule!!(
     ::CoDual{typeof(lgetfield)},
     obj_cd::CoDual{<:CF,<:CF},
@@ -108,11 +102,14 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(_new_),<:Complex{P},P,P} where {P<:IEEEFloat}
 function frule!!(
-    ::Dual{typeof(_new_)}, ::Dual{Type{Complex{P}}}, re::Dual{P}, im::Dual{P}
-) where {P<:IEEEFloat}
+    ::Lifted{typeof(_new_),Nw},
+    ::Lifted{Type{Complex{P}},Nw},
+    re::Lifted{P,Nw,NDual{P,Nw}},
+    im::Lifted{P,Nw,NDual{P,Nw}},
+) where {Nw,P<:IEEEFloat}
     x = _new_(Complex{P}, primal(re), primal(im))
-    dx = _new_(Complex{P}, tangent(re), tangent(im))
-    return Dual(x, dx)
+    dx = _new_(Complex{NDual{P,Nw}}, tangent(re), tangent(im))
+    return Lifted{Complex{P},Nw}(x, dx)
 end
 function rrule!!(
     ::CoDual{typeof(_new_)}, ::CoDual{Type{Complex{P}}}, re::CoDual{P}, im::CoDual{P}
@@ -120,3 +117,14 @@ function rrule!!(
     _new_complex_pb(dy::Complex{P}) = NoRData(), NoRData(), real(dy), imag(dy)
     return zero_fcodual(_new_(Complex{P}, re.x, im.x)), _new_complex_pb
 end
+
+function hand_written_rule_test_cases(rng_ctor, ::Val{:complex})
+    test_cases = Any[
+        (false, :stability_and_allocs, nothing, lgetfield, 1.5 - 0.5im, Val(:re)),
+        (false, :stability_and_allocs, nothing, lgetfield, 1.5 - 0.5im, Val(:im)),
+        (false, :stability_and_allocs, nothing, _new_, ComplexF64, 1.5, -0.5),
+    ]
+    return test_cases, Any[]
+end
+
+derived_rule_test_cases(rng_ctor, ::Val{:complex}) = Any[], Any[]

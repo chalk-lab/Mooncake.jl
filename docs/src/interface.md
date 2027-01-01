@@ -70,27 +70,21 @@ fcache = MC.prepare_derivative_cache(g, x_eval; config=MC.Config(chunk_size=2))
 val, grad = MC.value_and_gradient!!(fcache, g, x_eval)
 ```
 
-Passing `Config(chunk_size=2)` caps the forward chunk width used by this public cache path
-when it dispatches to `NfwdMooncake`. If `Nfwd` is not used, changing `chunk_size` is not
-useful. Leaving `chunk_size=nothing` keeps Mooncake's default heuristic. Cache
-construction stays passive, but a later `value_and_gradient!!` or
-`value_and_derivative!!` call may still fail at runtime if `nfwd` turns out not to
-support the function. In that case, rebuild the cache with `Config(enable_nfwd=false)` to
-force the `frule!!` (aka ir-based forward) path instead. `show(cache)` / `repr(cache)`
-also report whether the prepared `ForwardCache` is currently using `nfwd`.
+Forward entry points leave arguments that `f` mutates as follows:
 
-When a public cache path dispatches to `NfwdMooncake`, `value_and_gradient!!` remains the
-higher-level Mooncake interface. It may need to bridge richer user-facing inputs, such as
-custom structs, to the scalar/array/tuple nfwd signatures used internally, and it also
-does the usual cache checks and tangent zeroing. That extra interface work adds some
-overhead relative to calling `NfwdMooncake.build_rrule(...)(...)` directly on a supported
-nfwd signature over `IEEEFloat` / `Complex{<:IEEEFloat}` scalars, dense arrays with those
-element types, and tuples thereof.
+| Entry point                        | Argument state after the call         |
+|------------------------------------|---------------------------------------|
+| `value_and_derivative!!`, any form | Mutations remain                      |
+| Forward `value_and_gradient!!`     | Restored, also if `f` throws          |
+| Forward `value_and_jacobian!!`     | The same, but `f` must not resize `x` |
+
+Each gradient or Jacobian chunk starts from the original argument values, so an in-place `f` does not compound across chunks.
+`f` itself is not restored, nor is storage reached only through a raw pointer.
+RNGs advance once per chunk, as do `BigInt` and `BigFloat` values that a custom rule mutates.
 
 Separately, the Hessian path exposed by `prepare_hessian_cache` /
 `value_gradient_and_hessian!!` uses forward-over-reverse AD over a captured gradient
-closure. It does not currently use the public `NfwdMooncake` fast path, even though the
-outer layer is forward mode.
+closure.
 
 ## Jacobian example
 
@@ -144,6 +138,9 @@ julia> _, grad2 = Mooncake.value_and_gradient!!(cache, f, [4.0, 5.0, 6.0]);
 julia> grad2[2], grad[2] === grad2[2]   # new gradient; same buffer, mutated in place
 ([8.0, 10.0, 12.0], true)
 ```
+
+`value_and_jacobian!!` likewise returns the cache's own Jacobian, and may return its own value
+buffer: copy both to keep them.
 
 Because a cache is bound to the type and size of each input, reusing it with a differently sized
 input raises an error. When your input sizes vary, skip the cache and build a reusable `rule` once;

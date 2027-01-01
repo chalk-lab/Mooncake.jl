@@ -185,6 +185,11 @@ end
 
 _null_tangent(::Ptr{T}) where {T} = T == NoTangent ? NoTangent() : T(C_NULL)
 
+# Whether `T` (its pointee, if a `Ptr`) has a tangent other than `NoTangent`. `Vector{Int}`
+# has one, without partials; `Ptr{Cvoid}` counts, as it may address a differentiable object.
+@inline _has_tangent(::Type{T}) where {T} = tangent_type(T) !== NoTangent
+@inline _has_tangent(::Type{Ptr{T}}) where {T} = T === Nothing || _has_tangent(T)
+
 """
     module IntrinsicsWrappers
 
@@ -236,9 +241,14 @@ import ..Mooncake:
     _build_tangent_ptr,
     _check_tangent_ptr,
     _null_tangent,
+    _has_tangent,
     frule!!,
     CoDual,
-    Dual,
+    Lifted,
+    NDual,
+    NoDual,
+    PointerDual,
+    _pointer_source,
     primal,
     tangent,
     zero_tangent,
@@ -261,7 +271,13 @@ import ..Mooncake:
     NoTangent,
     Mode,
     extract,
-    nan_tangent_guard
+    nan_tangent_guard,
+    NDualArray,
+    PartialsBlock,
+    FloatOrComplex
+using ..Mooncake.Nfwd: _scalar_ndual
+
+@inline _null_lifted(::Val{N}, y) where {N} = Lifted{typeof(y),N}(y, NoDual())
 
 struct MissingIntrinsicWrapperException <: Exception
     msg::String
@@ -280,8 +296,15 @@ function rrule!!(f::CoDual{<:Core.IntrinsicFunction}, args...)
 end
 
 macro intrinsic(name)
+    # Only Julia 1.11 folds these, dereferencing a constant pointer at compile time;
+    # drop the barrier with 1.11 support.
+    wrapper = if name in (:atomic_pointerref, :atomic_pointerset)
+        :($name(p, x...) = Intrinsics.$name(Base.compilerbarrier(:const, p), x...))
+    else
+        :($name(x...) = Intrinsics.$name(x...))
+    end
     expr = quote
-        $name(x...) = Intrinsics.$name(x...)
+        $wrapper
         function _is_primitive(
             ::Type{MinimalCtx}, ::Type{<:Mode}, ::Type{<:Tuple{typeof($name),Vararg}}
         )
@@ -304,18 +327,18 @@ macro inactive_intrinsic(name)
         function rrule!!(f::CoDual{typeof($name)}, args::Vararg{Any,N}) where {N}
             return Mooncake.zero_adjoint(f, args...)
         end
-        function frule!!(f::Dual{typeof($name)}, args::Vararg{Dual,N}) where {N}
-            f_primal = primal(f)
-            args_primal = map(primal, args)
-            return zero_dual(f_primal(args_primal...))
+        function frule!!(f::Lifted{typeof($name)}, args::Vararg{Lifted,N}) where {N}
+            return Mooncake.zero_derivative(f, args...)
         end
     end
     return esc(expr)
 end
 
 @intrinsic abs_float
-function frule!!(::Dual{typeof(abs_float)}, x)
-    return Dual(abs_float(primal(x)), sign(primal(x)) * tangent(x))
+function frule!!(
+    ::Lifted{typeof(abs_float),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(abs_float(primal(x)), sign(primal(x)) * tangent(x))
 end
 function rrule!!(::CoDual{typeof(abs_float)}, x)
     abs_float_pullback!!(dy) = NoRData(), sign(primal(x)) * dy
@@ -324,8 +347,10 @@ function rrule!!(::CoDual{typeof(abs_float)}, x)
 end
 
 @intrinsic add_float
-function frule!!(::Dual{typeof(add_float)}, a, b)
-    return Dual(add_float(primal(a), primal(b)), add_float(tangent(a), tangent(b)))
+function frule!!(
+    ::Lifted{typeof(add_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(add_float(primal(a), primal(b)), tangent(a) + tangent(b))
 end
 function rrule!!(::CoDual{typeof(add_float)}, a, b)
     add_float_pb!!(c̄) = NoRData(), c̄, c̄
@@ -334,10 +359,14 @@ function rrule!!(::CoDual{typeof(add_float)}, a, b)
 end
 
 @intrinsic add_float_fast
-function frule!!(::Dual{typeof(add_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(add_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = add_float_fast(primal(a), primal(b))
-    dc = add_float_fast(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) + tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(add_float_fast)}, a, b)
     add_float_fast_pb!!(c̄) = NoRData(), c̄, c̄
@@ -361,12 +390,40 @@ end
 # the tangent memory pointed to by tangent_arr.
 @is_primitive MinimalCtx Tuple{typeof(unsafe_wrap),<:Type{<:Array},Ptr,Any}
 function frule!!(
-    ::Dual{typeof(unsafe_wrap)}, ::Dual{<:Type{<:Array}}, p::Dual{<:Ptr{T}}, dims::Dual
-) where {T}
-    _check_tangent_ptr(tangent(p), prod(primal(dims)))
-    primal_arr = unsafe_wrap(Array, primal(p), primal(dims))
-    tangent_arr = unsafe_wrap(Array, tangent(p), primal(dims))
-    return Dual(primal_arr, tangent_arr)
+    ::Lifted{typeof(unsafe_wrap),Nw},
+    ::Lifted{<:Type{<:Array},Nw},
+    p::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+    dims::Lifted,
+) where {Nw,T<:FloatOrComplex}
+    _dims = primal(dims)
+    primal_arr = unsafe_wrap(Array, primal(p), _dims)
+    if isempty(primal_arr)
+        return Lifted{typeof(primal_arr),Nw}(primal_arr, zero_dual(Val(Nw), primal_arr))
+    end
+    lanes = _lane_ptrs(T, primal(p), tangent(p), prod(_dims))
+    Nw == 1 || _throw_unsupported_ptr(tangent(p), T)
+    A = typeof(primal_arr)
+    bd = (Nw, size(primal_arr)...)
+    block = PartialsBlock(unsafe_wrap(Array, lanes[1], prod(bd)), bd)
+    return Lifted{A,Nw}(primal_arr, NDualArray{T,Nw,ndims(A),A}(primal_arr, block))
+end
+# Pointer elements wrap their `PointerDual` records; any other differentiable pointee lies
+# outside the block layout, so its array would have no partials.
+function frule!!(
+    ::Lifted{typeof(unsafe_wrap),Nw},
+    ::Lifted{<:Type{<:Array},Nw},
+    p::Lifted{Ptr{T},Nw},
+    dims::Lifted,
+) where {Nw,T}
+    arr = unsafe_wrap(Array, primal(p), primal(dims))
+    isempty(arr) && return Lifted{typeof(arr),Nw}(arr, zero_dual(Val(Nw), arr))
+    v = tangent(p)
+    if T <: Ptr && v.source === _pointer_source(PointerDual{Nw})
+        meta = _lane_ptrs(PointerDual{Nw}, primal(p), v, length(arr))[1]
+        return Lifted{typeof(arr),Nw}(arr, unsafe_wrap(Array, meta, primal(dims)))
+    end
+    _check_inactive_ptr(v, T; write=true)
+    return Lifted{typeof(arr),Nw}(arr, zero_dual(Val(Nw), arr))
 end
 
 function rrule!!(
@@ -391,12 +448,6 @@ end
 
 # Atomic analogue of `pointerref`/`pointerset` below; keep the pullbacks in sync.
 @intrinsic atomic_pointerref
-function frule!!(::Dual{typeof(atomic_pointerref)}, x, order)
-    a = atomic_pointerref(primal(x), primal(order))
-    dx = tangent(x)
-    da = _check_tangent_ptr(dx) ? atomic_pointerref(dx, primal(order)) : _null_tangent(dx)
-    return Dual(a, da)
-end
 function rrule!!(::CoDual{typeof(atomic_pointerref)}, x, order)
     _x = primal(x)
     _order = primal(order)
@@ -420,12 +471,6 @@ function rrule!!(::CoDual{typeof(atomic_pointerref)}, x, order)
 end
 
 @intrinsic atomic_pointerset
-function frule!!(::Dual{typeof(atomic_pointerset)}, p, x, order)
-    _check_tangent_ptr(tangent(p)) &&
-        atomic_pointerset(tangent(p), tangent(x), primal(order))
-    atomic_pointerset(primal(p), primal(x), primal(order))
-    return p
-end
 @inline function rrule!!(
     ::CoDual{typeof(atomic_pointerset)}, p::CoDual{<:Ptr}, x::CoDual, order
 )
@@ -455,7 +500,7 @@ end
 # atomic_pointerswap
 
 @intrinsic bitcast
-function frule!!(f::Dual{typeof(bitcast)}, t::Dual{Type{T}}, x) where {T}
+function frule!!(::Lifted{typeof(bitcast),Nw}, ::Lifted{Type{T},Nw}, x::Lifted) where {Nw,T}
     if !(T <: Ptr) && tangent_type(T) !== NoTangent
         msg =
             "It is not permissible to bitcast to a differentiable type during AD, as " *
@@ -465,22 +510,19 @@ function frule!!(f::Dual{typeof(bitcast)}, t::Dual{Type{T}}, x) where {T}
             "its implementation to avoid the bitcast."
         throw(ArgumentError(msg))
     end
-    _x = primal(x)
-    v = bitcast(T, _x)
-    if T <: Ptr && _x isa Ptr
-        P, dx = eltype(T), tangent(x)
-        # Refuse a target laid out unlike its own tangent, e.g. `Ptr{Int}` over `Float64`.
-        # The source is not compared: `Ptr{Float32}` reinterprets `Float64` tangent bytes,
-        # and a `Ptr{Cvoid}` detour passes the zero-size-source skip kept for non-null
-        # placeholders.
-        if dx != C_NULL && Base.aligned_sizeof(eltype(dx)) > 0
-            _check_tangent_ptr(_build_tangent_ptr(dx, P, tangent_type(P)), 1)
-        end
-        dv = bitcast(Ptr{tangent_type(P)}, dx)
-    else
-        dv = NoTangent()
+    return _null_lifted(Val(Nw), bitcast(T, primal(x)))
+end
+@inline function frule!!(
+    ::Lifted{typeof(bitcast),Nw}, ::Lifted{Type{T},Nw}, x::Lifted{Ptr{S},Nw,PointerDual{Nw}}
+) where {Nw,T<:Ptr,S}
+    v = tangent(x)
+    B = eltype(T)
+    TB = tangent_type(B)
+    # A lane erased to `Ptr{Cvoid}` takes the element type it is narrowed to.
+    if v.source === _pointer_source(Nothing) && isbitstype(TB) && TB === tangent_type(TB)
+        v = PointerDual{Nw}(v.lanes, TB)
     end
-    return Dual(v, dv)
+    return Lifted{T,Nw}(bitcast(T, primal(x)), v)
 end
 function rrule!!(f::CoDual{typeof(bitcast)}, t::CoDual{Type{T}}, x) where {T}
     if !(T <: Ptr) && tangent_type(T) !== NoTangent
@@ -542,8 +584,8 @@ function Mooncake._is_primitive(
 )
     return true
 end
-function frule!!(::Dual{typeof(__cglobal)}, args...)
-    return Mooncake.uninit_dual(__cglobal(map(primal, args)...))
+function frule!!(::Lifted{typeof(__cglobal),Nw}, args::Vararg{Lifted,M}) where {Nw,M}
+    return _null_lifted(Val(Nw), __cglobal(tuple_map(primal, args)...))
 end
 function rrule!!(f::CoDual{typeof(__cglobal)}, args...)
     return Mooncake.uninit_fcodual(__cglobal(map(primal, args)...)), NoPullback(f, args...)
@@ -561,10 +603,14 @@ end
 @inactive_intrinsic checked_usub_int
 
 @intrinsic copysign_float
-function frule!!(::Dual{typeof(copysign_float)}, x, y)
+function frule!!(
+    ::Lifted{typeof(copysign_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     z = copysign_float(primal(x), primal(y))
-    dz = flipsign(sign(primal(x)), primal(y)) * tangent(x)
-    return Dual(z, dz)
+    s = flipsign(sign(primal(x)), primal(y))
+    return Lifted{T,Nw}(z, NDual{T,Nw}(z, s .* tangent(x).partials))
 end
 function rrule!!(::CoDual{typeof(copysign_float)}, x, y)
     _x = primal(x)
@@ -579,13 +625,19 @@ end
 @inactive_intrinsic cttz_int
 
 @intrinsic div_float
-function frule!!(::Dual{typeof(div_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(div_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     c = div_float(primal(a), primal(b))
-    da = tangent(a)
-    db = tangent(b)
+    da = tangent(a).partials
+    db = tangent(b).partials
     # Strict sequential divisions avoid an out-of-range `b^2`.
-    dc = div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b)
-    return Dual(c, dc)
+    dc = map(
+        (da, db) -> div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b),
+        da,
+        db,
+    )
+    return Lifted{T,Nw}(c, NDual{T,Nw}(c, dc))
 end
 function rrule!!(::CoDual{typeof(div_float)}, a, b)
     _a = primal(a)
@@ -596,12 +648,20 @@ function rrule!!(::CoDual{typeof(div_float)}, a, b)
 end
 
 @intrinsic div_float_fast
-function frule!!(::Dual{typeof(div_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(div_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = div_float_fast(primal(a), primal(b))
-    da = tangent(a)
-    db = tangent(b)
-    dc = div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b)
-    return Dual(c, dc)
+    da = tangent(a).partials
+    db = tangent(b).partials
+    dc = map(
+        (da, db) -> div_float(da, primal(b)) - (primal(a) * db / primal(b)) / primal(b),
+        da,
+        db,
+    )
+    return Lifted{T,Nw}(c, NDual{T,Nw}(c, dc))
 end
 function rrule!!(::CoDual{typeof(div_float_fast)}, a, b)
     _a = primal(a)
@@ -620,10 +680,14 @@ end
 @inactive_intrinsic floor_llvm
 
 @intrinsic fma_float
-function frule!!(::Dual{typeof(fma_float)}, x, y, z)
-    a = fma_float(primal(x), primal(y), primal(z))
-    da = fma_float(tangent(x), primal(y), fma_float(primal(x), tangent(y), tangent(z)))
-    return Dual(a, da)
+function frule!!(
+    ::Lifted{typeof(fma_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+    z::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
+    dy = fma(tangent(x), tangent(y), tangent(z))
+    return Lifted{T,Nw}(dy.value, dy)
 end
 function rrule!!(::CoDual{typeof(fma_float)}, x, y, z)
     _x = primal(x)
@@ -634,9 +698,9 @@ end
 
 @intrinsic fpext
 function frule!!(
-    ::Dual{typeof(fpext)}, ::Dual{Type{Pext}}, x::Dual{P}
-) where {Pext<:IEEEFloat,P<:IEEEFloat}
-    return Dual(fpext(Pext, primal(x)), fpext(Pext, tangent(x)))
+    ::Lifted{typeof(fpext),Nw}, ::Lifted{Type{Pext},Nw}, x::Lifted{P,Nw,NDual{P,Nw}}
+) where {Nw,Pext<:IEEEFloat,P<:IEEEFloat}
+    return Lifted{Pext,Nw}(fpext(Pext, primal(x)), NDual{Pext,Nw}(tangent(x)))
 end
 function rrule!!(
     ::CoDual{typeof(fpext)}, ::CoDual{Type{Pext}}, x::CoDual{P}
@@ -651,9 +715,9 @@ end
 
 @intrinsic fptrunc
 function frule!!(
-    ::Dual{typeof(fptrunc)}, ::Dual{Type{Ptrunc}}, x::Dual{P}
-) where {Ptrunc<:IEEEFloat,P<:IEEEFloat}
-    return Dual(fptrunc(Ptrunc, primal(x)), fptrunc(Ptrunc, tangent(x)))
+    ::Lifted{typeof(fptrunc),Nw}, ::Lifted{Type{Ptrunc},Nw}, x::Lifted{P,Nw,NDual{P,Nw}}
+) where {Nw,Ptrunc<:IEEEFloat,P<:IEEEFloat}
+    return Lifted{Ptrunc,Nw}(fptrunc(Ptrunc, primal(x)), NDual{Ptrunc,Nw}(tangent(x)))
 end
 function rrule!!(
     ::CoDual{typeof(fptrunc)}, ::CoDual{Type{Ptrunc}}, x::CoDual{P}
@@ -674,10 +738,15 @@ end
 
 @static if VERSION >= v"1.12.0-rc2"
     @intrinsic max_float
-    function frule!!(::Dual{typeof(max_float)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(max_float),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = max_float(primal(a), primal(b))
-        t = ifelse(primal(a) > primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        # `NDual` `max` selects as the primal does; `>` is wrong for NaN and signed zeros.
+        t = max(tangent(a), tangent(b))
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(max_float)}, a::CoDual{P}, b::CoDual{P}
@@ -695,10 +764,14 @@ end
     end
 
     @intrinsic max_float_fast
-    function frule!!(::Dual{typeof(max_float_fast)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(max_float_fast),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = max_float_fast(primal(a), primal(b))
         t = ifelse(primal(a) > primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(max_float_fast)}, a::CoDual{P}, b::CoDual{P}
@@ -716,10 +789,14 @@ end
     end
 
     @intrinsic min_float
-    function frule!!(::Dual{typeof(min_float)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(min_float),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = min_float(primal(a), primal(b))
-        t = ifelse(primal(a) < primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        t = min(tangent(a), tangent(b))
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(min_float)}, a::CoDual{P}, b::CoDual{P}
@@ -737,10 +814,14 @@ end
     end
 
     @intrinsic min_float_fast
-    function frule!!(::Dual{typeof(min_float_fast)}, a::Dual, b::Dual)
+    function frule!!(
+        ::Lifted{typeof(min_float_fast),Nw},
+        a::Lifted{T,Nw,NDual{T,Nw}},
+        b::Lifted{T,Nw,NDual{T,Nw}},
+    ) where {Nw,T<:IEEEFloat}
         p = min_float_fast(primal(a), primal(b))
         t = ifelse(primal(a) < primal(b), tangent(a), tangent(b))
-        return Dual(p, t)
+        return Lifted{T,Nw}(p, NDual{T,Nw}(p, t.partials))
     end
     function rrule!!(
         ::CoDual{typeof(min_float_fast)}, a::CoDual{P}, b::CoDual{P}
@@ -759,10 +840,12 @@ end
 end
 
 @intrinsic mul_float
-function frule!!(::Dual{typeof(mul_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(mul_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     p = mul_float(primal(a), primal(b))
-    dp = add_float(mul_float(primal(a), tangent(b)), mul_float(primal(b), tangent(a)))
-    return Dual(p, dp)
+    dp = tangent(a) * tangent(b)
+    return Lifted{T,Nw}(p, dp)
 end
 function rrule!!(::CoDual{typeof(mul_float)}, a, b)
     _a = primal(a)
@@ -772,10 +855,14 @@ function rrule!!(::CoDual{typeof(mul_float)}, a, b)
 end
 
 @intrinsic mul_float_fast
-function frule!!(::Dual{typeof(mul_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(mul_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = mul_float_fast(primal(a), primal(b))
-    dc = mul_float_fast(primal(a), tangent(b)) + mul_float_fast(tangent(a), primal(b))
-    return Dual(c, dc)
+    dc = tangent(a) * tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(mul_float_fast)}, a, b)
     _a = primal(a)
@@ -787,11 +874,14 @@ end
 @inactive_intrinsic mul_int
 
 @intrinsic muladd_float
-function frule!!(::Dual{typeof(muladd_float)}, x, y, z)
-    a = muladd_float(primal(x), primal(y), primal(z))
-    dz = tangent(z)
-    da = muladd_float(tangent(x), primal(y), muladd_float(primal(x), tangent(y), dz))
-    return Dual(a, da)
+function frule!!(
+    ::Lifted{typeof(muladd_float),Nw},
+    x::Lifted{T,Nw,NDual{T,Nw}},
+    y::Lifted{T,Nw,NDual{T,Nw}},
+    z::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
+    dy = muladd(tangent(x), tangent(y), tangent(z))
+    return Lifted{T,Nw}(dy.value, dy)
 end
 function rrule!!(::CoDual{typeof(muladd_float)}, x, y, z)
     _x = primal(x)
@@ -806,7 +896,11 @@ end
 @inactive_intrinsic ne_int
 
 @intrinsic neg_float
-frule!!(::Dual{typeof(neg_float)}, x) = Dual(neg_float(primal(x)), neg_float(tangent(x)))
+function frule!!(
+    ::Lifted{typeof(neg_float),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(neg_float(primal(x)), -tangent(x))
+end
 function rrule!!(::CoDual{typeof(neg_float)}, x)
     _x = primal(x)
     neg_float_pullback!!(dy) = NoRData(), -dy
@@ -814,8 +908,10 @@ function rrule!!(::CoDual{typeof(neg_float)}, x)
 end
 
 @intrinsic neg_float_fast
-function frule!!(::Dual{typeof(neg_float_fast)}, x)
-    return Dual(neg_float_fast(primal(x)), neg_float_fast(tangent(x)))
+function frule!!(
+    ::Lifted{typeof(neg_float_fast),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
+    return Lifted{T,Nw}(neg_float_fast(primal(x)), -tangent(x))
 end
 function rrule!!(::CoDual{typeof(neg_float_fast)}, x)
     _x = primal(x)
@@ -828,12 +924,6 @@ end
 @inactive_intrinsic or_int
 
 @intrinsic pointerref
-function frule!!(::Dual{typeof(pointerref)}, x, y, z)
-    a = pointerref(primal(x), primal(y), primal(z))
-    dx = tangent(x)
-    da = _check_tangent_ptr(dx) ? pointerref(dx, primal(y), primal(z)) : _null_tangent(dx)
-    return Dual(a, da)
-end
 function rrule!!(::CoDual{typeof(pointerref)}, x, y, z)
     _x = primal(x)
     _y = primal(y)
@@ -854,12 +944,6 @@ function rrule!!(::CoDual{typeof(pointerref)}, x, y, z)
 end
 
 @intrinsic pointerset
-function frule!!(::Dual{typeof(pointerset)}, p, x, idx, z)
-    _check_tangent_ptr(tangent(p)) &&
-        pointerset(tangent(p), tangent(x), primal(idx), primal(z))
-    pointerset(primal(p), primal(x), primal(idx), primal(z))
-    return p
-end
 @inline function rrule!!(::CoDual{typeof(pointerset)}, p, x, idx, z)
     _p = primal(p)
     _idx = primal(idx)
@@ -882,6 +966,103 @@ end
     return p, pointerset_pullback!!
 end
 
+for (load, store) in ((:pointerref, :pointerset), (:atomic_pointerref, :atomic_pointerset))
+    @eval begin
+        function frule!!(
+            ::Lifted{typeof($load),Nw},
+            x::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+            args::Vararg{Lifted,K},
+        ) where {Nw,T<:FloatOrComplex,K}
+            lanes = _lane_ptrs(T, primal(x), tangent(x))
+            a = $load(primal(x), map(primal, args)...)
+            parts = map(dp -> $load(dp, map(primal, args)...), lanes)
+            return Lifted{T,Nw}(a, _scalar_ndual(a, parts))
+        end
+        function frule!!(
+            ::Lifted{typeof($load),Nw}, x::Lifted{Ptr{T},Nw}, args::Vararg{Lifted,K}
+        ) where {Nw,T,K}
+            _check_inactive_ptr(tangent(x), T)
+            return _null_lifted(Val(Nw), $load(primal(x), map(primal, args)...))
+        end
+        function frule!!(
+            ::Lifted{typeof($store),Nw},
+            p::Lifted{Ptr{T},Nw,PointerDual{Nw}},
+            x::Lifted,
+            args::Vararg{Lifted,K},
+        ) where {Nw,T,K}
+            v = tangent(p)
+            _args = map(primal, args)
+            if T <: Ptr && v.source === _pointer_source(PointerDual{Nw})
+                # Pointer elements keep one shared `PointerDual` record per element.
+                meta = _lane_ptrs(PointerDual{Nw}, primal(p), v)[1]
+                $store(primal(p), primal(x), _args...)
+                pointerset(meta, tangent(x), $(store === :pointerset ? :(_args[1]) : 1), 1)
+            elseif isconcretetype(T) && _has_tangent(T) && v.source === _pointer_source(T)
+                lanes = _lane_ptrs(T, primal(p), v)
+                $store(primal(p), primal(x), _args...)
+                for lane in 1:Nw
+                    $store(lanes[lane], tangent(x, lane), _args...)
+                end
+            else
+                _check_inactive_ptr(v, T; write=true)
+                $store(primal(p), primal(x), _args...)
+            end
+            return p
+        end
+    end
+end
+
+# A pointer access is active and uses its lanes (`_lane_ptrs`), or inactive and touches the
+# primal alone (`_check_inactive_ptr`). Both refuse through `_throw_unsupported_ptr`.
+
+# One typed pointer per lane. Throws unless the lanes address partials laid out as `E`: null
+# lanes have none, and the `uninit_*` placeholder lane aliases the primal.
+@inline function _lane_ptrs(::Type{E}, p::Ptr, v::PointerDual{N}, n=1) where {E,N}
+    v.source === _pointer_source(E) || _throw_unsupported_ptr(v, E)
+    lanes = map(l -> bitcast(Ptr{E}, l), v.lanes)
+    n > 0 &&
+        !(isbitstype(E) && sizeof(E) == 0) &&
+        any(l -> l == C_NULL || UInt(l) == UInt(p), lanes) &&
+        _throw_unsupported_ptr(v, E)
+    return lanes
+end
+# Throws if `T` has a tangent, unless it is a pointer in storage without partials, or if a
+# write could leave partials behind the pointer stale.
+@inline function _check_inactive_ptr(v::PointerDual, ::Type{T}; write=false) where {T}
+    inactive =
+        !_has_tangent(T) || (
+            T <: Ptr &&
+            all(l -> l == C_NULL, v.lanes) &&
+            v.source in (_pointer_source(NoDual), _pointer_source(NoTangent))
+        )
+    inactive && (!write || v.source === _pointer_source(NoTangent)) ||
+        _throw_unsupported_ptr(v, T, false)
+    return nothing
+end
+@noinline function _throw_unsupported_ptr(
+    v::PointerDual{N}, ::Type{T}, active=true
+) where {N,T}
+    # A pointer to boxed values never addresses partials of one element type.
+    matches = isconcretetype(T) && v.source === _pointer_source(T)
+    reason = if !_has_tangent(T)
+        "writing through a pointer of unknown provenance, or re-typed from differentiable " *
+        "storage, could leave partials stale."
+    elseif matches && active && N > 1
+        "raw pointers into differentiated storage are unsupported at chunk width $N. Use " *
+        "`Config(chunk_size=1)`."
+    elseif v.source === _pointer_source(NoDual) ||
+        (matches && (active || C_NULL in v.lanes))
+        "the pointer has no partials storage behind it, such as a bare `Ptr` argument or " *
+        "re-typed raw bytes."
+    elseif matches
+        "elements of this type cannot be loaded or wrapped through a pointer. Use reverse mode."
+    else
+        "the pointer does not address partials of its element type: it was re-typed, or its " *
+        "values and partials are interleaved (a struct, tuple or object). Use reverse mode."
+    end
+    throw(ArgumentError("Forward-mode AD does not support this pointer access: " * reason))
+end
+
 @inactive_intrinsic rint_llvm
 @inactive_intrinsic sdiv_int
 @inactive_intrinsic sext_int
@@ -891,11 +1072,13 @@ end
 @inactive_intrinsic slt_int
 
 @intrinsic sqrt_llvm
-function frule!!(::Dual{typeof(sqrt_llvm)}, x)
+function frule!!(
+    ::Lifted{typeof(sqrt_llvm),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     _x, dx = extract(x)
     y = sqrt_llvm(_x)
-    dy = nan_tangent_guard(dx, dx / (2 * y))
-    return Dual(y, dy)
+    dy = NDual{T,Nw}(y, Mooncake.Nfwd._pt_guarded_scale(dx.partials, inv(2 * y)))
+    return Lifted{T,Nw}(y, dy)
 end
 function rrule!!(::CoDual{typeof(sqrt_llvm)}, x::CoDual{P}) where {P}
     _y = sqrt_llvm(primal(x))
@@ -907,11 +1090,13 @@ function rrule!!(::CoDual{typeof(sqrt_llvm)}, x::CoDual{P}) where {P}
 end
 
 @intrinsic sqrt_llvm_fast
-function frule!!(::Dual{typeof(sqrt_llvm_fast)}, x)
+function frule!!(
+    ::Lifted{typeof(sqrt_llvm_fast),Nw}, x::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     _x, dx = extract(x)
     y = sqrt_llvm_fast(_x)
-    dy = nan_tangent_guard(dx, dx / (2 * y))
-    return Dual(y, dy)
+    dy = NDual{T,Nw}(y, Mooncake.Nfwd._pt_guarded_scale(dx.partials, inv(2 * y)))
+    return Lifted{T,Nw}(y, dy)
 end
 function rrule!!(::CoDual{typeof(sqrt_llvm_fast)}, x::CoDual{P}) where {P}
     _y = sqrt_llvm_fast(primal(x))
@@ -925,10 +1110,12 @@ end
 @inactive_intrinsic srem_int
 
 @intrinsic sub_float
-function frule!!(::Dual{typeof(sub_float)}, a, b)
+function frule!!(
+    ::Lifted{typeof(sub_float),Nw}, a::Lifted{T,Nw,NDual{T,Nw}}, b::Lifted{T,Nw,NDual{T,Nw}}
+) where {Nw,T<:IEEEFloat}
     c = sub_float(primal(a), primal(b))
-    dc = sub_float(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) - tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(sub_float)}, a, b)
     _a = primal(a)
@@ -938,10 +1125,14 @@ function rrule!!(::CoDual{typeof(sub_float)}, a, b)
 end
 
 @intrinsic sub_float_fast
-function frule!!(::Dual{typeof(sub_float_fast)}, a, b)
+function frule!!(
+    ::Lifted{typeof(sub_float_fast),Nw},
+    a::Lifted{T,Nw,NDual{T,Nw}},
+    b::Lifted{T,Nw,NDual{T,Nw}},
+) where {Nw,T<:IEEEFloat}
     c = sub_float_fast(primal(a), primal(b))
-    dc = sub_float_fast(tangent(a), tangent(b))
-    return Dual(c, dc)
+    dc = tangent(a) - tangent(b)
+    return Lifted{T,Nw}(c, dc)
 end
 function rrule!!(::CoDual{typeof(sub_float_fast)}, a, b)
     _a = primal(a)
@@ -1001,12 +1192,14 @@ end
 __vec_to_tuple(v::Vector) = Tuple(v)
 
 @is_primitive MinimalCtx Tuple{typeof(__vec_to_tuple),Vector}
-function frule!!(::Dual{typeof(__vec_to_tuple)}, v::Dual{<:Vector})
+@inline function frule!!(
+    ::Lifted{typeof(__vec_to_tuple),Nw}, v::Lifted{<:Vector,Nw,<:AbstractVector}
+) where {Nw}
     x = __vec_to_tuple(primal(v))
-    if tangent_type(_typeof(x)) == NoTangent
-        return zero_dual(x)
+    if dual_type(Val(Nw), typeof(x)) === NoDual
+        return zero_lifted(Val(Nw), x)
     else
-        return Dual(x, __vec_to_tuple(tangent(v)))
+        return Lifted{typeof(x),Nw}(x, Tuple(tangent(v)))
     end
 end
 
@@ -1038,13 +1231,13 @@ end
 # Core._setsuper!
 # Core._structtype
 
+@foldable @inline dual_type(::Val{N}, ::Type{Core.SimpleVector}) where {N} = Vector{Any}
 function frule!!(
-    ::Dual{typeof(Core._svec_ref)}, v::Dual{Core.SimpleVector}, _ind::Dual{Int}
-)
+    ::Lifted{typeof(Core._svec_ref),Nw}, v::Lifted{Core.SimpleVector}, _ind::Lifted{Int}
+) where {Nw}
     ind = primal(_ind)
     pv = Core._svec_ref(primal(v), ind)
-    tv = getindex(tangent(v), ind)
-    return Dual(pv, tv)
+    return Lifted{typeof(pv),Nw}(pv, tangent(v)[ind])
 end
 function rrule!!(
     f::CoDual{typeof(Core._svec_ref)}, _v::CoDual{Core.SimpleVector}, _ind::CoDual{Int}
@@ -1072,11 +1265,47 @@ function _svec_ref_rrule(f, _v, _ind, pv, tv)
     end
 end
 
-function frule!!(f::Dual{typeof(svec)}, args::Vararg{Any,N}) where {N}
+function frule!!(f::Lifted{typeof(svec),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = svec(map(primal, args)...)
     # Tangent type for `SimpleVector` is `Vector{Any}`
     dual_output = collect(Any, map(tangent, args))
-    return Dual(primal_output, dual_output)
+    return Lifted{Core.SimpleVector,Nw}(primal_output, dual_output)
+end
+
+for f in (:_zero_dual_internal, :_uninit_dual_internal)
+    @eval function $f(::Val{N}, v::Core.SimpleVector, c::MaybeCache) where {N}
+        return Any[$f(Val(N), v[i], c) for i in 1:length(v)]
+    end
+end
+function _randn_dual_internal(
+    ::Val{N}, rng::AbstractRNG, v::Core.SimpleVector, c::MaybeCache
+) where {N}
+    return Any[_randn_dual_internal(Val(N), rng, v[i], c) for i in 1:length(v)]
+end
+# The generic fieldcount-0 fallback would return `NTuple{N,Vector{Any}}`.
+for f in (:zero_dual, :uninit_dual)
+    @eval function $f(::Val{N}, v::Core.SimpleVector) where {N}
+        return Any[$f(Val(N), v[i]) for i in 1:length(v)]
+    end
+end
+function randn_dual(::Val{N}, rng::AbstractRNG, v::Core.SimpleVector) where {N}
+    return Any[randn_dual(Val(N), rng, v[i]) for i in 1:length(v)]
+end
+function _lift_internal(v::Core.SimpleVector, ẋ::Vector{Any}, c::IdDict)
+    _check_seed_size(v, ẋ)
+    return Lifted{Core.SimpleVector,1}(
+        v, Any[tangent(_lift_internal(v[i], ẋ[i], c)) for i in 1:length(v)]
+    )
+end
+function _tangent_internal(
+    x::Lifted{Core.SimpleVector,N,Vector{Any}}, lane::Integer, cache::IdDict
+) where {N}
+    p = primal(x)
+    v = tangent(x)
+    return Any[
+        _tangent_internal(Lifted{typeof(p[i]),N}(p[i], v[i]), lane, cache) for
+        i in 1:length(p)
+    ]
 end
 
 function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
@@ -1095,8 +1324,8 @@ function rrule!!(f::CoDual{typeof(svec)}, args::Vararg{Any,N}) where {N}
 end
 
 @static if VERSION > v"1.12-"
-    function frule!!(f::Dual{typeof(Core._svec_len)}, v)
-        return zero_dual(Core._svec_len(primal(v)))
+    function frule!!(f::Lifted{typeof(Core._svec_len)}, v::Lifted)
+        return Mooncake.zero_derivative(f, v)
     end
     function rrule!!(f::CoDual{typeof(Core._svec_len)}, v)
         return zero_fcodual(Core._svec_len(primal(v))), NoPullback(f, v)
@@ -1104,26 +1333,31 @@ end
 end
 
 # Core._typebody!
-function frule!!(::Dual{typeof(Core._typevar)}, args...)
-    return zero_dual(Core._typevar(map(primal, args)...))
+function frule!!(::Lifted{typeof(Core._typevar),Nw}, args...) where {Nw}
+    y = Core._typevar(map(primal, args)...)
+    return Lifted{typeof(y),Nw}(y, NoDual())
 end
 function rrule!!(f::CoDual{typeof(Core._typevar)}, args...)
     return zero_fcodual(Core._typevar(map(primal, args)...)), NoPullback(f, args...)
 end
 
-function frule!!(::Dual{typeof(Core.apply_type)}, args...)
-    return zero_dual(Core.apply_type(map(primal, args)...))
+function frule!!(::Lifted{typeof(Core.apply_type),Nw}, args...) where {Nw}
+    y = Core.apply_type(map(primal, args)...)
+    # A free `TypeVar` makes `y` new on each call, so `Lifted{P,N}(y, v)` would recompile.
+    # Other types need it (~1 us at run time): without `Type{y}`, `y(undef, 2)` throws.
+    Base.has_free_typevars(y) && return Lifted{typeof(y),Nw,NoDual}(y, NoDual())
+    return Lifted{typeof(y),Nw}(y, NoDual())
 end
 function rrule!!(f::CoDual{typeof(Core.apply_type)}, args...)
     T = Core.apply_type(tuple_map(primal, args)...)
     return CoDual{_typeof(T),NoFData}(T, NoFData()), NoPullback(f, args...)
 end
 
-function frule!!(::Dual{typeof(compilerbarrier)}, setting::Dual{Symbol}, v::Dual)
-    return Dual(
-        compilerbarrier(primal(setting), primal(v)),
-        compilerbarrier(primal(setting), tangent(v)),
-    )
+function frule!!(
+    ::Lifted{typeof(compilerbarrier),Nw}, setting::Lifted{Symbol,Nw}, v::Lifted{P,Nw}
+) where {Nw,P}
+    s = primal(setting)
+    return Lifted{P,Nw}(compilerbarrier(s, primal(v)), compilerbarrier(s, tangent(v)))
 end
 function rrule!!(::CoDual{typeof(compilerbarrier)}, setting::CoDual{Symbol}, val::CoDual)
     compilerbarrier_pb(dout) = NoRData(), NoRData(), dout
@@ -1134,9 +1368,10 @@ end
 # Core.finalizer
 # Core.get_binding_type
 
-function frule!!(::Dual{typeof(Core.ifelse)}, cond::Dual{Bool}, a::Dual, b::Dual)
-    _cond = primal(cond)
-    return Dual(ifelse(_cond, primal(a), primal(b)), ifelse(_cond, tangent(a), tangent(b)))
+@inline function frule!!(
+    ::Lifted{typeof(Core.ifelse),Nw}, cond::Lifted{Bool,Nw}, a::Lifted, b::Lifted
+) where {Nw}
+    return primal(cond) ? a : b
 end
 function rrule!!(f::CoDual{typeof(Core.ifelse)}, cond, a::A, b::B) where {A,B}
     _cond = primal(cond)
@@ -1170,30 +1405,35 @@ end
 @zero_derivative MinimalCtx Tuple{typeof(applicable),Vararg}
 @zero_derivative MinimalCtx Tuple{typeof(fieldtype),Vararg}
 
-const StandardTangentType = Union{Tuple,NamedTuple,Tangent,MutableTangent,NoTangent}
 const StandardFDataType = Union{Tuple,NamedTuple,FData,MutableTangent,NoFData}
 
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual
-) where {P}
-    _name = primal(name)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name))
-    else
-        return Dual(getfield(primal(x), _name), _get_tangent_field(tangent(x), _name))
-    end
-end
-function frule!!(
-    ::Dual{typeof(getfield)}, x::Dual{P,<:StandardTangentType}, name::Dual, inbounds::Dual
-) where {P}
-    _name = primal(name)
-    _inbounds = primal(inbounds)
-    if tangent_type(P) == NoTangent
-        return uninit_dual(getfield(primal(x), _name, _inbounds))
-    else
-        y = getfield(primal(x), _name, _inbounds)
-        dy = _get_tangent_field(tangent(x), _name)
-        return Dual(y, dy)
+for bounds in ((), (:inbounds,))
+    bounds_args = [:($b::Lifted) for b in bounds]
+    bounds_vals = [:(primal($b)) for b in bounds]
+    @eval begin
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw}, x::Lifted, name::Lifted, $(bounds_args...)
+        ) where {Nw}
+            # Not via `lgetfield`: `Val(_name)` of a runtime name dispatches dynamically.
+            _name = primal(name)
+            y = getfield(primal(x), _name, $(bounds_vals...))
+            # A NoDual parent can have a differentiable field (a SimpleVector, say).
+            # Its zero partials are minted per read, so a write through the field is lost.
+            tangent(x) isa NoDual && return zero_lifted(Val(Nw), y)
+            _check_field_storage(primal(x), tangent(x))
+            V_i = _get_lifted_field(tangent(x), _name)
+            return _read_lifted(Val(Nw), y, V_i)
+        end
+        # NDualRef keeps its partials apart, so rebuild the scalar V as lgetfield does.
+        function frule!!(
+            ::Lifted{typeof(getfield),Nw},
+            x::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+            name::Lifted,
+            $(bounds_args...),
+        ) where {Nw,P<:FloatOrComplex}
+            v = getfield(primal(x), primal(name), $(bounds_vals...))
+            return Lifted{P,Nw}(v, _scalar_ndual(v, tangent(x).partials[]))
+        end
     end
 end
 function rrule!!(
@@ -1273,9 +1513,11 @@ is_homogeneous_and_immutable(::Any) = false
 
 # replacefield!
 
-function frule!!(::Dual{typeof(setfield!)}, value::Dual, name::Dual, x::Dual)
-    literal_name = zero_dual(Val(primal(name)))
-    return frule!!(zero_dual(lsetfield!), value, literal_name, x)
+function frule!!(
+    ::Lifted{typeof(setfield!),Nw}, value::Lifted, name::Lifted, x::Lifted
+) where {Nw}
+    literal_name = zero_lifted(Val(Nw), Val(primal(name)))
+    return frule!!(zero_lifted(Val(Nw), lsetfield!), value, literal_name, x)
 end
 function rrule!!(::CoDual{typeof(setfield!)}, value::CoDual, name::CoDual, x::CoDual)
     literal_name = uninit_fcodual(Val(primal(name)))
@@ -1284,14 +1526,14 @@ end
 
 # swapfield!
 
-frule!!(::Dual{typeof(throw)}, args::Dual...) = throw(map(primal, args)...)
+frule!!(::Lifted{typeof(throw)}, args::Lifted...) = throw(map(primal, args)...)
 function rrule!!(::CoDual{typeof(throw)}, args::CoDual...)
     throw(map(primal, args)...), _ -> (NoRData(), map(_ -> NoRData(), args)...)
 end
 
 # Only defined in v1.12+
 @static if isdefined(Core, :throw_methoderror)
-    frule!!(::Dual{typeof(Core.throw_methoderror)}, args::Dual...) = Core.throw_methoderror(
+    frule!!(::Lifted{typeof(Core.throw_methoderror)}, args::Lifted...) = Core.throw_methoderror(
         map(primal, args)...
     )
     function rrule!!(::CoDual{typeof(Core.throw_methoderror)}, args::CoDual...)
@@ -1302,7 +1544,7 @@ end
     end
 end
 
-function frule!!(::Dual{typeof(Core.throw_inexacterror)}, args::Dual...)
+function frule!!(::Lifted{typeof(Core.throw_inexacterror)}, args::Lifted...)
     Core.throw_inexacterror(map(primal, args)...)
 end
 function rrule!!(::CoDual{typeof(Core.throw_inexacterror)}, args::CoDual...)
@@ -1320,12 +1562,13 @@ struct TuplePullback{N} end
     return NoRData(), ntuple(_ -> NoRData(), N)...
 end
 
-function frule!!(f::Dual{typeof(tuple)}, args::Vararg{Any,N}) where {N}
+function frule!!(f::Lifted{typeof(tuple),Nw}, args::Vararg{Any,N}) where {Nw,N}
     primal_output = tuple(map(primal, args)...)
-    if tangent_type(_typeof(primal_output)) == NoTangent
-        return zero_dual(primal_output)
+    if dual_type(Val(Nw), _typeof(primal_output)) === NoDual
+        return zero_lifted(Val(Nw), primal_output)
     else
-        return Dual(primal_output, tuple(map(tangent, args)...))
+        # Not `_typeof`: it sharpens `DataType` elements to `Type{X}`, which the value is not.
+        return Lifted{typeof(primal_output),Nw}(primal_output, map(tangent, args))
     end
 end
 
@@ -1342,8 +1585,10 @@ function rrule!!(f::CoDual{typeof(tuple)}, args::Vararg{Any,N}) where {N}
     end
 end
 
-function frule!!(::Dual{typeof(typeassert)}, x::Dual, type::Dual)
-    return Dual(typeassert(primal(x), primal(type)), tangent(x))
+function frule!!(
+    ::Lifted{typeof(typeassert),Nw}, x::Lifted{P,Nw}, type::Lifted
+) where {Nw,P}
+    return Lifted{P,Nw}(typeassert(primal(x), primal(type)), tangent(x))
 end
 function rrule!!(::CoDual{typeof(typeassert)}, x::CoDual, type::CoDual)
     typeassert_pullback(dy) = NoRData(), dy, NoRData()
@@ -1419,7 +1664,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(p, dp),
             :monotonic,
@@ -1427,7 +1672,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            # Reverse-only: raw atomic pointer-element loads lack coherent forward storage.
+            (mode=ReverseMode,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(pointer(c), pointer(dc)),
             :monotonic,
@@ -1435,7 +1681,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(q, dq),
             :monotonic,
@@ -1444,7 +1690,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerref,
             CoDual(p, dp),
             :acquire,
@@ -1452,7 +1698,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(p, dp),
             1.0,
@@ -1462,7 +1708,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(p, dp),
             1.0,
@@ -1471,7 +1717,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             IntrinsicsWrappers.atomic_pointerset,
             CoDual(pointer(c), pointer(dc)),
             CoDual(pointer(c_new_val), pointer(dc_new_val)),
@@ -1528,12 +1774,12 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, IntrinsicsWrappers.floor_llvm, 4.1),
         (false, :stability, nothing, IntrinsicsWrappers.fma_float, 5.0, 4.0, 3.0),
         (false, :stability, nothing, IntrinsicsWrappers.fma_float, 5.0f0, 4.0f0, 3.0f0),
-        (true, :stability_and_allocs, nothing, IntrinsicsWrappers.fpext, Float64, 5.0f0),
+        (false, :stability_and_allocs, nothing, IntrinsicsWrappers.fpext, Float64, 5.0f0),
         (false, :stability, nothing, IntrinsicsWrappers.fpiseq, 4.1, 4.0),
         (false, :stability, nothing, IntrinsicsWrappers.fpiseq, 4.0f1, 4.0f0),
         (false, :stability, nothing, IntrinsicsWrappers.fptosi, UInt32, 4.1),
         (false, :stability, nothing, IntrinsicsWrappers.fptoui, Int32, 4.1),
-        (true, :stability, nothing, IntrinsicsWrappers.fptrunc, Float32, 5.0),
+        (false, :stability, nothing, IntrinsicsWrappers.fptrunc, Float32, 5.0),
         (true, :stability, nothing, IntrinsicsWrappers.have_fma, Float64),
         (false, :stability, nothing, IntrinsicsWrappers.le_float, 4.1, 4.0),
         (false, :stability, nothing, IntrinsicsWrappers.le_float, 4.0f1, 4.0f0),
@@ -1572,23 +1818,48 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, IntrinsicsWrappers.neg_int, 5),
         (false, :stability, nothing, IntrinsicsWrappers.not_int, 5),
         (false, :stability, nothing, IntrinsicsWrappers.or_int, 5, 5),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerref, CoDual(p, dp), 2, 1),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerref, CoDual(q, dq), 2, 1),
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerref,
+            CoDual(p, dp),
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerref,
+            CoDual(q, dq),
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
             IntrinsicsWrappers.pointerset,
             CoDual(p, dp),
             5.0,
             2,
             1,
         ),
-        (true, :stability, nothing, IntrinsicsWrappers.pointerset, CoDual(q, dq), 1, 2, 1),
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
+            IntrinsicsWrappers.pointerset,
+            CoDual(q, dq),
+            1,
+            2,
+            1,
+        ),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
             IntrinsicsWrappers.pointerset,
             CoDual(pointer(c), pointer(dc)),
             CoDual(pointer(c_new_val), pointer(dc_new_val)),
@@ -1700,6 +1971,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (true, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :a),
         (false, :none, (lb=1e-3, ub=350), getfield, StructFoo(5.0, randn(5)), :b),
+        (false, :none, nothing, getfield, Pair(1.0, (Float64, Int)), :second),
         # Integer field lookup still merits a slightly wider bound than symbol lookup.
         (true, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0), 1),
         (false, :none, (lb=1e-3, ub=500), getfield, StructFoo(5.0, randn(5)), 1),
@@ -1744,6 +2016,11 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :none, _range, setfield!, MutableFoo(5.0, randn(5)), 2, randn(5)),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, false), 1, 4),
         (false, :none, _range, setfield!, NonDifferentiableFoo(5, true), 2, false),
+        (false, :none, _range, setfield!, Ref(5.0), :x, 4.0),
+        (false, :none, _range, setfield!, Ref(5.0), 1, 4.0),
+        (false, :none, _range, getfield, Ref(5.0), :x),
+        (false, :none, _range, getfield, Ref(5.0), :x, false),
+        (false, :none, _range, getfield, Ref(1.0 + 2.0im), :x),
         # swapfield! -- NEEDS IMPLEMENTING AND TESTING
         (false, :stability_and_allocs, nothing, tuple, 5.0, 4.0),
         (false, :stability_and_allocs, nothing, tuple, randn(5), 5.0),
@@ -1757,8 +2034,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
         (false, :stability, nothing, typeassert, randn(5), Vector{Float64}),
         (false, :stability, nothing, typeof, 5.0),
         (false, :stability, nothing, typeof, randn(5)),
-        (true, :stability, nothing, unsafe_wrap, Array, CoDual(p, dp), 1),
-        (true, :stability, nothing, unsafe_wrap, Vector{Float64}, CoDual(p, dp), 1),
+        (true, :stability, (skip_chunked=true,), unsafe_wrap, Array, CoDual(p, dp), 1),
+        (
+            true,
+            :stability,
+            (skip_chunked=true,),
+            unsafe_wrap,
+            Vector{Float64},
+            CoDual(p, dp),
+            1,
+        ),
+        (true, :stability, (skip_chunked=true,), unsafe_wrap, Array, CoDual(q, dq), 3),
     ]
 
     if VERSION > v"1.12-"
@@ -1773,6 +2059,41 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:builtins})
             push!(test_cases, (false, :stability_and_allocs, nothing, f, P(2.0), P(3.1)))
         end
     end
+
+    # Ready-made slots for what `Ptr` seeding cannot express: no partials, the uninit_*
+    # placeholder lane at the primal's own address, and addressable lanes at width 2.
+    xv, wide = [1.0], zeros(4)
+    nodual = Lifted{Ptr{Float64},1}(pointer(xv), NoDual())
+    placeholder = Lifted{Ptr{Float64},1}(pointer(xv), (pointer(xv),))
+    wide_slot = Lifted{Ptr{Float64},2}(pointer(xv), (pointer(wide), pointer(wide) + 8))
+    msg = "no partials storage"
+    for (opts, f, args...) in (
+        ((throws=(; err=ArgumentError),), IntrinsicsWrappers.bitcast, Float64, 5),
+        (
+            (throws=(; err=ArgumentError, msg), chunk_size=1),
+            IntrinsicsWrappers.pointerref,
+            nodual,
+            1,
+            1,
+        ),
+        (
+            (throws=(; err=ArgumentError, msg), chunk_size=1),
+            IntrinsicsWrappers.atomic_pointerset,
+            placeholder,
+            2.0,
+            :monotonic,
+        ),
+        (
+            (throws=(; err=ArgumentError, msg="chunk width 2"), chunk_size=2),
+            unsafe_wrap,
+            Array,
+            wide_slot,
+            1,
+        ),
+    )
+        push!(test_cases, (false, :none, (; mode=ForwardMode, opts...), f, args...))
+    end
+    append!(memory, (xv, wide))
     return test_cases, memory
 end
 
@@ -1812,7 +2133,34 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
 
     write_real!(r, q) = (r[1]=real(q[1]); nothing)
 
+    # Interface-only: the result steps with the bit pattern, invalidating FD.
+    function narrow_through_cvoid(b::Vector{Float64}, x::Float64)
+        return GC.@preserve b x * Float64(unsafe_load(Ptr{UInt8}(Ptr{Cvoid}(pointer(b)))))
+    end
+    function shift_through_cvoid(b::Vector{Float64}, x::Float64)
+        return GC.@preserve b x * unsafe_load(Ptr{Float64}(Ptr{Cvoid}(pointer(b)) + 8))
+    end
+
+    @noinline pointer_tuple(v) = (Ptr{Cvoid}(pointer(v)), 3v[1])
+    @noinline pointer_readref(r) = r[]
+    function pointer_aggregate_roundtrip(v)
+        return GC.@preserve v begin
+            p, s = pointer_readref(Ref(pointer_tuple(v)))
+            unsafe_load(Ptr{eltype(v)}(p)) + s
+        end
+    end
+
     test_cases = Any[
+        (
+            false,
+            :none,
+            nothing,
+            x -> length(unsafe_wrap(Array, Ptr{Float64}(0), 0)) + 3x[1] + x[2],
+            [2.0, 5.0],
+        ),
+        (false, :none, (chunk_size=1,), pointer_aggregate_roundtrip, [1.0, 2.0]),
+        (true, :none, nothing, narrow_through_cvoid, [1.0, 2.0], 2.0),
+        (false, :none, (skip_chunked=true,), shift_through_cvoid, [1.0, 2.0], 2.0),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, 5.0, 4.0),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, (5.0, 4.0)),
         (false, :none, nothing, _apply_iterate_equivalent, Base.iterate, *, [5.0, 4.0]),
@@ -1845,7 +2193,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (function (x)
                 rx = Ref(x)
                 return pointerref(bitcast(Ptr{Float64}, pointer_from_objref(rx)), 1, 1)
@@ -1855,9 +2203,23 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             false,
             :none,
-            nothing,
+            (mode=ReverseMode,),
+            x -> unsafe_load(bitcast(Ptr{Float64}, pointer_from_objref(Ref(x)))),
+            5.0,
+        ),
+        (
+            false,
+            :none,
+            (skip_chunked=true,),
             (v, x) -> (pointerset(pointer(x), v, 2, 1); x),
             3.0,
+            randn(5),
+        ),
+        (
+            false,
+            :none,
+            (skip_chunked=true,),
+            x -> unsafe_load(Base.unsafe_convert(Ptr{Float64}, x)),
             randn(5),
         ),
         (
@@ -1867,10 +2229,11 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
             x -> (pointerset(pointer(x), UInt8(3), 2, 1); x),
             rand(UInt8, 5),
         ),
+        # Reverse-only: forward tests cannot compare `Ptr` outputs, and refuse a `Ref`'s address.
         (
             true,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (x, v) ->
                 unsafe_wrap(Array, pointerset(pointer(x), pointer(v), 1, 1), length(x)),
             CoDual(c, dc),
@@ -1879,7 +2242,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
         (
             true,
             :none,
-            nothing,
+            (mode=ReverseMode,),
             (x, v) -> unsafe_wrap(
                 Array,
                 Core.Intrinsics.atomic_pointerset(pointer(x), pointer(v), :monotonic),
@@ -1888,12 +2251,53 @@ function derived_rule_test_cases(rng_ctor, ::Val{:builtins})
             CoDual(c, dc),
             CoDual(c_new_val, dc_new_val),
         ),
-        (true, :none, nothing, f_pointerset, CoDual(3.0, 1.0)),
-        (true, :none, nothing, f_atomic_pointerset, CoDual(3.0, 1.0)),
+        (true, :none, (mode=ReverseMode,), f_pointerset, CoDual(3.0, 1.0)),
+        (true, :none, (mode=ReverseMode,), f_atomic_pointerset, CoDual(3.0, 1.0)),
         (false, :none, nothing, getindex, randn(5), [1, 1]),
         (false, :none, nothing, getindex, randn(5), [1, 2, 2]),
         (false, :none, nothing, setindex!, randn(5), [4.0, 5.0], [1, 1]),
         (false, :none, nothing, setindex!, randn(5), [4.0, 5.0, 6.0], [1, 2, 2]),
+        (
+            false,
+            :none,
+            (throws=(; err=ArgumentError, msg="unknown provenance"), mode=ForwardMode),
+            x -> (
+                b=[1, 2];
+                w=GC.@preserve b unsafe_wrap(Array, Ptr{Int}(UInt(pointer(b))), 2)[1];
+                x[1] * w + x[2]
+            ),
+            [2.0, 5.0],
+        ),
+        # Width 1: wider element-wise pointers have null lanes, so the load refuses first.
+        (
+            false,
+            :none,
+            (
+                throws=(; err=ArgumentError, msg="must span whole elements"),
+                mode=ForwardMode,
+                chunk_size=1,
+            ),
+            x -> (GC.@preserve x unsafe_load(Ptr{Float64}(pointer(x) + 8))),
+            [(1.0, 2), (3.0, 4)],
+        ),
+        # Store `b[1]`, inferred `Any`: storing a `Float64` through `Ptr{Any}` segfaults.
+        (
+            false,
+            :none,
+            (
+                throws=(;
+                    err=ArgumentError, msg="does not address partials of its element type"
+                ),
+                mode=ForwardMode,
+            ),
+            x -> (
+                v=Any[1.0];
+                b=Any[x];
+                GC.@preserve v unsafe_store!(pointer(v), b[1]);
+                v[1]::Float64
+            ),
+            3.0,
+        ),
     ]
     return test_cases, Any[]
 end

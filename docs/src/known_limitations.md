@@ -7,7 +7,7 @@ Mooncake.jl has a number of known qualitative limitations, which we document her
 While `Mooncake.jl` should now work on a very large subset of the language, there remain things that you should expect not to work. A non-exhaustive list of things to bear in mind includes:
 1. It is always necessary to produce hand-written rules for `ccall`s (and, more generally, foreigncall nodes). We have rules for many `ccall`s, but not all. If you encounter a foreigncall without a hand-written rule, you should get an informative error message which tells you what is going on and how to deal with it.
 1. Builtins which require rules. The vast majority of them have rules now, but some don't. You should get a sensible error if you encounter a primitive without a rule.
-1. Code that creates a `Task` (`Threads.@spawn`, `@async`, `Channel(f)`, `Threads.@threads :greedy`) cannot be differentiated and raises an error. `Threads.@threads` with its other schedules works in forward mode only. Distributed computing is unsupported.
+1. Code that creates a `Task` (`Threads.@spawn`, `@async`, `Channel(f)`, `Threads.@threads :greedy`) cannot be differentiated and raises an error. `Threads.@threads` with its other schedules works in forward mode only, at every chunk width. Distributed computing is unsupported.
 
 ## Numerical Workarounds and Singularities
 
@@ -164,8 +164,8 @@ mysquare (generic function with 1 method)
 
 julia> cache = Mooncake.prepare_derivative_cache(mysquare, 3.0);
 
-julia> Mooncake.value_and_derivative!!(cache, Mooncake.zero_dual(mysquare), Mooncake.Dual(3.0, 1.0))
-Mooncake.Dual{Float64, Float64}(9.0, 0.0)
+julia> Mooncake.value_and_derivative!!(cache, (mysquare, Mooncake.NoTangent()), (3.0, 1.0))
+(9.0, 0.0)
 ```
 As you can see, the tangent is `0.0` rather than `6.0`.
 

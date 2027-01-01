@@ -2,21 +2,45 @@
 # because we drop the gradient, because the tangent type of integers is NoTangent.
 # https://github.com/JuliaLang/julia/blob/9f9e989f241fad1ae03c3920c20a93d8017a5b8f/base/pointer.jl#L282
 @is_primitive MinimalCtx Tuple{typeof(Base.:(+)),Ptr,Integer}
-function frule!!(::Dual{typeof(Base.:(+))}, x::Dual{<:Ptr}, y::Dual{<:Integer})
-    # A null tangent must stay null: an offset one passes every check and segfaults.
-    dx = tangent(x)
-    return Dual(primal(x) + primal(y), dx == C_NULL ? dx : dx + primal(y))
+@is_primitive MinimalCtx Tuple{typeof(Base.:(-)),Ptr,Integer}
+@inline function frule!!(
+    f::Lifted{<:Union{typeof(+),typeof(-)},Nw},
+    x::Lifted{P,Nw,PointerDual{Nw}},
+    y::Lifted{<:Integer},
+) where {Nw,P<:Ptr}
+    op, n = primal(f), primal(y)
+    v = tangent(x)
+    T = eltype(P)
+    # An odd source marks partials laid out like the primal, so a byte offset carries over.
+    offset =
+        if iszero(n) ||
+            all(==(C_NULL), v.lanes) ||
+            isodd(v.source) ||
+            v.source === _pointer_source(NoDual) ||
+            v.source === _pointer_source(NoTangent)
+            n
+        elseif v.source === _pointer_source(dual_type(Val(Nw), T))
+            stride = Base.elsize(Vector{T})
+            !Base.isbitsunion(T) && stride > 0 && iszero(rem(n, stride)) || throw(
+                ArgumentError("Forward-mode pointer offsets must span whole elements.")
+            )
+            div(n, stride) * Base.elsize(Vector{dual_type(Val(Nw), T)})
+        else
+            # Re-typed and object storage have no known dual stride.
+            throw(
+                ArgumentError(
+                    "Forward-mode pointer offsets through re-typed or object storage " *
+                    "cannot locate the partials. Use reverse mode.",
+                ),
+            )
+        end
+    lanes = map(d -> d == C_NULL ? d : op(d, offset), v.lanes)
+    return Lifted{P,Nw}(op(primal(x), n), PointerDual(lanes, v))
 end
 function rrule!!(f::CoDual{typeof(Base.:(+))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
     dx = tangent(x)
     return CoDual(primal(x) + primal(y), dx == C_NULL ? dx : dx + primal(y)),
     NoPullback(f, x, y)
-end
-
-@is_primitive MinimalCtx Tuple{typeof(Base.:(-)),Ptr,Integer}
-function frule!!(::Dual{typeof(Base.:(-))}, x::Dual{<:Ptr}, y::Dual{<:Integer})
-    dx = tangent(x)
-    return Dual(primal(x) - primal(y), dx == C_NULL ? dx : dx - primal(y))
 end
 function rrule!!(f::CoDual{typeof(Base.:(-))}, x::CoDual{<:Ptr}, y::CoDual{<:Integer})
     dx = tangent(x)
@@ -32,8 +56,18 @@ end
 @zero_derivative MinimalCtx Tuple{Type{Float16},Any,RoundingMode}
 @zero_derivative MinimalCtx Tuple{typeof(==),Type,Type}
 
-# Optional rule to avoid unnecessary allocations on Julia 1.10
-@zero_derivative DefaultCtx Tuple{typeof(count),Any,Any}
+# Primitive only if `f` cannot write to anything with a derivative, captured or iterated.
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{T}
+) where {T<:Tuple{typeof(count),Any,Any}}
+    T isa DataType || return false
+    _, F, X = T.parameters
+    E = X <: Union{StridedArray,BitArray} ? eltype(X) : X
+    R = Union{Regex,Base.RegexMatchIterator}
+    return all(P -> P <: R || fdata_type(tangent_type(P)) === NoFData, (F, E))
+end
+frule!!(c::Lifted{typeof(count)}, f::Lifted, x::Lifted) = zero_derivative(c, f, x)
+rrule!!(c::CoDual{typeof(count)}, f::CoDual, x::CoDual) = zero_adjoint(c, f, x)
 
 # Logging: String-related primitive rules
 using Base: getindex, getproperty
@@ -145,8 +179,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiab
     test_cases = vcat(
         Any[
             # Rules to avoid pointer type conversions.
-            (true, :stability_and_allocs, nothing, +, _ptrs, 2),
-            (true, :stability_and_allocs, nothing, -, _ptrs, 2),
+            (true, :stability_and_allocs, (skip_chunked=true,), +, _ptrs, 2),
+            (true, :stability_and_allocs, (skip_chunked=true,), -, _ptrs, 2),
             # Rules for handling Atomic read operations.
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int64}(rand(1:100))),
             (false, :stability_and_allocs, nothing, getindex, Atomic{Int32}(rand(1:100))),
@@ -164,6 +198,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiab
                 ]
             end,
         ),
+        (false, :stability_and_allocs, nothing, count, isfinite, view([1.0, -2.0], 1:2)),
 
         # Rules to make string-related functionality work properly.
         (false, :stability, nothing, string, 'H'),
@@ -265,8 +300,37 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
         @show x
     end
 
+    function count_prints(x)
+        n = 0.0
+        s = sprint(io -> foreach(e -> (n += 1.0; print(io, e)), 1:3))
+        return x * n * length(s)
+    end
+
+    function read_printed(io, s, x)
+        seekstart(io)
+        print(io, s)
+        return x * io.data[100]
+    end
+
     test_cases = vcat(
         Any[
+            # `count` callbacks that write to a captured or an iterated `Ref`.
+            (
+                false,
+                :none,
+                nothing,
+                x -> (r=Ref(x); count(_ -> (r[] *= 2; true), 1:2); r[]),
+                5.0,
+            ),
+            (
+                false,
+                :none,
+                nothing,
+                x -> (r=Ref(x); count(e -> (e[] *= 2; true), [r]); r[]),
+                5.0,
+            ),
+            (false, :none, (mode=ForwardMode,), x -> x * count(r"a", "banana"), 5.0),
+
             # Package loading internals: Module can't be deepcopied, so test via closures
             # that capture the module and take a differentiable Float64 arg instead.
             (false, :none, nothing, (x) -> (Base.PkgId(Base); x), 1.0),
@@ -291,6 +355,10 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
             (false, :none, nothing, testloggingmacro7, rand(1:100)),
             (false, :none, nothing, testloggingmacro8, rand(1:100)),
             (false, :none, nothing, testloggingmacro9, rand(1:100)),
+
+            # Reads after a zero-derivative call must see the state it changed.
+            (false, :none, nothing, count_prints, 2.0),
+            (true, :none, (mode=ForwardMode,), read_printed, IOBuffer(), "a"^100, 2.0),
         ],
     )
     return test_cases, Any[]

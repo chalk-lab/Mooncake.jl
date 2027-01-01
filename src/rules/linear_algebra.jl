@@ -96,10 +96,16 @@ function _square_factor(A)
 end
 
 @is_primitive MinimalCtx Tuple{typeof(inv),DenseMat{P}} where {P<:BlasRealFloat}
-function frule!!(::Dual{typeof(inv)}, A_dA::Dual{<:DenseMat{P}}) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+function frule!!(
+    ::Lifted{typeof(inv)}, A_dA::Lifted{<:DenseMat{P},N}
+) where {P<:BlasRealFloat,N}
+    A, sA = primal(A_dA), lane_buffer(A_dA)
     Y = inv(A)
-    return Dual(Y, mul!(similar(Y), Y, dA * Y, -one(P), zero(P)))
+    dYs = ntuple(Val(N)) do k
+        dA = _dense(lane_gather!(sA, A_dA, k))
+        mul!(similar(Y), Y, dA * Y, -one(P), zero(P))
+    end
+    return lift_lanes(Y, dYs)
 end
 function rrule!!(
     ::CoDual{typeof(inv)}, A_dA::CoDual{<:DenseMat{P}}
@@ -138,15 +144,19 @@ end
     Tuple{typeof(_det_and_grad),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 )
 function frule!!(
-    ::Dual{typeof(_det_and_grad)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(_det_and_grad)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     d, G = _det_and_grad(A)
-    dd = dot(G, dA)
+    dds = map(dA -> dot(G, dA), dAs)
     F = lu(Matrix{P}(A); check=false)
-    issuccess(F) || return Dual((d, G), (dd, _cofactor_derivative(A, dA)))
+    issuccess(F) || return lift_lanes(
+        (d, G), map((dd, dA) -> (dd, _cofactor_derivative(A, dA)), dds, dAs)
+    )
     W = ldiv!(F', Matrix{P}(I, size(A)))
-    return Dual((d, G), (dd, dd .* W .- d .* (W * dA' * W)))
+    return lift_lanes(
+        (d, G), map((dd, dA) -> (dd, dd .* W .- d .* (W * dA' * W)), dds, dAs)
+    )
 end
 
 # The derivative of `G`, the transposed adjugate, along `dA`. Its entries are the cofactors
@@ -166,11 +176,11 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(det),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 function frule!!(
-    ::Dual{typeof(det)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(det)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     d, G = _det_and_grad(A)
-    return Dual(d, dot(G, dA))
+    return lift_lanes(d, map(dA -> dot(G, dA), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(det)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -203,21 +213,21 @@ end
     Tuple{typeof(_logabsdet_and_grad),DenseMatOrAdj{P}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(_logabsdet_and_grad)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(_logabsdet_and_grad)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
-    return Dual((ld, s, G), (dot(G, dA), zero(P), -G * dA' * G))
+    return lift_lanes((ld, s, G), map(dA -> (dot(G, dA), zero(s), -G * dA' * G), dAs))
 end
 
 @is_primitive MinimalCtx Tuple{typeof(logabsdet),DenseMatOrAdj{P}} where {P<:BlasRealFloat}
 function frule!!(
-    ::Dual{typeof(logabsdet)}, A_dA::Dual{<:DenseMatOrAdj{P}}
+    ::Lifted{typeof(logabsdet)}, A_dA::Lifted{<:DenseMatOrAdj{P}}
 ) where {P<:BlasRealFloat}
-    A, dA = arrayify(A_dA)
+    A, dAs = arrayify(A_dA)
     ld, s, G = _logabsdet_and_grad(A)
-    _check_logabsdet(s, dA)
-    return Dual((ld, s), (dot(G, dA), zero(P)))
+    foreach(dA -> _check_logabsdet(s, dA), dAs)
+    return lift_lanes((ld, s), map(dA -> (dot(G, dA), zero(s)), dAs))
 end
 function rrule!!(
     ::CoDual{typeof(logabsdet)}, A_dA::CoDual{<:DenseMatOrAdj{P}}
@@ -281,28 +291,36 @@ _q_mul!(trans, F, x) = LAPACK.ormqr!('L', trans, getfield(F, :factors), getfield
     Tuple{typeof(\),DenseMatOrAdj{P},DenseVecOrMatArg{P}} where {P<:BlasRealFloat},
 )
 function frule!!(
-    ::Dual{typeof(\)}, A_dA::Dual{<:DenseMatOrAdj{P}}, B_dB::Dual{<:DenseVecOrMatArg{P}}
-) where {P<:BlasRealFloat}
-    A, dA = map(_dense, arrayify(A_dA))
-    B, dB = matrixify(B_dB)
-    m, n = size(A)
-    size(B, 1) == m ||
+    ::Lifted{typeof(\)},
+    A_dA::Lifted{<:DenseMatOrAdj{P},N},
+    B_dB::Lifted{<:DenseVecOrMatArg{P},N},
+) where {P<:BlasRealFloat,N}
+    A = _dense(primal(A_dA))
+    B = first(matrixify(primal(B_dB), primal(B_dB)))
+    size(B, 1) == size(A, 1) ||
         throw(DimensionMismatch("`A` and `B` must have the same number of rows."))
-    if m == n
-        F = lu!(Matrix{P}(A))
-        X = F \ B
-        dX = F \ (dB - dA * X)
-    elseif m > n
-        F = _tall_qr(A)
-        X = F \ B
-        dX = _pinv_ldiv(F, dB - dA * X) + _gram_ldiv(F, dA' * (B - A * X))
-    else
-        F = _tall_qr(A')
-        X = _pinv_adj_ldiv(F, B)
-        W = dA' * _gram_ldiv(F, B)
-        dX = W + _pinv_adj_ldiv(F, dB - dA * X - A * W)
+    m, n = size(A)
+    m == n && return _ldiv_lift(lu!(Matrix{P}(A)), A, B, A_dA, B_dB)
+    return _ldiv_lift(_tall_qr(m > n ? A : A'), A, B, A_dA, B_dB)
+end
+
+# The value of `A \ B` and its derivative along each lane, behind a function barrier so the
+# factorization's type stays concrete in the lane closure on 1.10.
+function _ldiv_lift(F, A, B, A_dA::Lifted{<:Any,N}, B_dB) where {N}
+    X = size(A, 1) < size(A, 2) ? _pinv_adj_ldiv(F, B) : F \ B
+    Bp, sA, sB = primal(B_dB), lane_buffer(A_dA), lane_buffer(B_dB)
+    dXs = ntuple(Val(N)) do k
+        dA = _dense(lane_gather!(sA, A_dA, k))
+        _like(Bp, _ldiv_jvp(F, A, B, X, dA, last(matrixify(Bp, lane_gather!(sB, B_dB, k)))))
     end
-    return Dual(_like(primal(B_dB), X), _like(primal(B_dB), dX))
+    return lift_lanes(_like(Bp, X), dXs)
+end
+function _ldiv_jvp(F, A, B, X, dA, dB)
+    m, n = size(A)
+    m == n && return F \ (dB - dA * X)
+    m > n && return _pinv_ldiv(F, dB - dA * X) + _gram_ldiv(F, dA' * (B - A * X))
+    W = dA' * _gram_ldiv(F, B)
+    return W + _pinv_adj_ldiv(F, dB - dA * X - A * W)
 end
 
 # Undo `matrixify(B_dB)`, which avoids type-unstable matrix-vector products on Julia 1.10.
@@ -315,12 +333,10 @@ function rrule!!(
 ) where {P<:BlasRealFloat}
     A, dA = arrayify(A_dA)
     A = _dense(A)
-    B, dB = matrixify(B_dB)
     m, n = size(A)
-    size(B, 1) == m ||
+    size(primal(B_dB), 1) == m ||
         throw(DimensionMismatch("`A` and `B` must have the same number of rows."))
-    X, dX, pb = m == n ? _ldiv_square(A, dA, B, dB) : _ldiv_nonsquare(A, dA, B, dB)
-    return CoDual(_like(primal(B_dB), X), _like(primal(B_dB), dX)), pb
+    return m == n ? _ldiv_square(A, dA, B_dB) : _ldiv_nonsquare(A, dA, B_dB)
 end
 
 # `C .+= α .* (U * V)`. For an `Adjoint` or `Transpose` `C` (real here), this writes
@@ -337,25 +353,30 @@ _dense(x::Transpose) = transpose(_dense(parent(x)))
 _dense(x) = x
 
 # Separate functions, so that each pullback captures concretely typed values: an LU for
-# square `A`, a pivoted QR of the tall one of `A` and `A'` otherwise.
-function _ldiv_square(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
+# square `A`, a pivoted QR of the tall one of `A` and `A'` otherwise. `X` and `dX` view the
+# returned vectors, so the pullback still reads them after a resize has moved their storage.
+function _ldiv_square(A, dA, B_dB::CoDual{<:AbstractVecOrMat{P}}) where {P}
+    B, dB = matrixify(B_dB)
     F = lu!(Matrix{P}(A))
-    X = F \ B
-    dX = zero(X)
+    x = _like(primal(B_dB), F \ B)
+    dx = zero(x)
+    X, dX = matrixify(x, dx)
     function ldiv_square_pb!!(::NoRData)
         B̄ = F' \ dX
         _addmul!(dA, B̄, X', -one(P))
         dB .+= B̄
         return NoRData(), NoRData(), NoRData()
     end
-    return X, dX, ldiv_square_pb!!
+    return CoDual(x, dx), ldiv_square_pb!!
 end
-function _ldiv_nonsquare(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
+function _ldiv_nonsquare(A, dA, B_dB::CoDual{<:AbstractVecOrMat{P}}) where {P}
+    B, dB = matrixify(B_dB)
     m, n = size(A)
     F = _tall_qr(m > n ? A : A')
     Y = m < n ? _gram_ldiv(F, B) : Matrix{P}(undef, 0, 0)
-    X = m > n ? F \ B : _pinv_adj_ldiv(F, B)
-    dX = zero(X)
+    x = _like(primal(B_dB), m > n ? F \ B : _pinv_adj_ldiv(F, B))
+    dx = zero(x)
+    X, dX = matrixify(x, dx)
     function ldiv_nonsquare_pb!!(::NoRData)
         if m > n
             Z = _gram_ldiv(F, dX)
@@ -370,7 +391,55 @@ function _ldiv_nonsquare(A, dA, B, dB::AbstractVecOrMat{P}) where {P}
         dB .+= B̄
         return NoRData(), NoRData(), NoRData()
     end
-    return X, dX, ldiv_nonsquare_pb!!
+    return CoDual(x, dx), ldiv_nonsquare_pb!!
+end
+
+# These drop the derivative with respect to `p` where `2p` is an integer. Forward mode
+# restores it, but throws where `log(A)` is infinite or cannot be represented.
+for f in (:integerpow, :schurpow)
+    @eval @mooncake_overlay function LinearAlgebra.$f(
+        A::AbstractMatrix{T}, p::IEEEFloat
+    ) where {T}
+        r = invoke(LinearAlgebra.$f, Tuple{AbstractMatrix{T},Any}, A, p)
+        return isinteger(2p) ? _restore_power_exponent(r, A, p) : r
+    end
+end
+
+_restore_power_exponent(r::AbstractMatrix, A::AbstractMatrix, p::IEEEFloat) = r
+@is_primitive MinimalCtx Tuple{
+    typeof(_restore_power_exponent),AbstractMatrix,AbstractMatrix,IEEEFloat
+}
+function frule!!(
+    ::Lifted{typeof(_restore_power_exponent)},
+    r::Lifted{<:AbstractMatrix,N},
+    A::Lifted{<:AbstractMatrix},
+    p::Lifted{<:IEEEFloat},
+) where {N}
+    all(k -> iszero(tangent(p, k)), 1:N) && return r
+    R, X = primal(r), primal(A)
+    L = log(X)
+    (!Base.mightalias(R, X) && all(isfinite, L) && (eltype(R) <: Complex || isreal(L))) ||
+        throw(ArgumentError("Cannot represent this matrix exponent direction."))
+    G = R * L
+    for k in 1:N
+        dp = tangent(p, k)
+        iszero(dp) && continue
+        dR = tangent_view(r, k)
+        dR = dR isa Union{Symmetric,Hermitian} ? parent(dR) : dR
+        dR .+= dp .* G
+    end
+    return r
+end
+function rrule!!(
+    ::CoDual{typeof(_restore_power_exponent)},
+    r::CoDual{<:AbstractMatrix},
+    A::CoDual{<:AbstractMatrix},
+    p::CoDual{<:IEEEFloat},
+)
+    # Computing the cotangent of `p` would cost `log(A)` even if `p` is constant. The `NaN`
+    # also reaches the inputs that `p` is computed from.
+    zA, q = zero_rdata(primal(A)), primal(p)
+    return r, dr -> (NoRData(), dr, zA, q * oftype(q, NaN))
 end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:linear_algebra})
@@ -529,6 +598,12 @@ function derived_rule_test_cases(rng_ctor, ::Val{:linear_algebra})
     # At α == 0 stdlib never stores the non-diagonal product.
     f = b -> sum(mul!(Diagonal([6.0, 7]), [2.0 1; 1 3], [4.0 1; 1 5], 0.0, b))
     push!(test_cases, (false, :none, nothing, f, 1.0))
+    # An integer and, for a triangular matrix, a half-integer exponent.
+    f = p -> sum([2.0 1; 1 3]^p) + real(sum([2.0 1; 0 3]^(p + 0.5)))
+    check =
+        (_, f, p) -> isnan(value_and_gradient!!(prepare_gradient_cache(f, p), f, p)[2][2])
+    push!(test_cases, (false, :none, (mode=ForwardMode,), f, 2.0))
+    push!(test_cases, (true, :none, (mode=ReverseMode, correctness_check=check), f, 2.0))
     memory = Any[]
     return test_cases, memory
 end

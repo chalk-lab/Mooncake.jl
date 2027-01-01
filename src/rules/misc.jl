@@ -32,7 +32,6 @@
 @zero_derivative MinimalCtx Tuple{typeof(verify_args),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_dual_inputs),Tuple}
 @zero_derivative MinimalCtx Tuple{typeof(verify_dual_output),Any,Any}
-@zero_derivative MinimalCtx Tuple{typeof(verify_dual_value),Dual}
 @zero_derivative MinimalCtx Tuple{typeof(verify_rvs_input),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_rvs_output),Any,Any}
 @zero_derivative MinimalCtx Tuple{typeof(verify_fwds_inputs),Any,Tuple}
@@ -100,8 +99,8 @@ stop_gradient(x) = x
 
 @is_primitive MinimalCtx Tuple{typeof(stop_gradient),Any}
 
-function frule!!(::Dual{typeof(stop_gradient)}, x::Dual)
-    return zero_dual(primal(x))
+function frule!!(::Lifted{typeof(stop_gradient),Nw}, x::Lifted) where {Nw}
+    return zero_lifted(Val(Nw), primal(x))
 end
 
 function rrule!!(::CoDual{typeof(stop_gradient)}, x::CoDual)
@@ -116,8 +115,8 @@ end
 # `rethrow` has no foreigncall rule; preserve the original exception in forward try/catch.
 @is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow)}
 @is_primitive MinimalCtx ForwardMode Tuple{typeof(rethrow),Any}
-frule!!(::Dual{typeof(rethrow)}) = rethrow()
-frule!!(::Dual{typeof(rethrow)}, e::Dual) = rethrow(primal(e))
+frule!!(::Lifted{typeof(rethrow)}) = rethrow()
+frule!!(::Lifted{typeof(rethrow)}, e::Lifted) = rethrow(primal(e))
 
 """
     lgetfield(x, f::Val)
@@ -138,27 +137,135 @@ This approach is identical to the one taken by `Zygote.jl` to circumvent the sam
 lgetfield(x, ::Val{f}) where {f} = getfield(x, f)
 
 @is_primitive MinimalCtx Tuple{typeof(lgetfield),Any,Val}
-@inline function frule!!(
-    ::Dual{typeof(lgetfield)}, x::Dual{P,T}, ::Dual{Val{f}}
-) where {P,T<:StandardTangentType,f}
-    primal_field = getfield(primal(x), f)
-    if tangent_type(P) === NoTangent
-        return uninit_dual(primal_field)
-    else
-        Dual(primal_field, _get_tangent_field(tangent(x), f))
+for order in ((), (:order,))
+    order_arg = [:(::Lifted{Val{$o}}) for o in order]
+    @eval begin
+        @inline function frule!!(
+            ::Lifted{typeof(lgetfield),Nw}, x::Lifted, ::Lifted{Val{f}}, $(order_arg...)
+        ) where {Nw,f,$(order...)}
+            primal_field = getfield(primal(x), f, $(order...))
+            # A NoDual parent can have a differentiable field (e.g. DataType.parameters).
+            # Its zero partials are minted per read, so a write through the field is lost.
+            tangent(x) isa NoDual && return zero_lifted(Val(Nw), primal_field)
+            _check_field_storage(primal(x), tangent(x))
+            V_i = _get_lifted_field(tangent(x), f)
+            return _read_lifted(Val(Nw), primal_field, V_i)
+        end
+        # NDualRef stores partials separately, so field reads must rebuild the scalar V.
+        @inline function frule!!(
+            ::Lifted{typeof(lgetfield),Nw},
+            x::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+            ::Lifted{<:Union{Val{:x},Val{1}}},
+            $(order_arg...),
+        ) where {Nw,P<:FloatOrComplex,$(order...)}
+            v = getfield(primal(x), :x, $(order...))
+            return Lifted{P,Nw}(v, _scalar_ndual(v, tangent(x).partials[]))
+        end
     end
 end
 
-_get_tangent_field(f::Union{NamedTuple,Tuple}, name) = getfield(f, name)
-_get_tangent_field(f::Union{NamedTuple,Tuple}, name, inbounds) = getfield(f, name, inbounds)
-_get_tangent_field(f::Union{Tangent,MutableTangent}, name) = val(getfield(f.fields, name))
-function _get_tangent_field(f::Union{Tangent,MutableTangent}, name, inbounds)
-    return val(getfield(f.fields, name, inbounds))
+@inline _get_lifted_field(V::Union{NamedTuple,Tuple,Complex}, name) = getfield(V, name)
+@inline _check_field_storage(p, V) = nothing
+@inline _check_field_storage(::Array, V::Nfwd.NDualArray) = Nfwd._check_block(V)
+@inline _check_field_storage(p::Array, V::Array) = Nfwd._check_storage(
+    length(V), 1, length(p)
+)
+@inline _get_lifted_field(V::Union{ImmutableDual,MutableDual}, name) = val(
+    getfield(getfield(V, :fields), name)
+)
+@static if VERSION >= v"1.11-rc4"
+    @inline function _get_lifted_field(
+        V::Nfwd.NDualArray{T,N,D,A}, name::Union{Symbol,Int}
+    ) where {T<:FloatOrComplex,N,D,A<:Array{T,D}}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        if name === :ref
+            # Growth may move into the prefix; retain the logical end as the read boundary.
+            ref = getfield(getfield(getfield(V, :partials_block), :parent), :ref)
+            prefix = (Core.memoryrefoffset(ref) - 1) ÷ N
+            return Nfwd.NDualMemoryRef{T,N,Memory{T}}(
+                getfield(V.primal, :ref),
+                Core.memoryrefnew(ref.mem),
+                prefix + length(V.primal),
+                prefix + 1,
+            )
+        end
+        return NoDual()
+    end
+    @inline function _get_lifted_field(
+        V::NDualArray{T,N,1,Memory{T}}, name::Union{Symbol,Int}
+    ) where {T,N}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        name === :ptr || return NoDual()
+        ref = NDualMemoryRef{T,N,Memory{T}}(
+            Core.memoryrefnew(V.primal), getfield(V, :partials_block), 1
+        )
+        return _get_lifted_field(ref, :ptr_or_offset)
+    end
+    # Project the whole Memory over the ref's backing, so writes through either alias.
+    @inline function _get_lifted_field(
+        V::Nfwd.NDualMemoryRef{T,N,M}, name::Union{Symbol,Int}
+    ) where {T,N,M}
+        name = name isa Int ? fieldname(typeof(V.primal), name) : name
+        if name === :mem
+            p = getfield(V, :primal)
+            primal_mem = getfield(p, :mem)
+            len = length(primal_mem)
+            bref = getfield(V, :partials_ref)
+            backing = getfield(bref, :mem)
+            start =
+                Core.memoryrefoffset(bref) +
+                (getfield(V, :col) - Core.memoryrefoffset(p)) * N
+            if start < 1 || start + N * len - 1 > length(backing)
+                msg = "the partials of a lifted `MemoryRef{$T}` do not cover its `Memory`"
+                throw(ArgumentError(msg))
+            end
+            # Branch on the ref, not the header: LLVM keeps allocations that reach a phi.
+            # An empty window takes the block's own ref, which `_new_` never dereferences.
+            ref = if len == 0
+                bref
+            else
+                Core.memoryrefnew(Core.memoryrefnew(backing), start, true)
+            end
+            flat = _new_(Vector{T}, ref, (N * len,))
+            return Nfwd.NDualArray{T,N,1,M}(primal_mem, PartialsBlock{T,2}(flat, (N, len)))
+        elseif name === :ptr_or_offset
+            # Element-major lane partials have stride N, which a raw pointer cannot retain.
+            N == 1 || return ntuple(_ -> Ptr{T}(C_NULL), Val(N))
+            lane_ref = Nfwd._column_ref(V)
+            # `Ptr{T}` tags the lanes with `T`, so access through a re-typed pointer refuses.
+            return (Base.bitcast(Ptr{T}, getfield(lane_ref, :ptr_or_offset)),)
+        end
+        return NoDual()
+    end
+    @inline function _get_lifted_field(V::Array, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        return name === :ref ? getfield(V, :ref) : NoDual()
+    end
+    # The pointer is typed for the dual element so `unsafe_copyto!` uses its stride.
+    @inline function _get_lifted_field(V::MemoryRef, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        name === :mem && return getfield(V, :mem)
+        if name === :ptr_or_offset
+            E = eltype(getfield(V, :mem))
+            E === NoDual && return Ptr{NoTangent}(C_NULL)
+            return Base.bitcast(Ptr{E}, getfield(V, :ptr_or_offset))
+        end
+        return NoDual()
+    end
+    @inline function _get_lifted_field(V::Memory, name::Union{Symbol,Int})
+        name = name isa Int ? fieldname(typeof(V), name) : name
+        name === :ptr || return NoDual()
+        return _get_lifted_field(Core.memoryrefnew(V), :ptr_or_offset)
+    end
 end
-# When the struct tangent is NoTangent (e.g. a non-differentiable type captured inside
-# another struct), field access also contributes no derivative.
-_get_tangent_field(::NoTangent, _) = NoTangent()
-_get_tangent_field(::NoTangent, _, _) = NoTangent()
+# Above width 1 each element dual holds all N lanes, so only `PointerDual{N}`, which rules
+# read as one record, shares one pointer; other element types get null lanes.
+@inline function _read_lifted(::Val{N}, p::P, v::Ptr{E}) where {N,P<:Ptr,E}
+    dy = N == 1 || E === PointerDual{N} ? v : Ptr{E}(C_NULL)
+    return Lifted{P,N}(p, ntuple(_ -> dy, Val(N)))
+end
+# Fields of other `NDualArray` primals, such as a `CuArray`, read with no derivative.
+@inline _get_lifted_field(::Mooncake.Nfwd.NDualArray, _) = NoDual()
 
 @inline function rrule!!(
     ::CoDual{typeof(lgetfield)}, x::CoDual{P,F}, ::CoDual{Val{f}}
@@ -198,23 +305,7 @@ end
 # lgetfield with order argument
 #
 
-# This is largely copy + pasted from the above. Attempts were made to refactor to avoid
-# code duplication, but it wound up not being any cleaner than this copy + pasted version.
-
 @is_primitive MinimalCtx Tuple{typeof(lgetfield),Any,Val,Val}
-@inline function frule!!(
-    ::Dual{typeof(lgetfield)},
-    x::Dual{P,<:StandardTangentType},
-    ::Dual{Val{f}},
-    ::Dual{Val{order}},
-) where {P,f,order}
-    primal_field = getfield(primal(x), f, order)
-    if tangent_type(P) === NoTangent
-        return uninit_dual(primal_field)
-    else
-        return Dual(primal_field, _get_tangent_field(tangent(x), f))
-    end
-end
 @inline function rrule!!(
     ::CoDual{typeof(lgetfield)}, x::CoDual{P,F}, ::CoDual{Val{f}}, ::CoDual{Val{order}}
 ) where {P,F<:StandardFDataType,f,order}
@@ -237,9 +328,22 @@ end
 
 @is_primitive MinimalCtx Tuple{typeof(lsetfield!),Any,Any,Any}
 @inline function frule!!(
-    ::Dual{typeof(lsetfield!)}, value::Dual{P,T}, name::Dual, x::Dual
-) where {P,T<:StandardTangentType}
+    ::Lifted{typeof(lsetfield!)},
+    value::Lifted{P,N,<:Union{MutableDual,NoDual}},
+    name::Lifted,
+    x::Lifted,
+) where {P,N}
     return lsetfield_frule(value, name, x)
+end
+@inline function frule!!(
+    ::Lifted{typeof(lsetfield!),Nw},
+    value::Lifted{<:Base.RefValue{P},Nw,<:NDualRef},
+    ::Lifted{<:Union{Val{:x},Val{1}}},
+    x::Lifted{P,Nw},
+) where {Nw,P<:FloatOrComplex}
+    setfield!(primal(value), :x, primal(x))
+    tangent(value).partials[] = ntuple(k -> _nfwd_dual_partial(tangent(x), k), Val(Nw))
+    return x
 end
 @inline function rrule!!(
     ::CoDual{typeof(lsetfield!)}, value::CoDual{P,F}, name::CoDual, x::CoDual
@@ -247,9 +351,27 @@ end
     return lsetfield_rrule(value, name, x)
 end
 
-function lsetfield_frule(value::Dual{P,T}, ::Dual{Val{name}}, x::Dual) where {P,T,name}
+# Storing one field rewrites the tangents of all fields. Threads that store different fields
+# of one struct must therefore hold a lock, or one thread's derivative is lost.
+function lsetfield_frule(
+    value::Lifted{P,N,V}, ::Lifted{Val{name}}, x::Lifted
+) where {P,N,V,name}
     setfield!(primal(value), name, primal(x))
-    T !== NoTangent && set_tangent_field!(tangent(value), name, tangent(x))
+    if V <: MutableDual
+        tv = tangent(value)
+        nm = name isa Int ? fieldname(P, name) : name
+        NT = fieldtype(V, :fields)
+        F = fieldtype(NT, nm)
+        v_i = F <: PossiblyUninitTangent ? F(tangent(x)) : tangent(x)
+        # Fence before reading `fields`: a delay between that read and the store below makes
+        # losing another thread's store to another field likelier. Numbers need no fence.
+        isbitstype(F) || _fence_inline_store(NT)
+        # `merge` narrows abstract fields; convert back to the stored NamedTuple type.
+        fields = convert(NT, merge(getfield(tv, :fields), NamedTuple{(nm,)}((v_i,))))
+        # That conversion can box a value for an abstract field, after the first fence.
+        isconcretetype(F) || _fence_inline_store(NT)
+        setfield!(tv, :fields, fields)
+    end
     return x
 end
 
@@ -266,14 +388,14 @@ function lsetfield_rrule(
     dvalue = tangent(value)
     pb!! = if F == NoFData
         function __setfield!_pullback(dy)
-            old_x !== nothing && lsetfield!(primal(value), Val(name), old_x)
+            save && lsetfield!(primal(value), Val(name), old_x)
             return NoRData(), NoRData(), NoRData(), dy
         end
     else
         function setfield!_pullback(dy)
             new_dx = increment!!(dy, rdata(get_tangent_field(dvalue, name)))
-            old_x !== nothing && lsetfield!(primal(value), Val(name), old_x)
-            old_x !== nothing && set_tangent_field!(dvalue, name, old_dx)
+            save && lsetfield!(primal(value), Val(name), old_x)
+            save && set_tangent_field!(dvalue, name, old_dx)
             return NoRData(), NoRData(), NoRData(), new_dx
         end
     end
@@ -288,8 +410,11 @@ end
 
 @static if VERSION < v"1.11"
     @is_primitive MinimalCtx Tuple{typeof(copy),Dict}
-    function frule!!(::Dual{typeof(copy)}, a::Dual{<:Dict})
-        return Dual(copy(primal(a)), _copy_dict_tangent(tangent(a)))
+    function frule!!(::Lifted{typeof(copy)}, a::Lifted{<:Dict,N,<:MutableDual}) where {N}
+        new_primal = copy(primal(a))
+        return Lifted{typeof(new_primal),N}(
+            new_primal, _copy_dict_tangent(new_primal, tangent(a))
+        )
     end
     function rrule!!(::CoDual{typeof(copy)}, a::CoDual{<:Dict})
         dx = tangent(a)
@@ -308,11 +433,20 @@ end
 end
 
 @zero_derivative MinimalCtx Tuple{typeof(sortperm),Vector{<:IEEEFloat}}
-@is_primitive MinimalCtx Tuple{typeof(sort),Vector{<:IEEEFloat}}
+@is_primitive MinimalCtx ReverseMode Tuple{typeof(sort),Vector{<:IEEEFloat}}
+# A union eltype has structural storage, so `sort` is derived for it in forward mode.
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(sort),Union{Vector{Float16},Vector{Float32},Vector{Float64}}
+}
 
-function frule!!(::Dual{typeof(sort)}, x::Dual{<:Vector{<:IEEEFloat}})
+function frule!!(::Lifted{typeof(sort),N}, x::Lifted{Vector{T},N,<:NDualArray}) where {N,T}
     p = sortperm(primal(x))
-    return Dual(primal(x)[p], tangent(x)[p])
+    y = primal(x)[p]
+    dy = NDualArray{T,N,1,Vector{T}}(y)
+    copyto!(
+        getfield(dy, :partials_block), view(getfield(tangent(x), :partials_block), :, p)
+    )
+    return Lifted{Vector{T},N}(y, dy)
 end
 
 function rrule!!(::CoDual{typeof(sort)}, x::CoDual{<:Vector{<:IEEEFloat}})
@@ -348,7 +482,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
         (
             true,
             :stability,
-            nothing,
+            (skip_chunked=true,),
             +,
             CoDual(
                 bitcast(Ptr{Float64}, pointer_from_objref(_x)),
@@ -421,6 +555,15 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
             Val(:y),
             true,
         ),
+        (
+            false,
+            :none,
+            nothing,
+            lsetfield!,
+            TestResources.TypeUnstableMutableStruct(1.0, nothing),
+            Val(:b),
+            2.0,
+        ),
     ]
 
     for T in (Float16, Float32, Float64), f in (sort, sortperm)
@@ -472,6 +615,8 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
         (true, :none, nothing, lgetfield, UInt8, Val(:layout)),
         (false, :none, nothing, lgetfield, UInt8, Val(:hash)),
         (false, :none, nothing, lgetfield, UInt8, Val(:flags)),
+        (false, :none, nothing, lgetfield, Ref(5.0), Val(:x)),
+        (false, :none, nothing, lgetfield, Ref(5.0), Val(1)),
     ]
 
     # Create `lgetfield` tests for each type in TestTypes for broader coverage.
@@ -499,6 +644,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
             (interface_only, :none, nothing, lsetfield!, primal, Val(name), args[n]) for
             (n, name) in enumerate(names)
         ]
+    end
+
+    # Reading `b` must throw: the slot's partials belong to the array it replaced.
+    throws = (; err=ArgumentError, msg="no longer matches its forward derivative storage")
+    opts = (; mode=ForwardMode, chunk_size=1, throws)
+    for wrap in (identity, x -> view(x, :))
+        foo = MutableFoo(5.0)
+        foo.b = wrap([1.0])
+        stale = zero_lifted(Val(1), foo)
+        foo.b = wrap([1.0])
+        push!(specific_test_cases, (false, :none, opts, lgetfield, stale, Val(:b)))
     end
 
     test_cases = vcat(
