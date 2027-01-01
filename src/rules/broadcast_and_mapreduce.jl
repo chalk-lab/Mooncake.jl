@@ -4,13 +4,9 @@
 # Each rule computes the derivative of the mapped function `f` directly, instead of
 # differentiating Base's loops, which is usually much faster.
 #
-# The rules admit only pure functions that hold no differentiable data and have a method of
-# `scalarrule_internal`, such as this one for `softplus(x) = log1p(exp(x))`:
-#
-#     Mooncake.scalarrule_internal(f::typeof(softplus), x::Real) = f(x), (inv(1 + exp(-x)),)
-#
-# Only broadcasts, reductions and `map` use `scalarrule_internal`. Without a method
-# for `f`, they are differentiated like any other code, with `frule!!` and `rrule!!`.
+# The rules apply only if `f` is pure, captures no numbers that could need a gradient, such
+# as `w` in `a -> w * a`, and has a method of `scalarrule_internal`, whose docstring says
+# what happens otherwise.
 #
 # Other functions are excluded because, for an arbitrary `f`, such a rule could
 #
@@ -24,11 +20,34 @@ using Base.Broadcast: Broadcasted, DefaultArrayStyle, Extruded, materialize, mat
 ## Derivatives of scalar functions
 ##
 
-# `scalarrule_internal(f, xs...)` returns `f(xs...)` and one derivative per argument: a
-# number, a tuple of factors, `Val(±1)`, the function itself if it is `conj`, `imag` or
-# `real`, or `nothing` for none. Without a rule for these types, it returns `nothing`.
+"""
+    scalarrule_internal(f, xs...)
+
+Return `f(xs...)` and a tuple with the derivative of `f` with respect to each argument.
+
+Broadcasts, reductions and `map` over CPU arrays use it to differentiate `f` quickly. To
+add a function, define a method, with `@inline` so that the loops can vectorise:
+
+```julia
+xexp(x) = x * exp(x)
+@inline function Mooncake.scalarrule_internal(::typeof(xexp), x::Real)
+    y = @inline exp(x)
+    return x * y, (y + x * y,)
+end
+```
+
+`f` must be pure, as it may be called more than once. It must not capture numbers: in
+`a -> w * a`, `w` could need a gradient too. Return `nothing` for an argument without a
+derivative, such as an integer.
+
+Without a method, Mooncake differentiates the loop over the elements, applying the
+`frule!!` or `rrule!!` of `f`, or differentiating its code if it has none. This gives the
+same derivatives, but more slowly.
+"""
 scalarrule_internal(@nospecialize(f), @nospecialize(xs...)) = nothing
 
+# Besides numbers, the methods here return tuples of factors, `Val(±1)`, or the function
+# itself if it is `conj`, `imag` or `real`.
 const _ScalarRuleZero = Union{map(typeof, (!, &, |, <, <=, >, >=, ==, !=))...}
 const _ScalarRuleLinear = Union{map(typeof, (conj, imag, real))...}
 
