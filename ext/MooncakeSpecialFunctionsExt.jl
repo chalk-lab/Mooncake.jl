@@ -21,7 +21,7 @@ import Mooncake:
     tangent,
     notimplemented_tangent_guard,
     ForwardMode,
-    _lift_from_lanes
+    lift_lanes
 
 @from_chainrules DefaultCtx Tuple{typeof(airyai),IEEEFloat}
 @from_chainrules DefaultCtx Tuple{typeof(airyaix),IEEEFloat}
@@ -421,7 +421,7 @@ function frule!!(
         )
         return (dp, -dp)
     end
-    return _lift_from_lanes(pq, dps)
+    return lift_lanes(pq, dps)
 end
 
 function rrule!!(
@@ -462,7 +462,7 @@ function frule!!(
         dp = typeof(y[1])(A * adot + dx)
         return (dp, -dp)
     end
-    return _lift_from_lanes(y, dps)
+    return lift_lanes(y, dps)
 end
 
 function rrule!!(
@@ -501,7 +501,7 @@ for (f, derivative) in (
             dys = ntuple(Val(Nw)) do k
                 notimplemented_tangent_guard(tangent(_a, k)) + ∂x * tangent(_x, k)
             end
-            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -531,7 +531,7 @@ for (f, derivative) in (
             dys = ntuple(Val(Nw)) do k
                 notimplemented_tangent_guard(tangent(_v, k)) + ∂x * tangent(_x, k)
             end
-            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end
@@ -559,7 +559,7 @@ for (f, op, part) in
                 dx = tangent(_x, k)
                 notimplemented_tangent_guard(tangent(_v, k)) + ∂x_1 * dx + ∂x_2 * $part(dx)
             end
-            return _lift_from_lanes(y, map(d -> oftype(y, d), dys))
+            return lift_lanes(y, map(d -> oftype(y, d), dys))
         end
     end
 end

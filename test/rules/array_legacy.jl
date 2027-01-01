@@ -22,3 +22,15 @@ end
     @test val ≈ 6.0
     @test grad[2] ≈ 2.0
 end
+
+@testset "new tangent entries are zero: $grow" for (grow, new, args...) in (
+    (Base._growbeg!, 1:2, 2), (Base._growend!, 4:5, 2), (Base._growat!, 3:4, 3, 2)
+)
+    # `test_rule` builds its own tangents, so it cannot leave old values in spare capacity.
+    da = fill((NaN, NaN), 7)
+    Base._deletebeg!(da, 2)
+    Base._deleteend!(da, 2)
+    a = CoDual(fill((1.0, 1.0), 3), da)
+    Mooncake.rrule!!(zero_fcodual(grow), a, map(zero_fcodual, args)...)
+    @test findall(==((0.0, 0.0)), da) == new
+end

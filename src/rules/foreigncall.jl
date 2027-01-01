@@ -298,7 +298,6 @@ function frule!!(
 ) where {Nw,P,M,N}
     d = primal(dims)
     y = ccall(:jl_reshape_array, Array{P,M}, (Any, Any, Any), Array{P,M}, primal(a), d)
-    Nfwd._check_block(tangent(a))
     block = _share_block(getfield(tangent(a), :partials_block), (Nw, d...))
     return Lifted{Array{P,M},Nw}(y, NDualArray{P,Nw,M,Array{P,M}}(y, block))
 end

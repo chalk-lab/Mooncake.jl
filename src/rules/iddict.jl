@@ -43,7 +43,7 @@ function tangent_dim(t::IdDict, seen::IdDict{Any,Any})
     seen[t] = nothing
     return sum(v -> tangent_dim(v, seen), values(t); init=0)
 end
-function _basis_lifted_internal!!(v::IdDict, slots::NTuple{N,Int}, cursor, dict) where {N}
+function _basis_lifted_internal!!(v::IdDict, slots::NTuple, cursor, dict)
     haskey(dict, v) && return v
     dict[v] = v
     for k in keys(v)
@@ -216,24 +216,15 @@ end
 # Rebuild `val`'s dual over `stored` so the primal and its dual share storage. Converting a
 # dual's element type would allocate a new primal, severing it from the stored object.
 @inline function _fwd_dual_over_stored(
-    w::Val{N}, stored::Array{E}, val::Lifted{<:Array{T},N}
+    ::Val{N}, stored::Array{E}, val::Lifted{<:Array{T},N}
 ) where {N,E<:FloatOrComplex,T<:FloatOrComplex}
-    return _fwd_dual_over_stored(_storage_kind(E), _storage_kind(T), w, stored, val)
-end
-@inline function _fwd_dual_over_stored(
-    ::NumericStorage, ::NumericStorage, ::Val{N}, stored, val
-) where {N}
     out = zero_dual(Val(N), stored)
-    copyto!(getfield(out, :partials_block), Nfwd._covered_block(tangent(val)))
-    return out
-end
-# Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
-function _fwd_dual_over_stored(::Any, ::Any, ::Val{N}, stored, val) where {N}
-    out = zero_dual(Val(N), stored)
+    isconcretetype(E) && isconcretetype(T) && return _copy_lanes!(out, tangent(val))
+    # Otherwise a numeric union holds one dual per element: rebuild each from `val`'s lanes.
     lanes = ntuple(k -> tangent(val, k), Val(N))
     for i in eachindex(stored)
         s = stored[i]
-        out[i] = tangent(_lift_from_lanes(s, map(t -> convert(typeof(s), t[i]), lanes)))
+        out[i] = tangent(lift_lanes(s, map(t -> convert(typeof(s), t[i]), lanes)))
     end
     return out
 end
@@ -323,8 +314,7 @@ function frule!!(
     haskey(primal(d), _key) || return default
     # Use the stored type: V may be Any, which would break downstream slot dispatch.
     y = primal(d)[_key]
-    # A key added after the V was built has no entry yet; the read builds and stores one.
-    return _read_lifted(Val(Nw), y, get(tangent(d), _key, nothing), d, _key)
+    return _read_lifted(Val(Nw), y, get(tangent(d), _key, NoDual()))
 end
 function rrule!!(
     ::CoDual{typeof(get)}, d::CoDual{IdDict{K,V}}, key::CoDual, default::CoDual
@@ -354,7 +344,7 @@ function frule!!(
     ::Lifted{typeof(getindex),Nw}, d::Lifted{IdDict{K,V},Nw}, key::Lifted
 ) where {Nw,K,V}
     y = getindex(primal(d), primal(key))
-    return _read_lifted(Val(Nw), y, get(tangent(d), primal(key), nothing), d, primal(key))
+    return _read_lifted(Val(Nw), y, get(tangent(d), primal(key), NoDual()))
 end
 function rrule!!(
     ::CoDual{typeof(getindex)}, d::CoDual{IdDict{K,V}}, key::CoDual

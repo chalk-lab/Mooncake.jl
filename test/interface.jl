@@ -490,16 +490,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
 
         additional_test_set = Mooncake.tangent_test_cases()
 
-        @testset "__exclude_unsupported_output , $(test_set)" for test_set in
-                                                                  additional_test_set
-
-            try
-                Mooncake.__exclude_unsupported_output(test_set[2])
-            catch err
-                @test isa(err, Mooncake.ValueAndPullbackReturnTypeError)
-            end
-        end
-
         @testset "_copy_output & _copy_to_output!!, $(test_set)" for test_set in
                                                                      additional_test_set
 
@@ -537,6 +527,13 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 @test result.values === dst.values
                 @test result.values == src.values
             end
+        end
+
+        @testset "_copy_to_output!! undefined fields: $T" for T in (StructFoo, MutableFoo)
+            full, partial = T(1.0, [5.0]), T(2.0)
+            reused = Mooncake._copy_to_output!!(Mooncake._copy_output(full), partial)
+            @test reused.a == 2.0 && !isdefined(reused, :b)
+            @test Mooncake._copy_to_output!!(Mooncake._copy_output(partial), full) == full
         end
 
         # `_copy_output` needs to be able handle `Type`, `Core.TypeName`,
@@ -746,36 +743,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test last(z_and_dz_named) ≈ dx * sin(y) + x * cos(y) * dy
         end
 
-        @testset "Chunk path fast path" begin
-            if get(kwargs, :debug_mode, false)
-                @test true
-            else
-                scalar_f = CountedChunkScalarCall()
-                scalar_cache = Mooncake.prepare_derivative_cache(
-                    scalar_f,
-                    x,
-                    y;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                CHUNK_SCALAR_EVAL_COUNT[] = 0
-                @test Mooncake.value_and_gradient!!(scalar_cache, scalar_f, x, y) ==
-                    (z, (Mooncake.NoTangent(), y - sin(x), x))
-                @test CHUNK_SCALAR_EVAL_COUNT[] == 1
-
-                array_f = CountedChunkArrayCall()
-                x_arr = [x, y]
-                array_cache = Mooncake.prepare_derivative_cache(
-                    array_f,
-                    x_arr;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                CHUNK_ARRAY_EVAL_COUNT[] = 0
-                @test Mooncake.value_and_gradient!!(array_cache, array_f, x_arr) ==
-                    (sum(abs2, x_arr), (Mooncake.NoTangent(), 2 .* x_arr))
-                @test CHUNK_ARRAY_EVAL_COUNT[] == 1
-            end
-        end
-
         @testset "value_and_gradient!! via ForwardCache" begin
             cache_grad_fwd = Mooncake.prepare_derivative_cache(
                 f, x, y; config=Mooncake.Config(; kwargs...)
@@ -790,6 +757,14 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test Mooncake.value_and_gradient!!(scalar_cache_grad_fwd, f_scalar, x) ==
                 (f_scalar(x), (Mooncake.NoTangent(), 2 * x + cos(x)))
 
+            # An infinite derivative reaches only its own entry.
+            f_inf = (x, y) -> x^(-0.5) + y
+            inf_cache = Mooncake.prepare_derivative_cache(
+                f_inf, 0.0, 1.0; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(inf_cache, f_inf, 0.0, 1.0) ==
+                (Inf, (Mooncake.NoTangent(), -Inf, 1.0))
+
             # A union eltype has no partials block for the allocation-free sweep to seed.
             f_union = v -> v[1] * v[2]
             union_x = Union{Float32,Float64}[2.0f0, 3.0]
@@ -798,6 +773,14 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             )
             @test Mooncake.value_and_gradient!!(union_cache, f_union, union_x) ==
                 (6.0, (Mooncake.NoTangent(), [3.0f0, 2.0]))
+
+            # The cached partials do not cover spare capacity, as left by `push!`.
+            f_sq, spare_x = v -> sum(v .* v), push!([x], y)
+            spare_cache = Mooncake.prepare_derivative_cache(
+                f_sq, spare_x; config=Mooncake.Config(; kwargs...)
+            )
+            @test Mooncake.value_and_gradient!!(spare_cache, f_sq, spare_x)[2][2] ==
+                2 * spare_x
 
             # `f` shrinks its argument; later chunks and calls still see all of `x`.
             shrink = v -> (s=sum(abs2, v); pop!(v); s)
@@ -959,9 +942,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ),
             )
 
-            if get(kwargs, :debug_mode, false)
-                @test true
-            else
+            if !get(kwargs, :debug_mode, false)
                 scalar_allocs = TestUtils.count_allocs(
                     Mooncake.value_and_gradient!!, scalar_cache_grad_fwd, f_scalar, x
                 )
@@ -1053,22 +1034,7 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 ) == (sum(abs2, singleton_x_arr), (array_f, 2 .* singleton_x_arr))
                 @test CHUNK_ARRAY_EVAL_COUNT[] == 1
 
-                # Regression: _check_fits_cache must not allocate.
-                # length-5 vector: a single chunk.
-                x5 = collect(1.0:5.0)
-                f5 = x -> sum(abs2, x)
-                cache_5 = Mooncake.prepare_derivative_cache(
-                    f5,
-                    x5;
-                    config=Mooncake.Config(; debug_mode=false, friendly_tangents=false),
-                )
-                @test Mooncake.value_and_gradient!!(cache_5, f5, x5) ==
-                    (sum(abs2, x5), (Mooncake.NoTangent(), 2 .* x5))
-                @test TestUtils.count_allocs(
-                    Mooncake.value_and_gradient!!, cache_5, f5, x5
-                ) == 0
-
-                # length-10 vector: more than one chunk.
+                # More than one chunk; `_check_fits_cache` must not allocate either.
                 x10 = collect(1.0:10.0)
                 f10 = x -> sum(abs2, x)
                 cache_10 = Mooncake.prepare_derivative_cache(
@@ -1162,6 +1128,36 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 expected_jac2 = [2x_jac2[1] 1.0; x_jac2[2] x_jac2[1]; 0.0 cos(x_jac2[2])]
                 @test Mooncake.value_and_jacobian!!(cache_jac, f_jac, x_jac2) ==
                     (f_jac(x_jac2), expected_jac2)
+
+                # The cache owns the buffers; forward mode takes a partial second chunk, for
+                # which the partials that the first left in `b` must be zero.
+                xs = collect(1.0:11.0)
+                add_last(b) = x -> (x .+= b; copyto!(b, x); x)
+                forward = prepare_cache === Mooncake.prepare_derivative_cache
+                for friendly_tangents in (false, true),
+                    f in (forward ? (identity, add_last(zeros(11))) : (identity,))
+
+                    config = Mooncake.Config(; friendly_tangents)
+                    cache_id = prepare_cache(f, xs; config)
+                    v, J = @inferred Mooncake.value_and_jacobian!!(cache_id, f, xs)
+                    @test (v, J) == (xs, I)
+                    @test TestUtils.count_allocs(
+                        Mooncake.value_and_jacobian!!, cache_id, f, xs
+                    ) == 0
+                    @test_throws Mooncake.PreparedCacheError Mooncake.value_and_jacobian!!(
+                        cache_id, f, v
+                    )
+                end
+            end
+
+            # Julia 1.10 cannot resize partials that the first call reshaped.
+            if VERSION < v"1.11"
+                f_vec(x) = pop!(push!(x, 3.0)) .* vec(reshape(x, :, 1))
+                cache_vec = Mooncake.prepare_derivative_cache(f_vec, [1.0, 2.0])
+                for _ in 1:2
+                    @test Mooncake.value_and_jacobian!!(cache_vec, f_vec, [1.0, 2.0]) ==
+                        ([3.0, 6.0], 3I)
+                end
             end
 
             scalar_out_fwd_cache = Mooncake.prepare_derivative_cache(
@@ -1283,6 +1279,20 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         end
     end
 
+    # Unions of bits types: a `finally` in the sweep can crash Julia 1.10 and 1.11 on them.
+    @testset "$sweep restores x on an error" for (sweep, a, b) in (
+        (Mooncake.value_and_gradient!!, 1.0f0, 1.0),
+        (Mooncake.value_and_jacobian!!, 1.0:2.0, LinRange(1.0, 2.0, 2)),
+    )
+        f = x -> (x .*= 2; x[1] > 1 && error("boom"); x[1] > 0 ? a : b)
+        x = [1.0]
+        cache = Mooncake.prepare_derivative_cache(
+            f, x; config=Mooncake.Config(; chunk_size=1)
+        )
+        @test_throws "boom" sweep(cache, f, x)
+        @test x == [1.0]
+    end
+
     @testset "value_and_hvp!!" begin
         TestUtils.test_hook(Val(:allow_unstable_hvp_interface_test)) do
             @testset "tangent dimensions skip undefined builtin-array slots" begin
@@ -1316,6 +1326,28 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 v = Mooncake.Tangent((; x1=1.0, x2=0.0))
                 _, _, hvp = value_and_hvp!!(prepare_hvp_cache(g, p), g, v, p)
                 @test hvp.fields.fields == (; x1=2.0, x2=0.0)
+            end
+
+            @testset "friendly tangents" begin
+                config = Mooncake.Config(; friendly_tangents=true)
+                g(p, d) = p.x1^2 * p.x2 * d[1]
+                cases = (
+                    (prod, ((3.0, 4.0),), ((1.0, 0.0),), (12.0, (4.0, 3.0), (0.0, 1.0))),
+                    (
+                        g,
+                        (SimplePair(3.0, 4.0), Dict(1 => 2.0)),
+                        (SimplePair(1.0, 0.0), Dict(1 => 1.0)),
+                        (
+                            72.0,
+                            ((; x1=48.0, x2=18.0), Dict(1 => 36.0)),
+                            ((; x1=40.0, x2=21.0), Dict(1 => 24.0)),
+                        ),
+                    ),
+                )
+                for (f, xs, v, expected) in cases
+                    cache = prepare_hvp_cache(f, xs...; config)
+                    @test value_and_hvp!!(cache, f, v, xs...) == expected
+                end
             end
 
             @testset "HVP cache mismatch errors" begin
@@ -1399,16 +1431,6 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
                 v, g, H = value_gradient_and_hessian!!(cache, rosen, z)
                 @test v ≈ rosen(z)
                 @test H ≈ rosen_H(z) rtol = 1e-10
-            end
-
-            @testset "n=0 edge case" begin
-                f(x) = 0.0
-                x = Float64[]
-                cache = prepare_hessian_cache(f, x)
-                v, g, H = value_gradient_and_hessian!!(cache, f, x)
-                @test v == 0.0
-                @test g == Float64[]
-                @test H == zeros(0, 0)
             end
 
             @testset "n=0 edge case with cache reuse" begin
@@ -1637,5 +1659,101 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             @test cache_grad.tangents[2] == 2x
             @test cache_grad.tangents[3] == -4y
         end
+    end
+
+    @testset "arguments that share storage share one derivative" begin
+        # The gradient through `a[1] *= x` is lost if `b` gets storage of its own.
+        arr(a, b, x) = (a[1] *= x; a[1] * b[1])
+        for prepare in (prepare_gradient_cache, build_rrule)
+            a = [2.0]
+            _, (_, da, db, dx) = value_and_gradient!!(
+                prepare(arr, a, a, 0.7), arr, a, a, 0.7
+            )
+            @test dx ≈ 5.6
+            @test da === db
+        end
+        x = [1.0, 2.0]
+        cubic = y -> sum(y .* y .* x)
+        cache = prepare_hvp_cache(cubic, x)
+        @test value_and_hvp!!(cache, cubic, [1.0, 0.0], x) == (9.0, [3.0, 12.0], [6.0, 0.0])
+        @test_throws "different headers" prepare_hvp_cache(dot, x, reshape(x, 2, 1))
+        tt(t) = sum(t[1] .* t[2])
+        friendly = Mooncake.Config(; friendly_tangents=true)
+        cache = Mooncake.prepare_derivative_cache(tt, (x, x); config=friendly)
+        @test_throws "conflicting tangents" Mooncake.value_and_derivative!!(
+            cache, (tt, tt), ((x, x), ([1.0, 0.0], [0.0, 1.0]))
+        )
+    end
+
+    @testset "prepared caches refuse inputs their storage cannot serve" begin
+        refused = Mooncake.PreparedCacheError
+        friendly = Mooncake.Config(; friendly_tangents=true)
+        nested(x) = sum(sum, x)
+        pick(x, t) = sum(x[t[1]])
+        g2(a, b) = sum(a .* b)
+        a, b = [1.0, 2.0], [3.0, 4.0]
+        for (prepare, f, x0, x) in (
+            (prepare_gradient_cache, nested, ([a, b],), ([a, [3.0]],)),
+            (Mooncake.prepare_derivative_cache, nested, ([a, b],), ([a, [3.0]],)),
+            (prepare_gradient_cache, pick, (a, ([1],)), (a, ([1, 2],))),
+            (prepare_gradient_cache, nested, (([1.0 2.0],),), ((reshape(b, 2, 1),),)),
+            (prepare_gradient_cache, g2, (a, b), (a, a)),
+            (prepare_gradient_cache, g2, (a, a), (a, b)),
+            (prepare_gradient_cache, nested, ((a, b),), ((a, a),)),
+        )
+            cache = prepare(f, x0...; config=friendly)
+            @test_throws refused value_and_gradient!!(cache, f, x...)
+        end
+
+        # A returned gradient passed back as the argument.
+        sq(x) = sum(abs2, x)
+        for (cache, x) in (
+            (prepare_gradient_cache(sq, [1.0 2.0]), [1.0 2.0]),
+            (Mooncake.prepare_derivative_cache(sq, a), a),
+            (Mooncake.prepare_derivative_cache(sq, a; config=friendly), a),
+        )
+            g = value_and_gradient!!(cache, sq, x)[2][2]
+            @test_throws refused value_and_gradient!!(cache, sq, reshape(vec(g), size(g)))
+        end
+        cache = prepare_hessian_cache(sq, a)
+        g = value_gradient_and_hessian!!(cache, sq, a)[2]
+        @test_throws refused value_gradient_and_hessian!!(cache, sq, g)
+
+        # A call that throws may leave its cached tangents resized, but inputs still fit.
+        grow(x, y) = (push!(x, 1.0); y < 0 && error("boom"); sum(abs2, x))
+        cache = prepare_gradient_cache(grow, [1.0, 2.0], 1.0)
+        @test_throws "boom" value_and_gradient!!(cache, grow, [1.0, 2.0], -1.0)
+        @test value_and_gradient!!(cache, grow, [1.0, 2.0], 1.0)[2][2] == [2.0, 4.0]
+    end
+
+    # Growth at the front, so that a tangent laid out as `x0` gives wrong values in bounds.
+    VERSION >= v"1.11" &&
+        @testset "inputs with other spare capacity than at preparation" begin
+            squares(x) = pushfirst!(x, x[1]^2) .^ 2
+            total(x) = sum(squares(x))
+            nested(xs) = total(xs[1])
+            x0, x = [0.0, 0.0, 1.0, 2.0], [1.0, 2.0]
+            foreach(_ -> popfirst!(x0), 1:2)
+            cache = prepare_gradient_cache(total, x0)
+            @test value_and_gradient!!(cache, total, x)[2][2] == [6.0, 4.0]
+            cache = prepare_gradient_cache(nested, [x0])
+            @test value_and_gradient!!(cache, nested, [x])[2][2] == [[6.0, 4.0]]
+            cache = prepare_pullback_cache(squares, x0)
+            @test value_and_jacobian!!(cache, squares, x)[2] == [4.0 0.0; 2.0 0.0; 0.0 4.0]
+            cache = prepare_hvp_cache(total, x0)
+            @test value_and_hvp!!(cache, total, [1.0, 0.0], x)[3] == [14.0, 0.0]
+        end
+
+    # #1476: caches must skip unassigned entries.
+    @testset "unassigned entries: $prepare" for (prepare, friendly_tangents) in (
+        (prepare_gradient_cache, true), (Mooncake.prepare_derivative_cache, false)
+    )
+        u = Vector{Base.RefValue{Float64}}(undef, 2)
+        v = view(u, 1:2)
+        f = x -> sum(abs2, x) + length(u) + length(v)
+        x = [1.0, 2.0]
+        cache = prepare(f, x; config=Mooncake.Config(; friendly_tangents))
+        @test value_and_gradient!!(cache, f, x)[2][2] == [2.0, 4.0]
+        @test Mooncake.tangent_to_friendly!!(u, zero_tangent(u)) == fill((; x=0.0), 2)
     end
 end

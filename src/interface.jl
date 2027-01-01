@@ -133,6 +133,7 @@ end
 Compute the value and pullback of `f(x...)`. If `friendly_tangents=false`,
 `ȳ` must be a valid tangent for the primal return by `f(x...)`.
 If `friendly_tangents=true`, `ȳ` must be of the same type as the primal returned by `f(x...)`.
+It is matched by storage, not by key or index: see [`Config`](@ref).
 
 `rule` should be constructed using `build_rrule`.
 
@@ -142,25 +143,17 @@ recommend using `value_and_gradient!!` where possible.
 *Note:* If calling `value_and_pullback!!` multiple times for various values of `x`, you
 should use the same instance of `rule` each time.
 
-*Note:* It is your responsibility to ensure that there is no aliasing in `f` and `x`.
-For example,
-```julia
-X = randn(5, 5)
-rule = build_rrule(dot, X, X)
-value_and_pullback!!(rule, 1.0, dot, X, X)
-```
-will yield the wrong result.
+*Note:* Arguments that share storage, such as `X` in `value_and_pullback!!(rule, 1.0, dot,
+X, X)`, share one gradient, which each position reports. Exceptions, which get gradients of
+their own: a `reshape` of an `Array` on Julia 1.10, arrays that `unsafe_wrap` makes over one
+buffer, and `CuArray`s that overlap only in part.
 
-*Note:* This method of `value_and_pullback!!` has to first call `zero_codual` on all of its
+*Note:* This method of `value_and_pullback!!` has to first build zero tangents for all its
 arguments. This may cause some additional allocations. If this is a problem in your
 use-case, consider pre-allocating the `CoDual`s and calling the other method of this
 function. The `CoDual`s should be primal-tangent pairs (as opposed to primal-fdata pairs).
 There are lots of ways to get this wrong though, so we generally advise against doing this.
 """
-# Returns NoCache when all primals are bits types (no mutable aliasing possible).
-# Otherwise returns IdDict to handle aliased mutable buffers across the tuple of tangents.
-_friendly_cache(fx::Tuple) = all(isbitstype ∘ typeof, fx) ? NoCache() : IdDict{Any,Any}()
-
 # @inline forces specialisation on Vararg with function-valued arguments, avoiding severe
 # perf regressions. See https://github.com/chalk-lab/Mooncake.jl/issues/1020.
 @inline function value_and_pullback!!(
@@ -169,12 +162,7 @@ _friendly_cache(fx::Tuple) = all(isbitstype ∘ typeof, fx) ? NoCache() : IdDict
     if friendly_tangents
         ȳ_tangent = primal_to_tangent!!(zero_tangent(ȳ), ȳ)
         value, pb = __value_and_pullback!!(rule, ȳ_tangent, __create_coduals(fx)...)
-        dests = map(friendly_tangent_cache, fx)
-        c = _friendly_cache(fx)
-        friendly_pb = tuple_map(
-            (d, p, t) -> tangent_to_friendly!!(d, p, t, c), dests, fx, pb
-        )
-        return value, friendly_pb
+        return value, tangent_to_friendly!!(fx, pb)
     end
     return __value_and_pullback!!(rule, ȳ, __create_coduals(fx)...)
 end
@@ -207,19 +195,15 @@ value_and_gradient!!(rule, f, x, y)
 ) where {R,N}
     if friendly_tangents
         value, gradient = __value_and_gradient!!(rule, __create_coduals(fx)...)
-        dests = map(friendly_tangent_cache, fx)
-        c = _friendly_cache(fx)
-        friendly_gradient = tuple_map(
-            (d, p, t) -> tangent_to_friendly!!(d, p, t, c), dests, fx, gradient
-        )
-        return value, friendly_gradient
+        return value, tangent_to_friendly!!(fx, gradient)
     end
     return __value_and_gradient!!(rule, __create_coduals(fx)...)
 end
 
 function __create_coduals(args)
     try
-        return tuple_map(zero_codual, args)
+        # The `0.0` keeps the result a tuple when no argument has a derivative.
+        return tuple_map(CoDual, args, Base.front(zero_tangent((args..., 0.0))))
     catch e
         if e isa StackOverflowError
             error(
@@ -233,6 +217,32 @@ function __create_coduals(args)
             rethrow(e)
         end
     end
+end
+
+# Whether arrays in `xs` may share memory: a cheap filter, as the full check allocates.
+# `false` is certain, except for `unsafe_wrap` and arrays in values without derivatives.
+function _is_possibly_aliased(xs::Tuple)
+    leaves = _tuple_leaves(xs)
+    flat = map(a -> isbits(a) || a isa _BuiltinArrays && isbitstype(eltype(a)), leaves)
+    all(flat) || return true
+    # Pointers, all of one type: comparing the arrays pairwise dispatches at run time.
+    ids = map(a -> isbits(a) ? C_NULL : pointer_from_objref(_storage_id(a)), leaves)
+    for i in eachindex(ids), j in 1:(i - 1)
+        ids[i] == ids[j] != C_NULL && return true
+    end
+    return false
+end
+
+# Bound tuples of differentiable leaves to 31 entries to limit inference costs.
+# Keep larger aggregates whole and omit values whose tangent type is `NoTangent`.
+function _tuple_leaves(y)
+    tangent_type(typeof(y)) === NoTangent && return ()
+    (isbits(y) || ismutable(y) || nfields(y) > 31) && return (y,)
+    # Splitting abstract fields would dispatch at run time.
+    Base.isdispatchtuple(Tuple{fieldtypes(typeof(y))...}) || return (y,)
+    fields = ntuple(i -> isdefined(y, i) ? getfield(y, i) : nothing, Val(nfields(y)))
+    leaves = foldl((a, b) -> (a..., b...), map(_tuple_leaves, fields); init=())
+    return length(leaves) > 31 ? (y,) : leaves
 end
 
 """
@@ -277,9 +287,9 @@ end
 #   `value_and_gradient!!` calls.
 # - `HVPCache`: reusable forward-over-reverse cache for repeated `value_and_hvp!!` calls;
 #   Hessian helpers reuse this cache rather than introducing a separate Hessian cache type.
-# All seven parameters are load-bearing: they keep the prepared reverse cache concrete
+# All eight parameters are load-bearing: they keep the prepared reverse cache concrete
 # across the cached rule, reusable primal/tangent buffers, and cached input/output specs.
-struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
+struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TJ,TIS<:Tuple,TOS}
     rule::Trule
     # Cache for function output; **primal** type for y.
     y_cache::Ty_cache
@@ -291,6 +301,8 @@ struct Cache{Trule,Ty_cache,Ttangents<:Tuple,Tdests,Tȳ_cache,TIS<:Tuple,TOS}
     # Cache to convert from friendly to internal representation of ȳ.
     # Tangent type for y, i.e. this is a **tangent** type for y.
     ȳ_cache::Tȳ_cache
+    # `(seed, Jacobian)` that the first `value_and_jacobian!!` call allocates, or `nothing`.
+    jacobian::TJ
     # Top-level type/size signature for (f, x...), used to reject cache misuse early.
     input_specs::TIS
     # Top-level type/size signature for y = f(x...).
@@ -348,8 +360,6 @@ function __exclude_unsupported_output_internal!(y::T, address_set::Set{UInt}) wh
     return nothing
 end
 
-const _BuiltinArrays = @static VERSION >= v"1.11" ? Union{Array,Memory} : Array
-
 """
     _copy_to_output!!(dst::T, src::T)
 
@@ -359,11 +369,11 @@ For types with custom copy semantics, overload this function (see `Core.SimpleVe
 """
 _copy_to_output!!(dst::Number, src::Number) = src
 
-# Type values (DataType, UnionAll, Union), Core.TypeName, and Modules
+# Type values (DataType, UnionAll, Union), Core.TypeName, Modules, Tasks and Methods
 # cannot be deep-copied; return src as-is.
 _copy_to_output!!(::Type, src::Type) = src
 _copy_to_output!!(::Core.TypeName, src::Core.TypeName) = src
-_copy_to_output!!(::Module, src::Module) = src
+_copy_to_output!!(::P, src::P) where {P<:Union{Module,Task,Method}} = src
 
 # explicit copy for Core.svec
 function _copy_to_output!!(dst::SimpleVector, src::SimpleVector)
@@ -407,6 +417,10 @@ function _copy_to_output!!(dst::P, src::P) where {P}
     # No Julia-visible fields (e.g. Symbol, String): nothing to update.
     # Overload _copy_to_output!! to customise.
     nf == 0 && return src
+
+    # A field cannot be read while undefined, nor made undefined once set.
+    same = ntuple(i -> isdefined(dst, i) == isdefined(src, i), Val(fieldcount(P)))
+    all(same) || return _copy_output(src)
 
     if ismutable(src)
         for src_sub in 1:nf
@@ -498,16 +512,16 @@ Returns a copy of `x`, of the same type `T`. Allocates new memory for the copy.
 Required as Base.copy() does not work for all supported primal types. For example, `Base.copy` does not work for `Core.svec`.
 For types with custom copy semantics, overload this function (see `Core.SimpleVector` for an example).
 """
-# Type values (DataType, UnionAll, Union), Core.TypeName, and Modules
+# Type values (DataType, UnionAll, Union), Core.TypeName, Modules, Tasks and Methods
 # cannot be deep-copied; return x as-is.
 @unstable _copy_output(x::Type) = x
 _copy_output(x::Core.TypeName) = x
-_copy_output(x::Module) = x
+_copy_output(x::Union{Module,Task,Method}) = x
 
 # Compiled callables hold reflection objects with cyclic references (Method.specializations
 # <-> MethodInstance.def), so field-by-field descent never terminates. They are never
-# differentiable, so return them as-is: `prepare_hvp_cache` copies gradient closures that
-# capture a compiled rule, and would otherwise overflow.
+# differentiable, so return them as-is: with friendly tangents, `prepare_derivative_cache`
+# copies `f`, which may capture a compiled rule, and would otherwise overflow.
 _copy_output(x::Core.OpaqueClosure) = x
 _copy_output(x::MistyClosure) = x
 
@@ -641,7 +655,10 @@ The API guarantees that tangents are initialized at zero before the first autodi
     rule = build_rrule(
         interp, Tuple{map(_typeof, fx)...}; config.debug_mode, config.silence_debug_messages
     )
-    tangents = map(zero_tangent, fx)
+    # A cache cannot zero or return the placeholder tangent of a pointer.
+    i = findfirst(x -> x isa Ptr, fx)
+    isnothing(i) || _throw_prepared_cache_error(:pointer, i, nothing, typeof(fx[i]))
+    tangents = Base.front(zero_tangent((fx..., 0.0)))
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
 
     # The reverse pass undoes mutations that built the output.
@@ -650,16 +667,19 @@ The API guarantees that tangents are initialized at zero before the first autodi
 
     # Run reverse-pass in order to reset stacks + state.
     rvs!!(zero_rdata(primal(y)))
+    dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
+    ȳ_cache = config.friendly_tangents ? zero_tangent(y_cache) : nothing
+    Ty = eltype(y_cache)
+    jacobian = if y_cache isa AbstractVector && Ty <: IEEEFloat
+        Ref{Tuple{Vector{Ty},Matrix{Ty}}}()
+    else
+        nothing
+    end
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(y_cache)
-    if config.friendly_tangents
-        dests = map(friendly_tangent_cache, fx)
-        return Cache(
-            rule, y_cache, tangents, dests, zero_tangent(y_cache), input_specs, output_spec
-        )
-    else
-        return Cache(rule, y_cache, tangents, nothing, nothing, input_specs, output_spec)
-    end
+    return Cache(
+        rule, y_cache, tangents, dests, ȳ_cache, jacobian, input_specs, output_spec
+    )
 end
 
 """
@@ -679,6 +699,7 @@ There are no restrictions on what `y = f(x...)` is permitted to return. However,
 an acceptable tangent for `y`. If the cache was prepared with `config.friendly_tangents=false`,
 this means that, for example, it must be true that `tangent_type(typeof(y)) == typeof(ȳ)`.
 If the cache was prepared with `config.friendly_tangents=true`, then `typeof(y) == typeof(ȳ)`.
+It is matched by storage, not by key or index: see [`Config`](@ref).
 
 As with all functionality in Mooncake, if `f` modifes itself or `x`, `value_and_gradient!!`
 will return both to their original state as part of the process of computing the gradient.
@@ -687,7 +708,7 @@ will return both to their original state as part of the process of computing the
     `cache` must be the output of [`prepare_pullback_cache`](@ref), and (fields of) `f` and
     `x` must be of the same size and shape as those used to construct the `cache`. This is
     to ensure that the gradient can be written to the memory allocated when the `cache` was
-    built.
+    built. Storage within and among them must also be shared as it was then.
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable
@@ -730,7 +751,7 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
+    tangents = zero_tangent!!(fx, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     if isnothing(cache.dests)
         return __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache=cache.y_cache)
@@ -739,11 +760,7 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
     value, pb = __value_and_pullback!!(
         cache.rule, ȳ_tangent, coduals...; y_cache=cache.y_cache
     )
-    c = _friendly_cache(fx)
-    friendly_pb = tuple_map(
-        (d, p, t) -> tangent_to_friendly!!(d, p, t, c), getfield(cache, :dests), fx, pb
-    )
-    return value, friendly_pb
+    return value, tangent_to_friendly!!(cache.dests, fx, pb)
 end
 
 """
@@ -759,18 +776,17 @@ The API guarantees that tangents are initialized at zero before the first autodi
 @unstable function prepare_gradient_cache(fx...; config=Config())
     config.empty_cache && empty_mooncake_caches!()
     rule = build_rrule(fx...; config.debug_mode, config.silence_debug_messages)
-    tangents = map(zero_tangent, fx)
+    # A cache cannot zero or return the placeholder tangent of a pointer.
+    i = findfirst(x -> x isa Ptr, fx)
+    isnothing(i) || _throw_prepared_cache_error(:pointer, i, nothing, typeof(fx[i]))
+    tangents = Base.front(zero_tangent((fx..., 0.0)))
     y, rvs!! = __call_rule(rule, map((x, dx) -> CoDual(x, fdata(dx)), fx, tangents))
     primal(y) isa IEEEFloat || throw_val_and_grad_ret_type_error(primal(y))
     rvs!!(zero_tangent(primal(y))) # run reverse-pass to reset stacks + state
+    dests = config.friendly_tangents ? map(friendly_tangent_cache, fx) : nothing
     input_specs = map(ValueSpec, fx)
     output_spec = ValueSpec(primal(y))
-    if config.friendly_tangents
-        dests = tuple(map(friendly_tangent_cache, fx)...)
-        return Cache(rule, nothing, tangents, dests, nothing, input_specs, output_spec)
-    else
-        return Cache(rule, nothing, tangents, nothing, nothing, input_specs, output_spec)
-    end
+    return Cache(rule, nothing, tangents, dests, nothing, nothing, input_specs, output_spec)
 end
 
 """
@@ -791,7 +807,7 @@ will return both to their original state as part of the process of computing the
     `cache` must be the output of [`prepare_gradient_cache`](@ref), and (fields of) `f` and
     `x` must be of the same size and shape as those used to construct the `cache`. This is
     to ensure that the gradient can be written to the memory allocated when the `cache` was
-    built.
+    built. Storage within and among them must also be shared as it was then.
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable
@@ -833,44 +849,24 @@ value_and_gradient!!(cache, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    tangents = tuple_map(set_to_zero_maybe!!, getfield(cache, :tangents), args_to_zero)
+    tangents = zero_tangent!!(fx, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
-    if isnothing(cache.dests)
-        return __value_and_gradient!!(cache.rule, coduals...)
-    end
     value, gradient = __value_and_gradient!!(cache.rule, coduals...)
-    c = _friendly_cache(fx)
-    friendly_gradient = tuple_map(
-        (d, p, t) -> tangent_to_friendly!!(d, p, t, c),
-        getfield(cache, :dests),
-        fx,
-        gradient,
-    )
-    return value, friendly_gradient
+    return value, tangent_to_friendly!!(cache.dests, fx, gradient)
 end
 
-struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,GW,S<:Tuple,CR,GS}
+struct ForwardCache{R,IT<:Union{Nothing,Tuple},FG,S<:Tuple,CR,GS}
     rule::R
     input_tangents::IT
     friendly_gradients::FG
-    gradient_workspace::GW
     gradient_chunk_size::Int
     gradient_chunk_size_auto::Bool
     input_specs::S
     # `rule` built at width `gradient_chunk_size`.
     chunk_rule::CR
-    # `(f slot, argument slots, gradient buffers)` for a sweep over float `Vector`s, else
-    # `nothing`.
+    # `(Ref to f slot, argument slots, gradient buffers, Ref to Jacobian)` for a sweep over
+    # float `Vector`s, else `nothing`. `value_and_jacobian!!` fills both `Ref`s.
     gradient_seed::GS
-end
-
-@generated function _fcache_gradient_lazy_workspace_ref(::Type{T}) where {T<:Tuple}
-    tangent_types = map(P -> :(tangent_type($P)), T.parameters)
-    workspace_type = Expr(:curly, :Tuple, tangent_types...)
-    # Keep the lazy gradient workspace concretely typed even before first use; otherwise
-    # `Ref{Any}` makes cached forward gradients inference-opaque. Do this without
-    # evaluating `zero_tangent` on the actual runtime inputs at cache-construction time.
-    return :(Ref{Union{Nothing,$workspace_type}}(nothing))
 end
 
 # Type and size of an input or output. `T` is a type parameter, not a `DataType` field, so
@@ -911,7 +907,7 @@ function Base.showerror(io::IO, err::PreparedCacheError)
     _print_boxed_error(io, split("PreparedCacheError:\n$(err.msg)", '\n'))
 end
 
-function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
+function _throw_prepared_cache_error(kind::Symbol, i=0, expected=nothing, got=nothing)
     label = i == 1 ? "`f`" : "`x$(i - 1)`"
     msg = if kind === :arity
         "Cached autodiff call expected $(expected) total arguments `(f, x...)`, got $(got).\n" *
@@ -923,6 +919,18 @@ function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
         "Got top-level type: $got\n" *
         "Prepared pullback, gradient, derivative, HVP, and Hessian caches must be reused " *
         "with the same top-level argument types they were prepared with."
+    elseif kind === :structure
+        "Cached autodiff call has an input at $label that does not fit the prepared " *
+        "derivative storage. Nested array sizes, value types in abstractly typed slots, " *
+        "defined fields and shared storage must be as at preparation, and the input must " *
+        "not be storage the cache owns, such as a returned gradient. Prepare a new cache " *
+        "for these inputs, or pass a copy."
+    elseif kind === :owned
+        "An input is an array that the cache owns, such as a returned gradient, and would " *
+        "be overwritten. Pass a copy."
+    elseif kind === :pointer
+        "$label is a `$got`. Prepared caches do not accept pointer arguments: a pointer " *
+        "has no storage for its derivative. Pass the array it points into instead."
     else
         "Cached autodiff call has a size mismatch for $label.\n" *
         "Expected top-level size: $expected\n" *
@@ -933,9 +941,7 @@ function _throw_prepared_cache_error(kind::Symbol, i::Int, expected, got)
     throw(PreparedCacheError(msg))
 end
 
-# Refuse inputs whose top-level types or sizes differ from those `cache` was prepared with.
-# Inlined because a caller not specialised on `f` would otherwise box the whole cache.
-@inline _check_fits_cache(cache, fx::Tuple) = _check_fits_cache(cache.input_specs, fx)
+# Refuse inputs whose top-level types or sizes differ from those in `specs`.
 @generated function _check_fits_cache(specs::Tuple, fx::Tuple)
     n = length(specs.parameters)
     m = length(fx.parameters)
@@ -964,20 +970,147 @@ end
     end
 end
 
+# Also refuse cache buffers; `_is_reusable_tangent` checks the tangents of a `Cache`.
+# Inlined because a caller not specialised on `f` would otherwise box the whole cache.
+@inline function _check_fits_cache(cache, fx::Tuple)
+    # `@noinline` here and below keeps that caller small enough to inline and specialise.
+    @noinline _check_fits_cache(getfield(cache, :input_specs), fx)
+    if cache isa Cache
+        ts = getfield(cache, :tangents)
+        dests = something(getfield(cache, :dests), ())
+        friendly = map(d -> d isa FriendlyTangentCache ? d.buffer : nothing, dests)
+        _is_owned_by(fx, (getfield(cache, :y_cache), ts..., friendly...)) &&
+            _throw_prepared_cache_error(:owned)
+    else
+        # Only friendly directions are written into cached tangents.
+        ts = getfield(cache, :input_tangents)
+        isnothing(ts) || _is_reusable_tangent(fx, ts, false)
+    end
+    return nothing
+end
+
+"""
+    zero_tangent!!(x, t, args_to_zero=map(Returns(true), t))
+
+Return a tangent equal to `zero_tangent(x)`, reusing the storage of `t` if it fits `x`.
+`t` is a tangent of an earlier value of the same type and top-level sizes, and may be
+overwritten: use only the returned tangent. In contrast, `zero_tangent(x, fdata)` keeps the
+values in `fdata`. Reused tangents whose entry in `args_to_zero` is `false` keep theirs.
+
+Throws a `PreparedCacheError` if nested sizes, fields or sharing differ from those of `t`.
+"""
+@noinline function zero_tangent!!(x::Tuple, t::Tuple, args_to_zero=map(Returns(true), t))
+    _is_reusable_tangent(x, t, true) &&
+        return tuple_map(set_to_zero_maybe!!, t, args_to_zero)
+    return Base.front(zero_tangent((x..., 0.0)))
+end
+
+# Whether the cached tangents `ts` can serve `fx`. `false` if only a layout differs, so
+# new tangents will do. Throws if nested sizes, fields or sharing differ from preparation.
+# With `exact`, inputs that share storage must also share tangents, as reverse mode needs.
+@inline function _is_reusable_tangent(fx::Tuple, ts::Tuple, exact::Bool)
+    fits(seen) = map((x, t) -> _is_reusable_tangent(seen, x, t, exact), fx, ts)
+    # Without aliases, `seen` has nothing to track. Test `fx` alone first: deriving the
+    # `tangent_type` of a recursive type's own tangent, in `ts`, overflows the stack.
+    if !_is_possibly_aliased(fx) && !_is_possibly_aliased((fx, ts))
+        all(fits(nothing)) && return true
+        # Top-level sizes are validated already; a call that threw may have resized `ts`.
+        all(map(x -> isbits(x) || x isa _BuiltinArrays, fx)) && return false
+    end
+    seen = IdDict{Any,Any}()
+    i = findfirst(!, fits(seen))
+    isnothing(i) || _throw_prepared_cache_error(:structure, i)
+    return !haskey(seen, :moved)
+end
+
+# Whether `t` is laid out in memory like the array `x`, with `W` entries per element.
+# Compares length and, on 1.11+, spare capacity at both ends. `true` if `x` is no `Array`.
+# Rules index `t` as they index `x`, without bounds checks: a mismatch corrupts memory.
+@inline _is_same_layout(x, t, W::Int=1) = true
+@inline function _is_same_layout(x::Array, t::DenseArray, W::Int=1)
+    store = Nfwd._block_storage(t)
+    same = length(store) == W * length(x)
+    @static if VERSION >= v"1.11-rc4"
+        ref, xref = store.ref, x.ref
+        offset, xoffset = Core.memoryrefoffset(ref), Core.memoryrefoffset(xref)
+        same &= length(ref.mem) == W * length(xref.mem) && offset - 1 == W * (xoffset - 1)
+    else
+        # Julia 1.10 cannot resize partials that an earlier call reshaped.
+        same &= t isa Array || _structural_key(store) === store
+    end
+    return same
+end
+
+# Whether the cached tangent `t` can serve `p`: same nested sizes, types, defined fields and
+# sharing. If `exact`, aliases must share tangents. Notes other layouts in `seen`.
+function _is_reusable_tangent(seen, p, t, exact::Bool)::Bool
+    t isa tangent_type(typeof(p)) || return false
+    (isbits(p) || t isa NoTangent) && return true
+    # Without aliases, `seen` is `nothing`, and `false` can also mean another layout.
+    _is_same_layout(p, t) || (isnothing(seen) ? (return false) : (seen[:moved] = true))
+    if ismutable(p) && !isnothing(seen)
+        # Pair storage as `zero_tangent` shares it: on 1.10 a `reshape` has its own tangent.
+        pid, tid = @static if VERSION >= v"1.11-rc4"
+            (_storage_id(p), _storage_id(t))
+        else
+            (p, t)
+        end
+        haskey(seen, tid) && return seen[tid] === pid
+        (pid === tid || exact && haskey(seen, pid)) && return false
+        get!(seen, pid, tid)
+        seen[tid] = pid
+    end
+    if p isa AbstractArray && t isa AbstractArray
+        size(p) == size(t) || return false
+        p isa _BuiltinArrays && !isbitstype(eltype(p)) || return true
+        return all(eachindex(p)) do i
+            !isassigned(p, i) ||
+                isassigned(t, i) && _is_reusable_tangent(seen, p[i], t[i], exact)
+        end
+    elseif @static VERSION >= v"1.11-rc4" ? p isa MemoryRef : false
+        return Core.memoryrefoffset(p) == Core.memoryrefoffset(t) &&
+               _is_reusable_tangent(seen, p.mem, t.mem, exact)
+    elseif p isa IdDict
+        return all(
+            ((k, v),) -> haskey(t, k) && _is_reusable_tangent(seen, v, t[k], exact), p
+        )
+    elseif t isa Union{Tangent,MutableTangent,Tuple,NamedTuple}
+        fields = t isa Union{Tangent,MutableTangent} ? getfield(t, :fields) : t
+        # Collect first: inference loses the field types if the recursive call indexes them.
+        pairs = ntuple(Val(nfields(p))) do n
+            isdefined(p, n) || return nothing, NoTangent()
+            return getfield(p, n), getfield(fields, n)
+        end
+        fits((pn, tn)) = is_init(tn) && _is_reusable_tangent(seen, pn, val(tn), exact)
+        return all(map(fits, pairs))
+    end
+    # A custom tangent type may have its own method, which takes an `IdDict`.
+    return !isnothing(seen)
+end
+
+# Whether a differentiable input shares memory with an array that the cache overwrites, so
+# would change while `f` reads it. An owned array inside a struct is not found.
+@noinline function _is_owned_by(xs::Tuple, buffers::Tuple)
+    # `map` first: on Julia 1.10, `any` over a tuple of mixed types dispatches at run time.
+    owned(x) =
+        tangent_type(typeof(x)) !== NoTangent &&
+        any(map(o -> ismutable(x) && x === o || Base.mightalias(x, o), buffers))
+    return any(map(owned, xs))
+end
+
 """
     tangent_dim(x)
 
 Number of real degrees of freedom in the tangent of `x`, in the order `basis_lifted!!` seeds
 them (complex values count real then imaginary). An object reached twice counts once.
 
-Throws an `ArgumentError` if `x` reaches one storage through two headers that both carry a
+Throws an `ArgumentError` if two distinct arrays in `x` share storage and both carry a
 derivative: a `reshape` or `vec`, an `Array` beside its own `Memory`, or a 1.11 `Memory`
-slice. Headers that carry none, such as empty arrays or `Any` arrays holding only integers,
-may share storage with each other and with a header that does. `CuArray`s that overlap only
-in part count separately.
+slice. Arrays that carry none, such as empty ones or `Any` arrays holding only integers, may
+share storage with any other. `CuArray`s that overlap only in part count separately.
 """
 function tangent_dim(x)
-    _shares_headers(x) && _throw_shared_headers()
+    _has_aliased_arrays(x) && _throw_aliased_arrays()
     return tangent_dim(zero_tangent(x), IdDict{Any,Any}())
 end
 # The two-argument methods count a tangent; custom tangent types extend them.
@@ -1056,7 +1189,7 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     gradient_chunk_size_auto = requested_chunk_size == 0
     rule = build_frule(fx...; config.debug_mode, config.silence_debug_messages)
     input_specs = map(ValueSpec, fx)
-    # Count without refusing shared headers, which `value_and_derivative!!` accepts.
+    # Count without refusing arrays that share storage; `value_and_derivative!!` takes them.
     gradient_chunk_size = let total_dof = tangent_dim(zero_tangent(fx), IdDict{Any,Any}())
         if gradient_chunk_size_auto
             min(total_dof, 8)
@@ -1076,40 +1209,37 @@ Returns a cache used with [`value_and_derivative!!`](@ref). See that function fo
     end
     gradient_seed =
         if gradient_chunk_size > 0 &&
-            tangent_type(typeof(f)) === NoTangent &&
+            (N == 1 || tangent_type(typeof(f)) === NoTangent) &&
             x isa (Tuple{Vector{T},Vararg{Vector{T}}} where {T<:IEEEFloat}) &&
             isconcretetype(eltype(x[1]))
             W = Val(gradient_chunk_size)
-            (zero_lifted(W, f), map(xi -> zero_lifted(W, similar(xi)), x), map(similar, x))
+            arg_seeds = map(xi -> zero_lifted(W, similar(xi)), x)
+            J = Ref(Matrix{eltype(x[1])}(undef, 0, 0))
+            f_seed = Ref{Union{Nothing,lifted_type(W, typeof(f))}}(nothing)
+            (f_seed, arg_seeds, map(similar, x), J)
         else
             nothing
         end
-    if config.friendly_tangents
-        input_tangents = tuple_map(zero_tangent, fx)
-        gradient_workspace = Ref{Union{Nothing,typeof(input_tangents)}}(nothing)
-        return ForwardCache(
-            rule,
-            input_tangents,
-            _copy_output(fx),
-            gradient_workspace,
-            gradient_chunk_size,
-            gradient_chunk_size_auto,
-            input_specs,
-            chunk_rule,
-            gradient_seed,
-        )
-    end
+    friendly = config.friendly_tangents
     return ForwardCache(
         rule,
-        nothing,
-        nothing,
-        _fcache_gradient_lazy_workspace_ref(typeof(fx)),
+        friendly ? tuple_map(zero_tangent, fx) : nothing,
+        friendly ? FriendlyTangentCache{AsPrimal}(_copy_output(fx)) : nothing,
         gradient_chunk_size,
         gradient_chunk_size_auto,
         input_specs,
         chunk_rule,
         gradient_seed,
     )
+end
+
+# Results a forward cache returns, and the copies its `Vector` sweeps restore `x` from.
+function _is_owned_by(xs::Tuple, cache::ForwardCache)
+    seed = getfield(cache, :gradient_seed)
+    seeded = isnothing(seed) ? () : (seed[3]..., last(seed)[], map(primal, seed[2])...)
+    dests = getfield(cache, :friendly_gradients)
+    friendly = isnothing(dests) ? () : dests.buffer
+    return _is_owned_by(xs, (friendly..., seeded...))
 end
 
 """
@@ -1121,23 +1251,20 @@ cache's chunk width.
 
 This overload exists so callers can prepare a forward cache once, then use it either for
 directional derivatives via [`value_and_derivative!!`](@ref) or full gradients.
+
+!!! warning
+    `cache` may own the returned gradients: copy them before calling again to keep them.
 """
 function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where {F,N}
     input_primals = (f, x...)
     _check_fits_cache(cache, input_primals)
-    native_gradients = let workspace = cache.gradient_workspace[]
-        if isnothing(workspace)
-            workspace = tuple_map(zero_tangent, input_primals)
-            cache.gradient_workspace[] = workspace
-            workspace
-        else
-            zeroed = tuple_map(set_to_zero!!, workspace)
-            cache.gradient_workspace[] = zeroed
-            zeroed
-        end
-    end
-    _shares_headers(f, x) && _throw_shared_headers()
-    total_dim = tangent_dim(input_primals)
+    _is_owned_by(input_primals, cache) && _throw_prepared_cache_error(:owned)
+    # Fresh per call: storage shared as the inputs share it now, sized as they are now.
+    native_gradients = Base.front(zero_tangent((input_primals..., 0.0)))
+    _has_aliased_arrays(f, x) && _throw_aliased_arrays()
+    total_dim = tangent_dim(native_gradients, IdDict{Any,Any}())
+    # Never scale a basis tangent by a derivative: `Inf * 0` puts NaN in the other entries.
+    derivatives = Vector{Float64}(undef, total_dim)
     saved = deep_copyto!!(IdDict{Any,Any}(), x)
     W = max(getfield(cache, :gradient_chunk_size), 1)
     local y
@@ -1149,43 +1276,41 @@ function value_and_gradient!!(cache::ForwardCache, f::F, x::Vararg{Any,N}) where
             p = input_primals[i]
             Lifted{typeof(p),W}(p, vs isa NoDual ? vs : vs[i])
         end
-        # Julia 1.10 crashes on `output = try` if the rule always throws, e.g. a missing one.
-        local output
-        try
-            output = value_and_derivative!!(cache, lifted...)
-        finally
-            # An in-place `f` must not compound across chunks or leak to the caller.
+        output = try
+            value_and_derivative!!(cache, lifted...)
+        catch
+            # Not `finally`: on an error, Julia 1.10 and 1.11 then copy `y`, and can crash if
+            # it is still unassigned (julia#66041).
             deep_copyto!!(x, saved)
+            rethrow()
         end
+        # An in-place `f` must not compound across chunks or leak to the caller.
+        deep_copyto!!(x, saved)
         if start == 1
             y = primal(output)
             y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
         end
         for k in 1:min(W, total_dim - start + 1)
-            # Not the lanes of `vs`: the rule may have written into those.
-            seed = basis_lifted!!(zero_lifted(Val(1), input_primals), (slots[k],))
-            lane = _scale(Float64(tangent(output, k)), last(unlift(seed)))
-            native_gradients = increment!!(native_gradients, lane)
+            derivatives[slots[k]] = tangent(output, k)
         end
     end
-
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
+    if total_dim > 0
+        seed = basis_lifted!!(zero_lifted(Val(1), input_primals), (derivatives,))
+        # Add, not assign: this throws if `f` shrank an array it captures.
+        native_gradients = increment!!(native_gradients, tangent(seed, 1))
     end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, input_primals)
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-    )
+
+    dests = cache.friendly_gradients
+    return y, tangent_to_friendly!!(dests, input_primals, native_gradients)
 end
 
 """
     deep_copyto!!(saved::IdDict{Any,Any}, x)
     deep_copyto!!(x::Tuple, saved::IdDict{Any,Any})
+    deep_copyto!!(x::Vector{T}, saved::Vector{T}) where {T<:IEEEFloat}
 
 Save the contents of the mutable objects reachable from `x` in `saved`, or write them back.
+For a float vector, `saved` is a copy of it.
 
 Like `copyto!`, this copies the second argument into the first, but it follows references as
 `deepcopy` does. Unlike `deepcopy`, it makes no second `x`: `saved` maps each object to a
@@ -1230,6 +1355,11 @@ function deep_copyto!!(x::Tuple, saved::IdDict{Any,Any})
     return x
 end
 
+function deep_copyto!!(x::Vector{T}, saved::Vector{T}) where {T<:IEEEFloat}
+    length(x) == length(saved) || resize!(x, length(saved))
+    return copyto!(x, saved)
+end
+
 # Scalar `value_and_gradient!!` fast path: a single width-1 forward evaluation. A
 # differentiable `f` carries degrees of freedom of its own, so it takes the generic path.
 @inline function value_and_gradient!!(
@@ -1243,83 +1373,108 @@ end
     y = primal(output)
     y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
     native_gradients = (NoTangent(), last(unlift(output)))
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, x))
-    return y,
-    tangent_to_primal_internal!!(
-        friendly_gradients,
-        native_gradients,
-        isbitstype(typeof(friendly_gradients)) ? NoCache() : IdDict{Any,Any}(),
-    )
+    return y, tangent_to_friendly!!(cache.friendly_gradients, (f, x), native_gradients)
 end
 
-# Same-type float `Vector`s with a non-differentiable `f` sweep cache-owned seeds without
-# allocating. Each chunk copies `x` into them, so an in-place `f` never reaches the caller.
+"""
+    zero_lifted!!(::Val{N}, x, s)
+
+Return a slot equal to `zero_lifted(Val(N), x)`, reusing the partials of `s` if they fit.
+`s` is `nothing` or a slot whose partials may be overwritten: use only the returned slot.
+Partials are reused for a `Vector` of the same layout, and otherwise only for the same `x`.
+"""
+zero_lifted!!(w::Val, x, ::Nothing) = zero_lifted(w, x)
+@inline function zero_lifted!!(w::Val{N}, x::P, s::Lifted{P,N}) where {N,P}
+    fits = P <: Vector || primal(s) === x
+    v = fits ? _zero_lifted_internal!!(w, x, tangent(s)) : nothing
+    return isnothing(v) ? zero_lifted(w, x)::typeof(s) : typeof(s)(x, v)
+end
+
+# The forward value `v` with zero partials, or `nothing` if they cannot be reused.
+@inline function _zero_lifted_internal!!(w::Val, x, v)
+    return isbits(v) ? _zero_dual_internal(w, x, NoCache()) : nothing
+end
+@inline function _zero_lifted_internal!!(w::Val, x, v::ImmutableDual)
+    fields = _zero_lifted_internal!!(w, x, v.fields)
+    return isnothing(fields) ? nothing : typeof(v)(fields)
+end
+@inline function _zero_lifted_internal!!(w::Val, x, v::PossiblyUninitTangent)
+    u = _zero_lifted_internal!!(w, x, val(v))
+    return isnothing(u) ? nothing : typeof(v)(u)
+end
+# Unrolled: a tuple of values that may each be `nothing` would allocate.
+@generated function _zero_lifted_internal!!(w::Val, x, v::Union{Tuple,NamedTuple})
+    vs = [Symbol(:v, i) for i in 1:fieldcount(v)]
+    steps = map(eachindex(vs), vs) do i, vi
+        quote
+            isdefined(x, $i) || return nothing
+            $vi = _zero_lifted_internal!!(w, getfield(x, $i), v[$i])
+            isnothing($vi) && return nothing
+        end
+    end
+    return Expr(:block, Expr(:meta, :inline), steps..., :(return $v(($(vs...),))))
+end
+@inline function _zero_lifted_internal!!(
+    ::Val, x, v::NDualArray{<:Any,W,<:Any,<:Array}
+) where {W}
+    block = getfield(v, :partials_block)
+    _is_same_layout(x, block, W) || return nothing
+    fill!(Nfwd._block_storage(block), zero(eltype(block)))
+    return typeof(v)(x, block)
+end
+
+# The slots must hold the caller's own vectors, which `f` may also reach as globals. The
+# cached slots keep copies to restore them from.
 function value_and_gradient!!(
     cache::ForwardCache, f::F, x1::Vector{T}, x_rest::Vararg{Vector{T},M}
 ) where {F,T<:IEEEFloat,M}
     xs = (x1, x_rest...)
     seed = getfield(cache, :gradient_seed)
-    generic = Tuple{ForwardCache,Any,Vararg{Any}}
-    # Separate seeds would hide from `f` that two vectors share a buffer. `mightalias` alone
-    # misses a repeated empty vector.
-    shared = any(
-        xs[i] === xs[j] || Base.mightalias(xs[i], xs[j]) for i in 1:(M + 1) for
-        j in 1:(i - 1)
+    seed isa Tuple && tangent_type(F) === NoTangent || return invoke(
+        value_and_gradient!!, Tuple{ForwardCache,Any,Vararg{Any}}, cache, f, xs...
     )
-    (seed isa Tuple && !shared) ||
-        return invoke(value_and_gradient!!, generic, cache, f, xs...)
+    _, arg_seeds, grad_bufs = seed
+    W = _lifted_width(first(arg_seeds))
+    ws = map(s -> Val(_lifted_width(s)), arg_seeds)
+    f_slot = Lifted{F,W}(f, NoDual())
     _check_fits_cache(cache, (f, xs...))
-    f_seed, arg_seeds, grad_bufs = seed
-    f_slot = typeof(f_seed)(f, tangent(f_seed))
-    W = _lifted_width(f_seed)
-    total_dim = sum(length, xs)
+    _is_owned_by((f, xs...), cache) && _throw_prepared_cache_error(:owned)
+    shared = _is_possibly_aliased(xs)
+    shared && _has_aliased_arrays(xs) && _throw_aliased_arrays()
+    # A repeated argument shares the slot, dimensions and gradient of its first position.
+    firsts = map(x -> findfirst(y -> y === x, xs)::Int, xs)
+    dims = ntuple(i -> firsts[i] == i ? length(xs[i]) : 0, Val(M + 1))
+    saved = map(s -> tangent(s).primal, arg_seeds)
+    foreach(copyto!, saved, xs)
+    total_dim = sum(dims)
     local y
-    for start in 1:W:total_dim
-        offset = 0
-        for i in 1:(M + 1)
-            nda = tangent(arg_seeds[i])
-            # A rule that resized a seed left its partials block out of step with `x`. The
-            # generic path cannot infer `y`; asserting its type keeps the return unboxed.
-            if length(nda.primal) != length(xs[i])
-                rt = Core.Compiler.return_type(
-                    getfield(cache, :chunk_rule),
-                    Tuple{typeof(f_slot),map(typeof, arg_seeds)...},
-                )
-                y, g = invoke(value_and_gradient!!, generic, cache, f, xs...)
-                return y::_lifted_primal_type(rt), g
+    try
+        for start in 1:W:total_dim
+            start > 1 && foreach(deep_copyto!!, xs, saved)
+            seeds = arg_seeds = map(zero_lifted!!, ws, xs, arg_seeds)
+            offset = 0
+            for i in 1:(M + 1)
+                basis_lifted!!(seeds[i], ntuple(k -> start + k - 1, Val(W)) .- offset)
+                offset += dims[i]
             end
-            copyto!(nda.primal, xs[i])
-            block = Nfwd._block_storage(getfield(nda, :partials_block))
-            fill!(block, zero(T))
-            for k in 1:W
-                elem = start + k - 1 - offset
-                1 <= elem <= length(xs[i]) &&
-                    (block[Nfwd._lane_index(nda, elem, k)] = one(T))
+            slots = shared ? map(i -> seeds[i], firsts) : seeds
+            output = __call_rule(getfield(cache, :chunk_rule), (f_slot, slots...))
+            y = primal(output)
+            y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
+            offset = 0
+            for i in 1:(M + 1)
+                for k in 1:W
+                    elem = start + k - 1 - offset
+                    1 <= elem <= dims[i] && (grad_bufs[i][elem] = tangent(output, k))
+                end
+                offset += dims[i]
             end
-            offset += length(xs[i])
         end
-        output = __call_rule(getfield(cache, :chunk_rule), (f_slot, arg_seeds...))
-        y = primal(output)
-        y isa IEEEFloat || throw_val_and_grad_ret_type_error(y)
-        offset = 0
-        for i in 1:(M + 1)
-            for k in 1:W
-                elem = start + k - 1 - offset
-                1 <= elem <= length(xs[i]) && (grad_bufs[i][elem] = tangent(output, k))
-            end
-            offset += length(xs[i])
-        end
+    finally
+        foreach(deep_copyto!!, xs, saved)
     end
-    native_gradients = (NoTangent(), grad_bufs...)
-    if isnothing(cache.input_tangents)
-        return y, native_gradients
-    end
-    friendly_gradients = _copy_to_output!!(cache.friendly_gradients, (f, xs...))
-    return y,
-    tangent_to_primal_internal!!(friendly_gradients, native_gradients, IdDict{Any,Any}())
+    native_gradients = (NoTangent(), map(i -> grad_bufs[i], firsts)...)
+    return y, tangent_to_friendly!!(cache.friendly_gradients, (f, xs...), native_gradients)
 end
 
 """
@@ -1335,7 +1490,7 @@ function value_and_derivative!!(
     cache::ForwardCache, f::Lifted, x::Vararg{Lifted,N}
 ) where {N}
     fx = (f, x...)
-    _check_fits_cache(cache, map(primal, fx))
+    _check_fits_cache(cache.input_specs, map(primal, fx))
     widths = map(_lifted_width, fx)
     all(==(1), widths) && return __call_rule(cache.rule, fx)
     W = getfield(cache, :gradient_chunk_size)
@@ -1361,46 +1516,36 @@ Tuples are used as inputs and outputs instead of `Lifted` slots to accommodate t
 
 !!! warning
     `cache` owns any mutable state returned by this function, meaning that mutable components of values returned by it will be mutated if you run this function again with different arguments. Therefore, if you need to keep the values returned by this function around over multiple calls to this function with the same `cache`, you should take a copy (using `copy` or `deepcopy`) of them before calling again.
+
+Friendly tangents are matched by storage, not by key or index: see [`Config`](@ref).
 """
 @inline function value_and_derivative!!(
-    cache::ForwardCache{<:Any,<:Tuple}, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
+    cache::ForwardCache, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
 ) where {M}
     fx = (f, x...)
-    input_primals = tuple_map(first, fx)
-    _check_fits_cache(cache, input_primals)
-    input_tangents = tuple_map(
-        primal_to_tangent!!, cache.input_tangents, tuple_map(last, fx)
-    )
-    output_primal, output_tangent = value_and_derivative!!(
-        cache.rule, tuple_map(tuple, input_primals, input_tangents)...
-    )
-    output_friendly_tangent = tangent_to_friendly!!(
-        friendly_tangent_cache(output_primal),
-        output_primal,
-        output_tangent,
-        _friendly_cache((output_primal,)),
-    )
-    return output_primal, output_friendly_tangent
-end
-
-@inline function value_and_derivative!!(
-    cache::ForwardCache{<:Any,Nothing}, f::Tuple{Any,Any}, x::Vararg{Tuple{Any,Any},M}
-) where {M}
-    fx = (f, x...)
-    input_primals = tuple_map(first, fx)
-    _check_fits_cache(cache, input_primals)
-    input_tangents = tuple_map(last, fx)
-    # `lift` reads a `NoTangent` for a differentiable primal as a zero derivative.
-    all(
-        tuple_map((x, dx) -> dx isa tangent_type(typeof(x)), input_primals, input_tangents)
-    ) || throw(
-        ArgumentError(
-            "Tangent types do not match primal types: got $(typeof(input_tangents)) for " *
-            "primals $(typeof(input_primals)). Supply internal tangents, e.g. " *
-            "`Mooncake.zero_tangent(x)`.",
-        ),
-    )
-    return value_and_derivative!!(cache.rule, fx...)
+    primals = tuple_map(first, fx)
+    dxs = tuple_map(last, fx)
+    _check_fits_cache(cache, primals)
+    if isnothing(cache.input_tangents)
+        # `lift` reads a `NoTangent` for a differentiable primal as a zero derivative.
+        all(tuple_map((p, dp) -> dp isa tangent_type(typeof(p)), primals, dxs)) || throw(
+            ArgumentError(
+                "Tangent types do not match primal types: got $(typeof(dxs)) for " *
+                "primals $(typeof(primals)). Supply internal tangents, e.g. " *
+                "`Mooncake.zero_tangent(x)`.",
+            ),
+        )
+        return value_and_derivative!!(cache.rule, fx...)
+    end
+    # The cached tangents share storage as the primals do, so conflicting directions for one
+    # object would overwrite each other there; `lift` refuses them in tangents of their own.
+    tangents = if _is_possibly_aliased(primals)
+        tuple_map(dx -> primal_to_tangent!!(zero_tangent(dx), dx), dxs)
+    else
+        tuple_map(primal_to_tangent!!, cache.input_tangents, dxs)
+    end
+    y, dy = value_and_derivative!!(cache.rule, tuple_map(tuple, primals, tangents)...)
+    return y, tangent_to_friendly!!(y, dy)
 end
 
 # `fwd_cache` is the derivative cache for `grad_f`. For non-primitive `f`, the compiled
@@ -1411,20 +1556,19 @@ end
 Cache type used by [`prepare_hvp_cache`](@ref) and [`prepare_hessian_cache`](@ref) for
 repeated Hessian-vector product and Hessian evaluations.
 """
-struct HVPCache{Tf,Tgrad_f,Tgrad_tangent,Tfwd_cache,TOS,THB}
+struct HVPCache{Tf,Tgrad_cache,Tgrad_f,Tgrad_tangent,Tfwd_cache,TOS,THB}
     f::Tf
+    # The reverse cache whose tangents `grad_f` writes; inputs are checked against it.
+    grad_cache::Tgrad_cache
     grad_f::Tgrad_f
-    # Pre-computed zero tangent for grad_f; the function is never perturbed, only x is.
-    # Safe to reuse because grad_f's closure environment is shape-stable for the lifetime
-    # of the cache: grad_cache mutates stored values between calls but does not change the
-    # closure/capture structure that zero_tangent depends on.
+    # Zero tangent of `grad_f`, reusable while its captures keep their shape. An HVP builds
+    # its own if a capture may share storage with an argument, whose direction it takes.
     grad_tangent::Tgrad_tangent
     fwd_cache::Tfwd_cache
     output_spec::TOS
     # Hessian-assembly buffers populated by `prepare_hessian_cache`, `nothing` for caches
     # built via `prepare_hvp_cache`. `value_gradient_and_hessian!!` writes into these.
-    # Single-arg layout: `(; H::Matrix, grad::Vector, v::Vector)`.
-    # Multi-arg layout:  `(; H_blocks::Tuple, grads::Tuple, vs::Tuple)`.
+    # Layout: `(; H_blocks::Tuple, grads::Tuple, vs::Tuple)`.
     hess_buffers::THB
 end
 
@@ -1505,6 +1649,7 @@ true
     f::F, x::Vararg{Any,N}; config=Config()
 ) where {F,N}
     N == 0 && throw(ArgumentError("prepare_hvp_cache requires at least one x argument"))
+    _has_aliased_arrays(f, x) && _throw_aliased_arrays()
     # Built even on the derived path, which bypasses `grad_cache.rule`: it validates that
     # `f` returns an `IEEEFloat` and supplies the tangent buffers and `output_spec` below.
     grad_cache = prepare_gradient_cache(f, x...; config)
@@ -1513,51 +1658,30 @@ true
     # the rule's forward-mode-compiled dual callables; letting `zero_tangent` re-derive
     # them leaks reverse-mode primitives (e.g. inlined `IdDict()`) into the forward IR.
     # `DerivedFoRRule{Nothing}` instead means `f` is itself a reverse-mode primitive: no
-    # derived rule to carry, so those branches below use `grad_cache.rule` directly.
+    # derived rule to carry, so `grad_f` uses `grad_cache.rule` directly.
     for_rule = compile_for_rule(f, x...; debug_mode=config.debug_mode)
 
-    # The derived branches capture only these buffers: capturing `grad_cache` would make
+    # `grad_f` captures only the rule and these buffers: capturing `grad_cache` would make
     # `zero_tangent(grad_f)` build dual callables over MistyClosure IR it never runs.
+    rule = for_rule isa DerivedFoRRule{Nothing} ? grad_cache.rule : for_rule
     tangents = grad_cache.tangents
-    grad_f = if N == 1
-        if for_rule isa DerivedFoRRule{Nothing}
-            y -> begin
-                val_and_grad = value_and_gradient!!(grad_cache, f, y)
-                (val_and_grad[1], val_and_grad[2][2])
-            end
-        else
-            y -> begin
-                inner_rule = get_inner_rrule(for_rule)
-                t_f, t_y = tangents
-                t_f = set_to_zero!!(t_f)
-                t_y = set_to_zero!!(t_y)
-                val, grad = __value_and_gradient!!(
-                    inner_rule, CoDual(f, t_f), CoDual(y, t_y)
-                )
-                (val, grad[2])
-            end
+    grad_f =
+        (ys...) -> begin
+            inner_rule = rule isa DerivedFoRRule ? get_inner_rrule(rule) : rule
+            fx = (f, ys...)
+            zeroed = zero_tangent!!(fx, tangents)
+            coduals = tuple_map(CoDual, fx, zeroed)
+            val, grad = __value_and_gradient!!(inner_rule, coduals...)
+            # Drop the gradient w.r.t. f itself (always index 1).
+            (val, N == 1 ? grad[2] : Base.tail(grad))
         end
-    else
-        if for_rule isa DerivedFoRRule{Nothing}
-            (ys...) -> begin
-                val_and_grad = value_and_gradient!!(grad_cache, f, ys...)
-                # Drop the gradient w.r.t. f itself (always index 1).
-                (val_and_grad[1], Base.tail(val_and_grad[2]))
-            end
-        else
-            (ys...) -> begin
-                inner_rule = get_inner_rrule(for_rule)
-                zeroed = tuple_map(set_to_zero!!, tangents)
-                coduals = tuple_map(CoDual, (f, ys...), zeroed)
-                val, grad = __value_and_gradient!!(inner_rule, coduals...)
-                # Drop the gradient w.r.t. f itself (always index 1).
-                (val, Base.tail(grad))
-            end
-        end
-    end
-    fwd_cache = prepare_derivative_cache(grad_f, x...; config)
+    # Always native: `value_and_hvp!!` converts friendly tangents outside the derivative.
+    (; debug_mode, silence_debug_messages, chunk_size) = config
+    native = Config(; debug_mode, silence_debug_messages, chunk_size)
+    fwd_cache = prepare_derivative_cache(grad_f, x...; config=native)
     return HVPCache(
         f,
+        grad_cache,
         grad_f,
         zero_tangent(grad_f),
         fwd_cache,
@@ -1568,12 +1692,6 @@ end
 
 function _make_hessian_buffers(::Type{T}, xs::Tuple) where {T}
     # `similar`/`zero_tangent` rather than `zeros`: GPU inputs need device-resident buffers.
-    if length(xs) == 1
-        x = xs[1]
-        n = length(x)
-        H = fill!(similar(x, n, n), zero(T))
-        return (; H, grad=zero_tangent(x), v=zero_tangent(x))
-    end
     ns = tuple_map(length, xs)
     nargs = length(xs)
     # H_blocks[k][j] = ∂²f/∂xk∂xj, shape ns[k] × ns[j]; block (k, j) receives columns
@@ -1586,34 +1704,23 @@ function _make_hessian_buffers(::Type{T}, xs::Tuple) where {T}
     return (; H_blocks, grads, vs)
 end
 
-@inline function _hessian_buffers(cache::HVPCache, nargs::Int)
-    buf = cache.hess_buffers
-    buf === nothing && throw(
-        ArgumentError(
-            "`cache` was not built with `prepare_hessian_cache`; rebuild via `prepare_hessian_cache(f, x...)` to use `value_gradient_and_hessian!!`",
-        ),
-    )
-    cached = haskey(buf, :vs) ? length(buf.vs) : 1
-    cached == nargs || throw(
-        ArgumentError(
-            "cache was prepared for $cached argument$(cached == 1 ? "" : "s") but called with $nargs; rebuild via `prepare_hessian_cache`",
-        ),
-    )
-    return buf
-end
-
 """
     value_and_hvp!!(cache::HVPCache, f, v, x...)
 
 Given a cache prepared by [`prepare_hvp_cache`](@ref), compute the gradient of `f` at
 `x...` and the Hessian-vector product `H v`.
 
-**Single argument:** `v` is the tangent direction; returns `(f(x), ∇f(x), H(x)v)`. For
-`f: Rⁿ → R` with `x::Vector{Float64}`, the gradient and HVP are `Vector{Float64}`.
+**Single argument:** `v` is the tangent direction, passed as `(v,)` if it is itself a tuple;
+returns `(f(x), ∇f(x), H(x)v)`. For `f: Rⁿ → R` with `x::Vector{Float64}`, the gradient and
+HVP are `Vector{Float64}`.
 
 **Multiple arguments:** `v` must be a tuple of tangent directions (one per argument);
 returns `(f(x...), (∇f_x1, ∇f_x2, ...), (h1, h2, ...))` where
 `hk = ∑_j (∂²f/∂xk∂xj) v[j]` is the joint Hessian-vector product for argument `xk`.
+
+If the cache was prepared with `config.friendly_tangents=true`, each direction has the type
+of its argument, and gradients and HVPs are returned as [`value_and_gradient!!`](@ref) does.
+Friendly tangents are matched by storage, not by key or index: see [`Config`](@ref).
 
 !!! warning
     `cache` must be the output of [`prepare_hvp_cache`](@ref), and `f` must be the same
@@ -1641,14 +1748,7 @@ true
 ```
 """
 @inline function value_and_hvp!!(cache::HVPCache, f::F, v, x1::T1) where {F,T1}
-    cache.f === f || throw(
-        ArgumentError("`f` must be the same function object used to construct `cache`")
-    )
-    _check_fits_cache(cache.fwd_cache, (cache.grad_f, x1))
-    (f_val, grad), (_, hvp) = value_and_derivative!!(
-        cache.fwd_cache, (cache.grad_f, cache.grad_tangent), (x1, v)
-    )
-    return f_val, grad, hvp
+    return value_and_hvp!!(cache, f, (v,), x1)
 end
 
 @inline function value_and_hvp!!(
@@ -1658,14 +1758,31 @@ end
     cache.f === f || throw(
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
-    input_primals = (cache.grad_f, all_x...)
-    _check_fits_cache(cache.fwd_cache, input_primals)
+    _check_fits_cache(cache.fwd_cache.input_specs, (cache.grad_f, all_x...))
+    _has_aliased_arrays(f, all_x) && _throw_aliased_arrays()
+    _check_fits_cache(cache.grad_cache, (f, all_x...))
+    # Refuses a resized capture, which `grad_tangent` would not fit either.
+    _is_reusable_tangent((f, all_x...), cache.grad_cache.tangents, true)
     length(v) == length(all_x) ||
         throw(ArgumentError("Expected one tangent direction per primal argument"))
+    friendly = !isnothing(cache.grad_cache.dests)
+    dxs = friendly ? tuple_map(dx -> primal_to_tangent!!(zero_tangent(dx), dx), v) : v
+    df = cache.grad_tangent
+    # Captures aliased with an argument receive its direction; other captures stay fixed.
+    # `value_and_derivative!!` refuses directions of the wrong type.
+    if _is_possibly_aliased((f, all_x...)) && dxs isa tangent_type(typeof(all_x))
+        lift(all_x, dxs)  # refuses conflicting directions
+        ds = Base.front(zero_tangent((cache.grad_f, all_x..., 0.0)))
+        df, dxs = first(ds), increment!!(Base.tail(ds), dxs)
+    end
     (f_val, grads), (_, hvps) = value_and_derivative!!(
-        cache.fwd_cache, (cache.grad_f, cache.grad_tangent), map(tuple, all_x, v)...
+        cache.fwd_cache, (cache.grad_f, df), map(tuple, all_x, dxs)...
     )
-    return f_val, grads, hvps
+    friendly || return f_val, grads, hvps
+    # The HVP is a tangent of the native gradient, so give it the gradient's type first.
+    hvps = tangent_to_primal_internal!!(_copy_output(grads), hvps, IdDict{Any,Any}())
+    xs = N == 0 ? x1 : all_x  # results for a single argument are not in a tuple
+    return f_val, tangent_to_friendly!!(xs, grads), tangent_to_friendly!!(xs, hvps)
 end
 
 """
@@ -1706,6 +1823,7 @@ Mooncake.value_gradient_and_hessian!!(cache, f, x)
     base = prepare_hvp_cache(f, x...; config)
     return HVPCache(
         base.f,
+        base.grad_cache,
         base.grad_f,
         base.grad_tangent,
         base.fwd_cache,
@@ -1743,42 +1861,73 @@ Jacobian is a dense matrix whose columns correspond to input coordinates.
     `cache` must be the output of [`prepare_derivative_cache`](@ref) or
     [`prepare_pullback_cache`](@ref), and `f` and `x` must match the types and shapes used
     to construct the cache.
+
+!!! warning
+    `cache` may own the returned value and Jacobian, and overwrite them on the next call:
+    copy them to keep them, or to pass them back in `f` or `x`. Use a separate cache per
+    task or thread if calls may overlap in time.
 """
 @unstable @inline function value_and_jacobian!!(
     cache::ForwardCache, f::F, x::DenseVector{<:IEEEFloat}
 ) where {F}
-    _check_fits_cache(cache, (f, x))
+    _check_fits_cache(cache.input_specs, (f, x))
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
-    x0 = copy(x)
+    _is_owned_by((f, x), cache) && _throw_prepared_cache_error(:owned)
     # The seed's type carries the width, which keeps the sweep type stable.
     seed = getfield(cache, :gradient_seed)
-    W = seed isa Tuple ? _lifted_width(first(seed)) : getfield(cache, :gradient_chunk_size)
+    x_seed = seed isa Tuple ? only(seed[2]) : nothing
+    W = isnothing(x_seed) ? getfield(cache, :gradient_chunk_size) : _lifted_width(x_seed)
+    x0 = isnothing(x_seed) ? copy(x) : copyto!(primal(x_seed), x)
     local y, J
+    joint = !(seed isa Tuple) || _is_possibly_aliased((f, x))
+    # Cache the slot of `f` again only if its arrays and `x` stay disjoint for the sweep:
+    # partials that share storage would do so even after the caller separates the arrays.
+    f_slot = joint ? nothing : first(seed)[]
+    joint || (first(seed)[] = nothing)
     for start_col in 1:W:total_dof
-        # One lift over `(f, x)` lets x's basis directions reach aliased captures in `f`.
-        vf, vx = tangent(zero_lifted(Val(W), (f, x)))
+        if !joint
+            zeroed = zero_lifted!!(Val(W), f, f_slot)
+            zeroed === f_slot || (f_slot = zeroed)  # assigning allocates
+            vf, x_seed = tangent(zeroed), zero_lifted!!(Val(W), x, x_seed)
+        else
+            # One lift over `(f, x)` lets x's directions reach aliased captures in `f`.
+            vf, vx = tangent(zero_lifted(Val(W), (f, x)))
+            x_seed = Lifted{typeof(x),W}(x, vx)
+        end
         cols = ntuple(lane -> start_col + lane - 1, Val(W))
-        x_seed = basis_lifted!!(Lifted{typeof(x),W}(x, vx), cols)
+        x_seed = basis_lifted!!(x_seed, cols)
         try
             output = value_and_derivative!!(cache, Lifted{F,W}(f, vf), x_seed)
             if start_col == 1
                 y = primal(output)
                 Ty = _check_float_vectors("value_and_jacobian!! output", x, y)
                 # Restoring `x` must not overwrite a value that shares its storage.
-                Base.mightalias(y, x) && (y = copy(y))
-                J = zeros(Ty, length(y), total_dof)
+                if seed isa Tuple && y === x && length(y) == total_dof
+                    y = copyto!(only(seed[3]), y)
+                elseif Base.mightalias(y, x)
+                    y = copy(y)
+                end
+                dims = (length(y), total_dof)
+                buffer = seed isa Tuple ? last(seed) : Ref(Matrix{Ty}(undef, dims))
+                size(buffer[]) == dims || (buffer[] = Matrix{Ty}(undef, dims))
+                J = buffer[]
             end
             _, chunk_dy = arrayify(output)
             for lane in 1:min(W, total_dof - start_col + 1)
                 copyto!(J, (cols[lane] - 1) * length(y) + 1, chunk_dy[lane], 1, length(y))
             end
-        finally
-            # An in-place `f` must not compound across chunks or leak to the caller.
+        catch
+            # Not `finally`, as in `value_and_gradient!!`.
             copyto!(x, x0)
+            rethrow()
         end
+        # An in-place `f` must not compound across chunks or leak to the caller.
+        copyto!(x, x0)
+        joint = joint || _is_possibly_aliased((f, x))
     end
+    joint || (first(seed)[] = f_slot)
     return y, J
 end
 
@@ -1786,48 +1935,43 @@ end
     cache::Cache, f::F, x::DenseVector{<:IEEEFloat}
 ) where {F}
     _check_fits_cache(cache, (f, x))
+    tangents = zero_tangent!!((f, x), cache.tangents)
     total_dof = length(x)
     total_dof > 0 ||
         throw(ArgumentError("value_and_jacobian!! requires a non-empty input vector"))
     y_cache = cache.y_cache
     Ty = _check_float_vectors("value_and_jacobian!! output", x, y_cache)
-    ȳ = zeros(Ty, length(y_cache))
-    J = zeros(Ty, length(ȳ), total_dof)
-    if isempty(ȳ)
-        y, _ = value_and_pullback!!(cache, ȳ, f, x)
-        return y, J
+    buffers = cache.jacobian
+    if !isassigned(buffers)
+        m = length(y_cache)
+        buffers[] = (Vector{Ty}(undef, m), Matrix{Ty}(undef, m, total_dof))
     end
-
-    ȳ[1] = one(Ty)
-    y, pb = value_and_pullback!!(cache, ȳ, f, x)
-    @inbounds J[1, :] .= pb[2]
-    ȳ[1] = zero(Ty)
-
-    @inbounds for row in 2:length(ȳ)
-        ȳ[row] = one(Ty)
-        _, pb = value_and_pullback!!(cache, ȳ, f, x)
+    ȳ, J = buffers[]
+    _is_owned_by((f, x), (J,)) && _throw_prepared_cache_error(:owned)
+    fill!(ȳ, zero(Ty))
+    local y
+    # An empty output still runs `f` once.
+    for row in 1:max(length(ȳ), 1)
+        isempty(ȳ) || (ȳ[row] = one(Ty))
+        row == 1 || (tangents = tuple_map(set_to_zero!!, tangents))
+        # `value_and_pullback!!` would allocate to check the inputs and convert `ȳ`.
+        coduals = tuple_map(CoDual, (f, x), tangents)
+        y, pb = __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache)
+        isempty(ȳ) && break
         J[row, :] .= pb[2]
         ȳ[row] = zero(Ty)
     end
-
     return y, J
 end
 
-@unstable function value_and_jacobian!!(cache::Union{Cache,ForwardCache}, f::F, x) where {F}
-    _check_float_vectors("value_and_jacobian!! input", x)
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports dense vector inputs; got $(typeof(x))"
-        ),
-    )
-end
-
 @unstable function value_and_jacobian!!(cache, f::F, x) where {F}
-    throw(
-        ArgumentError(
-            "value_and_jacobian!! only supports cache types Cache and ForwardCache"
-        ),
-    )
+    supported = if cache isa Union{Cache,ForwardCache}
+        _check_float_vectors("value_and_jacobian!! input", x)
+        "dense vector inputs; got $(typeof(x))"
+    else
+        "cache types Cache and ForwardCache"
+    end
+    throw(ArgumentError("value_and_jacobian!! only supports $supported"))
 end
 
 """
@@ -1881,89 +2025,66 @@ H
 ```
 """
 @unstable @inline function value_gradient_and_hessian!!(
-    cache::HVPCache, f::F, x1::T1
-) where {F,T1}
-    cache.f === f || throw(
-        ArgumentError("`f` must be the same function object used to construct `cache`")
-    )
-    buf = _hessian_buffers(cache, 1)
-    T = _check_float_vectors("Hessian input", x1)
-    H = buf.H
-    g = buf.grad
-    v = buf.v
-    n = length(x1)
-    # Buffer sizes are fixed at cache build time; reject mismatched inputs before
-    # indexing `v`/`H`, otherwise the sweep below raises a raw `BoundsError`.
-    n == length(v) || throw(
-        ArgumentError(
-            "input vector has length $n but cache was prepared for length $(length(v)); rebuild via `prepare_hessian_cache`",
-        ),
-    )
-    # Reset `v` in case a prior call threw between `v[i] = one(T)` and `v[i] = zero(T)`.
-    fill!(v, zero(T))
-    if n == 0
-        fval, _, _ = value_and_hvp!!(cache, f, v, x1)
-        return fval, g, H
-    end
-    local value
-    # `v[i] = one(T)` is scalar indexing and errors on CuArray; `copyto!` from this
-    # one-element host buffer serves `Vector` and `CuArray` alike.
-    e = Vector{T}(undef, 1)
-    for i in 1:n
-        e[1] = one(T)
-        copyto!(v, i, e, 1, 1)
-        fval, grad_alias, hvp = value_and_hvp!!(cache, f, v, x1)
-        if i == 1
-            value = fval
-            g .= grad_alias
-        end
-        @inbounds @views H[:, i] .= hvp
-        e[1] = zero(T)
-        copyto!(v, i, e, 1, 1)
-    end
-    return value, g, H
-end
-
-@unstable @inline function value_gradient_and_hessian!!(
     cache::HVPCache, f::F, x1::T1, xrest::Vararg{Any,N}
 ) where {F,T1,N}
     cache.f === f || throw(
         ArgumentError("`f` must be the same function object used to construct `cache`")
     )
     nargs = N + 1
-    buf = _hessian_buffers(cache, nargs)
+    buf = cache.hess_buffers
+    buf === nothing && throw(
+        ArgumentError(
+            "`cache` was not built with `prepare_hessian_cache`; rebuild via " *
+            "`prepare_hessian_cache(f, x...)` to use `value_gradient_and_hessian!!`",
+        ),
+    )
+    cached = length(buf.vs)
+    cached == nargs || throw(
+        ArgumentError(
+            "cache was prepared for $cached argument$(cached == 1 ? "" : "s") but called " *
+            "with $nargs; rebuild via `prepare_hessian_cache`",
+        ),
+    )
     all_xs = (x1, xrest...)
     T = _check_float_vectors("Hessian input", all_xs...)
     ns = tuple_map(length, all_xs)
     H_blocks = buf.H_blocks
     grads = buf.grads
     v = buf.vs
+    _is_owned_by((f, all_xs...), (grads..., Iterators.flatten(H_blocks)...)) &&
+        _throw_prepared_cache_error(:owned)
     # Buffer sizes are fixed at cache build time; reject mismatched inputs before
     # indexing `v[k]`/`H_blocks`, otherwise the sweep below raises a raw `BoundsError`.
     for k in 1:nargs
         ns[k] == length(v[k]) || throw(
             ArgumentError(
-                "argument $k has length $(ns[k]) but cache was prepared for length $(length(v[k])); rebuild via `prepare_hessian_cache`",
+                (N == 0 ? "input vector" : "argument $k") *
+                " has length $(ns[k]) but cache was prepared for length " *
+                "$(length(v[k])); rebuild via `prepare_hessian_cache`",
             ),
         )
     end
     # Reset each `v[k]` in case a prior call threw between `v[k][i] = one(T)` and
     # `v[k][i] = zero(T)`.
     tuple_map(vk -> fill!(vk, zero(T)), v)
+    # Results for a single argument are not in tuples.
+    gradient, hessian = N == 0 ? (grads[1], H_blocks[1][1]) : (grads, H_blocks)
     if all(==(0), ns)
         fval, _, _ = value_and_hvp!!(cache, f, v, all_xs...)
-        return fval, grads, H_blocks
+        return fval, gradient, hessian
     end
     local value
     first_iter = true
-    # One-hot writes via a reused host buffer + `copyto!` (see single-arg method above).
+    # `v_i[i] = one(T)` is scalar indexing and errors on CuArray; `copyto!` from this
+    # one-element host buffer serves `Vector` and `CuArray` alike.
     e = Vector{T}(undef, 1)
     for argidx in 1:nargs
         v_i = v[argidx]
         for i in 1:ns[argidx]
             e[1] = one(T)
             copyto!(v_i, i, e, 1, 1)
-            fval, gs_alias, hvps = value_and_hvp!!(cache, f, v, all_xs...)
+            fval, gs, hs = value_and_hvp!!(cache, f, v, all_xs...)
+            gs_alias, hvps = N == 0 ? ((gs,), (hs,)) : (gs, hs)
             if first_iter
                 value = fval
                 tuple_map((g, a) -> (g .= a), grads, gs_alias)
@@ -1974,5 +2095,5 @@ end
             copyto!(v_i, i, e, 1, 1)
         end
     end
-    return value, grads, H_blocks
+    return value, gradient, hessian
 end

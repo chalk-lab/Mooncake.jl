@@ -1,14 +1,34 @@
+# Threads
+#
+# Threads are hard for automatic differentiation in general, not only for Mooncake: a
+# program free of data races can still race once differentiated.
+#
+# Reverse mode raises an error. Any reverse-mode tool must handle two problems:
+# - Reads become writes: threads that only read `x` all add to its one gradient, and can
+#   lose updates.
+# - The reverse pass uses data protected by a lock after the lock is released.
+#
+# Forward mode avoids both and supports `Threads.@threads`. Its risks come from how Mooncake
+# stores derivatives:
+# - Lost derivatives, silently: one tuple holds the derivatives of all fields of a mutable
+#   struct, and storing any field rewrites it. Threads that store different fields of one
+#   struct must hold a lock.
+# - Crashes on aarch64: a reader could see a pointer before its object. Release fences
+#   prevent this, but rely on hardware load ordering that Julia does not guarantee.
+#
+# Creating a `Task` raises an error in both modes.
+
+const _Lock = Union{ReentrantLock,Threads.SpinLock}
 # `lock` sets `locked_by`, so a tangent built from the fields would go stale.
 tangent_type(::Type{ReentrantLock}) = NoTangent
-@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},ReentrantLock}
-function frule!!(f::Lifted{<:Union{typeof(lock),typeof(unlock)}}, l::Lifted{ReentrantLock})
+@is_primitive MinimalCtx Tuple{Union{typeof(lock),typeof(unlock)},_Lock}
+function frule!!(f::Lifted{<:Union{typeof(lock),typeof(unlock)}}, l::Lifted{<:_Lock})
     return zero_derivative(f, l)
 end
-function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{ReentrantLock})
+function rrule!!(::CoDual{<:Union{typeof(lock),typeof(unlock)}}, ::CoDual{<:_Lock})
     return error(
-        "Reverse mode does not support `lock` or `unlock` of a `ReentrantLock`: the " *
-        "pullback would use the protected data after the lock is released. " *
-        "Use forward mode.",
+        "Reverse mode does not support `lock` or `unlock`: the pullback would use the " *
+        "protected data after the lock is released. Use forward mode.",
     )
 end
 

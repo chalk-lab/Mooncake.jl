@@ -29,6 +29,9 @@ _copy(x::P) where {P<:PossiblyUninitTangent} = is_init(x) ? P(_copy(x.tangent)) 
 @inline is_init(t::PossiblyUninitTangent) = isdefined(t, :tangent)
 is_init(t) = true
 
+# `is_init` holds for any `NoTangent`, even if the primal field is undefined.
+@inline has_derivative(t) = is_init(t) && val(t) !== NoTangent()
+
 @unstable @inline val(x::PossiblyUninitTangent) =
     (!is_init(x) && error("Uninitialised"); x.tangent)
 @inline val(x) = x
@@ -1390,6 +1393,7 @@ caches instead.
 | Immutable struct with fields and standard `Tangent` | `NamedTuple` of per-field caches *(composite)* |
 | `Tuple` | `Tuple` of per-element caches *(composite)* |
 | `AbstractArray` with non-float eltype whose `tangent_type` is not `NoTangent` | `Array` of per-element caches via `map` *(composite)* |
+| As above, but with a non-array tangent (e.g. a view) | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
 | Mutable struct with fields and standard `MutableTangent` | `FriendlyTangentCache{AsMutableFields}` — per-field `NamedTuple` at runtime *(non-composite, internal mode)* |
 | `AbstractDict` | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
 | `LinearAlgebra.Adjoint` / `Transpose` over a differentiable parent eltype | `FriendlyTangentCache{AsPrimal}` *(non-composite)* |
@@ -1443,8 +1447,6 @@ live in `src/rules/linear_algebra.jl`.
                 :(friendly_tangent_cache(getfield(x, $i)))
             else
                 # Field may be undefined: guard with isdefined to avoid UndefRefError.
-                # The AsRaw non-composite mode with a nothing buffer is safe because tangent_to_friendly!!
-                # returns dest[$i] as-is when both the primal and tangent fields are undefined.
                 :(
                     if isdefined(x, $i)
                         friendly_tangent_cache(getfield(x, $i))
@@ -1465,10 +1467,15 @@ live in `src/rules/linear_algebra.jl`.
     # Resolve element tangents at runtime so later methods remain visible.
     if P <: AbstractArray && !(eltype(P) <: FloatOrComplex)
         return quote
-            if tangent_type(eltype(P)) == NoTangent
+            if tangent_type(P) == NoTangent || tangent_type(eltype(P)) == NoTangent
                 friendly_tangent_cache_internal(x)
-            else
+            elseif !(tangent_type(P) <: AbstractArray)
+                FriendlyTangentCache{AsPrimal}(_copy_output(x))
+            elseif _all_assigned(x)
                 map(friendly_tangent_cache, x)
+            else
+                dest = similar(map(friendly_tangent_cache, x[1:0]), size(x))
+                _map_if_assigned!(friendly_tangent_cache, dest, x)
             end
         end
     end
@@ -1527,6 +1534,7 @@ end
 
 """
     tangent_to_friendly!!(dest, primal, tangent, c::MaybeCache)
+    tangent_to_friendly!!(dests, primals::Tuple, tangents::Tuple)
     tangent_to_friendly!!(primal, tangent)
 
 Translate a Mooncake tangent to a user-facing gradient.
@@ -1534,6 +1542,9 @@ Translate a Mooncake tangent to a user-facing gradient.
 The 4-argument form dispatches on the [`FriendlyTangentCache`](@ref) mode stored in `dest`
 (or recurses into a `NamedTuple` / `AbstractArray` dest tree).  `c` is an `IdDict` or
 `NoCache` used to handle aliased mutable buffers across a single call.
+
+The 3-argument form creates a fresh `c` for the arguments of one call. It returns `tangents`
+unchanged if `dests` is `nothing`, as in a cache prepared without friendly tangents.
 
 The 2-argument form is a convenience wrapper: it calls [`friendly_tangent_cache`](@ref) to
 build `dest` and creates a fresh cache `c`, then delegates to the 4-argument form.
@@ -1670,7 +1681,7 @@ end
                     c,
                 )
             else
-                dest[$i]
+                NoTangent()
             end
         )
     end
@@ -1683,7 +1694,7 @@ end
         # Immutable struct tangents are Tangent wrappers with .fields.
         field_exprs = map(1:n) do i
             quote
-                if is_init(tangent.fields[$i])
+                if isdefined(primal, $i) && is_init(tangent.fields[$i])
                     tangent_to_friendly!!(
                         dest[$i], getfield(primal, $i), val(tangent.fields[$i]), c
                     )
@@ -1691,8 +1702,7 @@ end
                     # PossiblyUninitTangent with isInit=false: field had zero contribution.
                     # If the primal field is defined, convert a canonical zero tangent so the
                     # return type is consistent with the initialised path.  If the primal
-                    # field is also undefined, fall back to returning the cache entry as-is
-                    # (the field cannot be meaningfully represented as a friendly value).
+                    # field is undefined, return NoTangent().
                     $(zero_field_exprs[i])
                 end
             end
@@ -1740,7 +1750,21 @@ end
 @unstable function tangent_to_friendly!!(
     dest::AbstractArray, primal::AbstractArray, tangent::AbstractArray, c::MaybeCache
 )
-    return map((d, p, t) -> tangent_to_friendly!!(d, p, t, c), dest, primal, tangent)
+    f = (d, p, t) -> tangent_to_friendly!!(d, p, t, c)
+    _all_assigned(primal) && return map(f, dest, primal, tangent)
+    y = similar(map(f, dest[1:0], primal[1:0], tangent[1:0]), size(primal))
+    # A bits entry, e.g. `(; a=0.0)`, cannot stay unassigned, so zero it.
+    isbitstype(eltype(y)) && fill!(reinterpret(UInt8, vec(y)), 0x00)
+    for i in eachindex(primal)
+        isassigned(primal, i) && (y[i] = f(dest[i], primal[i], tangent[i]))
+    end
+    return y
+end
+
+@inline function tangent_to_friendly!!(dests, primals::Tuple, tangents::Tuple)
+    isnothing(dests) && return tangents
+    c = isbitstype(typeof(primals)) ? NoCache() : IdDict{Any,Any}()
+    return tangent_to_friendly!!(dests, primals, tangents, c)
 end
 
 # 2-arg convenience: builds dest + cache from the primal, then delegates.
@@ -1898,7 +1922,10 @@ end
         # Mutable type: set fields one by one if initialized
         ttp_exprs = map(1:fieldcount(P)) do n
             return quote
-                if is_init(tx.fields[$n])
+                t = tx.fields[$n]
+                # A reused cache can hold a zero derivative for a field that is now
+                # undefined.
+                if has_derivative(t) && (isdefined(x, $n) || !iszero(_dot(t, t)))
                     isdefined(x, $n) || error(
                         "The field #$($n) of a tangent of type $(typeof(tx)) is initialized " *
                         "but the corresponding primal field is not.",
@@ -1940,7 +1967,11 @@ end
         ninit = CC.datatype_min_ninitialized(P)
         ex = :(return $(Expr(:new, P, ttp_exprs[1:fieldcount(P)]...)))
         for n in (fieldcount(P) - 1):-1:ninit
-            cond = :(is_init(tx.fields[$(n + 1)]))
+            # `is_init` holds for an undefined field that has no derivative. Leave it
+            # undefined, unless a later field has a derivative.
+            rest = [:(has_derivative(tx.fields[$m])) for m in (n + 1):fieldcount(P)]
+            keep = Expr(:||, :(isdefined(x, $(n + 1))), rest...)
+            cond = :(is_init(tx.fields[$(n + 1)]) && $keep)
             expr = :(return $(Expr(:new, P, ttp_exprs[1:n]...)))
             ex = Expr(:if, cond, ex, expr)
         end
@@ -1977,10 +2008,6 @@ end
                         ),
                     )
                 else
-                    is_init(tx.fields[$n]) && error(
-                        "The field #$($n) of an object of type $(typeof(x)) is " *
-                        "not initialized but the corresponding tangent field is.",
-                    )
                     $T_field_expr()
                 end
             end
@@ -2050,6 +2077,7 @@ tangents, but they're unable to check that [`increment!!`](@ref) is correct in a
         ([3.0, 2.0], Vector{Float64}),
         (Float64[], Vector{Float64}),
         ([1, 2], Vector{NoTangent}),
+        (Vector{Symbol}(undef, 1), Vector{NoTangent}),
         ([[1.0], [1.0, 2.0]], Vector{Vector{Float64}}),
         (setindex!(Vector{Vector{Float64}}(undef, 2), [1.0], 1), Vector{Vector{Float64}}),
         (setindex!(Vector{Vector{Float64}}(undef, 2), [1.0], 2), Vector{Vector{Float64}}),
@@ -2085,6 +2113,7 @@ tangents, but they're unable to check that [`increment!!`](@ref) is correct in a
         TestResources.StructFoo(6.0),
         TestResources.MutableFoo(6.0, [1.0, 2.0]),
         TestResources.MutableFoo(6.0),
+        Dict(:a => 5.0), # Unused key slots are undefined, but not their tangents.
         TestResources.StructNoFwds(5.0),
         TestResources.StructNoRvs([5.0]),
         TestResources.TypeStableMutableStruct{Float64}(5.0, 3.0),

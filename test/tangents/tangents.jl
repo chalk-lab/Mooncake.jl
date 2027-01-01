@@ -307,6 +307,32 @@ using DispatchDoctor: allow_unstable
         @test Mooncake.tangent_to_friendly!!(S, tx_S) == tx_S_data
     end
 
+    @testset "undefined fields" begin
+        struct UndefFields{T}
+            a::Float64
+            b::String
+            c::T
+            UndefFields{T}(a) where {T} = new{T}(a)
+        end
+        mutable_p = TestResources.TypeStableMutableStruct{String}(0.0)
+        for p in (UndefFields{Nothing}(0.0), mutable_p)
+            t = zero_tangent(p)
+            @test Mooncake.tangent_to_friendly!!(p, t).b === NoTangent()
+            @test Mooncake.tangent_to_primal_internal!!(p, t, IdDict()) === p
+            @test Mooncake.primal_to_tangent_internal!!(t, p, IdDict()) === t
+        end
+        p = TestResources.TypeStableMutableStruct{Vector{Float64}}(3.0)
+        t = zero_tangent(TestResources.TypeStableMutableStruct{Vector{Float64}}(0.0, [5.0]))
+        @test !isdefined(Mooncake.tangent_to_primal_internal!!(p, t, IdDict()), :b)
+        t.fields.b.tangent[1] = 1.0
+        @test_throws ErrorException Mooncake.tangent_to_primal_internal!!(p, t, IdDict())
+        # Dropping `b` would lose the derivative of `c`.
+        p = UndefFields{Float64}(3.0)
+        @test_throws UndefRefError Mooncake.tangent_to_primal_internal!!(
+            p, zero_tangent(p), IdDict()
+        )
+    end
+
     @testset "friendly tangents of custom and non-differentiable structs are raw" begin
         for p in (1 => 2, first(methods(sin)), 1.0 + 2.0im, TwicePrecision(1.0, 1e-17))
             t = zero_tangent(p)

@@ -136,6 +136,18 @@ end
         @test g[2][3] == [7.0]
     end
 
+    # Not a row: `test_rule` builds new reverse tangents, which a prepared cache reuses.
+    @testset "reverse cache refuses a grown capture" begin
+        call(w, x) = w(x)
+        b = [1.0]
+        w = FW(Gain(b))
+        cache = Mooncake.prepare_gradient_cache(call, w, 2.0)
+        push!(b, 2.0)
+        @test_throws Mooncake.PreparedCacheError Mooncake.value_and_gradient!!(
+            cache, call, w, 2.0
+        )
+    end
+
     # Not a row: `test_rule` drops a `CoDual`'s tangent when it expects a throw.
     @test_throws "different callable" Mooncake.rrule!!(
         Mooncake.CoDual(FW(Gain(7.0)), Mooncake.zero_tangent(FW(Gain(3.0)))),

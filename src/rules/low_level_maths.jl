@@ -64,9 +64,9 @@ for (f, derivative) in _complex_derivatives
             y = $f(x)
             a = $derivative
             dx = ntuple(k -> tangent(z, k), Val(N))
-            a isa Tuple || return _lift_from_lanes(y, Nfwd._pt_guarded_scale(dx, a))
+            a isa Tuple || return lift_lanes(y, Nfwd._pt_guarded_scale(dx, a))
             dys = map(ai -> Nfwd._pt_guarded_scale(dx, ai), a)
-            return _lift_from_lanes(y, ntuple(k -> map(d -> d[k], dys), Val(N)))
+            return lift_lanes(y, ntuple(k -> map(d -> d[k], dys), Val(N)))
         end
         function rrule!!(::CoDual{typeof($f)}, z::CoDual{Complex{P}}) where {P<:IEEEFloat}
             x = primal(z)
@@ -93,7 +93,7 @@ function frule!!(
     dx = ntuple(k -> oftype(y, tangent(z, k)), Val(N))
     dq = ntuple(k -> oftype(y, tangent(p, k)), Val(N))
     dy = map(+, Nfwd._pt_guarded_scale(dx, a), Nfwd._pt_guarded_scale(dq, b))
-    return _lift_from_lanes(y, dy)
+    return lift_lanes(y, dy)
 end
 function rrule!!(
     ::CoDual{typeof(Base._cpow)},

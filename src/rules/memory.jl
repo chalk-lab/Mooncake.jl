@@ -120,7 +120,7 @@ function primal_to_tangent_internal!!(
 ) where {T}
     haskey(c, x) && return c[x]::Memory{T}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end
@@ -259,7 +259,7 @@ function primal_to_tangent_internal!!(
 ) where {T,N}
     haskey(c, x) && return c[x]::Array{T,N}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do tn, xn
+    return _map_if_assigned!(t, x, t) do xn, tn
         return primal_to_tangent_internal!!(tn, xn, c)
     end
 end
@@ -306,6 +306,7 @@ function frule!!(
     src::Lifted{MemoryRef{P},<:Any,<:MemoryRef},
     n::Lifted{Int},
 ) where {P}
+    _fence_inline_store(eltype(tangent(dest)))
     unsafe_copyto!(primal(dest), primal(src), primal(n))
     unsafe_copyto!(tangent(dest), tangent(src), primal(n))
     return dest
@@ -494,9 +495,7 @@ end
     ordering = _val(primal(_ordering))
     bc = _val(primal(_boundscheck))
     y = memoryrefget(primal(x), ordering, bc)
-    v = tangent(x)
-    dy = memoryref_isassigned(v, ordering, bc) ? memoryrefget(v, ordering, bc) : nothing
-    return _read_lifted(Val(Nw), y, dy, x, (ordering, bc))
+    return _read_lifted(Val(Nw), y, memoryrefget(tangent(x), ordering, bc))
 end
 @inline function rrule!!(
     ::CoDual{typeof(lmemoryrefget)},
@@ -554,7 +553,6 @@ end
     args::Vararg{Lifted,K},
 ) where {Nw,P,K}
     y = memoryrefnew(primal(x), map(primal, args)...)
-    Nfwd._check_block(tangent(x))
     block = getfield(tangent(x), :partials_block)
     return Lifted{MemoryRef{P},Nw}(
         y, NDualMemoryRef{P,Nw,Memory{P}}(y, block, memoryrefoffset(y))
@@ -637,6 +635,7 @@ end
     ::Lifted{Val{ordering}},
     ::Lifted{Val{boundscheck}},
 ) where {Nw,ordering,boundscheck}
+    _fence_inline_store(eltype(tangent(x)))
     memoryrefset!(primal(x), primal(value), ordering, boundscheck)
     memoryrefset!(tangent(x), tangent(value), ordering, boundscheck)
     return value
@@ -788,7 +787,7 @@ end
         ::CoDual{typeof(Core.memorynew)}, ::CoDual{Type{Memory{P}}}, n::CoDual{Int}
     ) where {P}
         x = Core.memorynew(Memory{P}, primal(n))
-        dx = Core.memorynew(Memory{tangent_type(P)}, primal(n))
+        dx = zero_tangent_internal(x, NoCache())
         return CoDual(x, dx), NoPullback((NoRData(), NoRData(), NoRData()))
     end
 end

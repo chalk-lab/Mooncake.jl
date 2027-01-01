@@ -301,5 +301,9 @@ end
         @test H ≈ [6.0 0.0; 0.0 6.0]
     end
 
+    grow(x) = push!(Float64[], x[1]^2)[1]
+    @test value_and_hvp!!(prepare_hvp_cache(grow, [3.0]), grow, [1.0], [3.0]) ==
+        (9.0, [6.0], [2.0])
+
     @test Mooncake.tangent_type(typeof(get_interpreter(ForwardMode))) == Mooncake.NoTangent
 end

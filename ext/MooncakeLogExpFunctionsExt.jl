@@ -19,7 +19,7 @@ import Mooncake:
     NoRData,
     nan_tangent_guard,
     arrayify,
-    _lift_from_lanes
+    lift_lanes
 using Mooncake.Nfwd: NDual, _promote_matching_nduals
 
 # ── NDual performance fixes ───────────────────────────────────────────────────
@@ -205,7 +205,7 @@ function frule!!(
     _x, _dxs = arrayify(x)
     y = logsumexp(_x; primal(kwargs)...)
     w = exp.(_x .- y)
-    return _lift_from_lanes(y, map(_dx -> sum(_dx .* w; primal(kwargs)...), _dxs))
+    return lift_lanes(y, map(_dx -> sum(_dx .* w; primal(kwargs)...), _dxs))
 end
 function frule!!(
     ::Lifted{typeof(logsumexp),N}, x::Lifted{<:AbstractArray{P},N}
@@ -220,7 +220,7 @@ function frule!!(
         end
         return dy
     end
-    return _lift_from_lanes(y, dys)
+    return lift_lanes(y, dys)
 end
 function rrule!!(
     ::CoDual{typeof(Core.kwcall)},

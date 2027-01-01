@@ -306,17 +306,14 @@ There may be no cache: `cache` and `dict` are `nothing`, or `NoCache()` in the s
 Inside a larger value the same method receives an `IdDict`, so accept both.
 In `_lift_internal`, call `_check_seed!(cache, x, 0, ẋ)` before returning a cached slot, or a second, conflicting seed is dropped silently.
 `tangent_dim` and `_basis_lifted_internal!!` must visit entries in the same order.
-In your own rules, build the slot of a part read from V with the second form of [`_read_lifted`](@ref).
 
 These methods are optional:
 
 | Method                                                    | Define it when                                                 | Without it                                                    |
 |-----------------------------------------------------------|----------------------------------------------------------------|---------------------------------------------------------------|
 | `_seed_eq(a, b, seen)`                                    | `==` on the tangent compares identity, as for a mutable struct | `lift` refuses equal but distinct seeds for one object        |
-| [`_read_lifted(::Val{N}, x, v)`](@ref _read_lifted)       | Your rules read an array or number of `x` directly from V      | Silent: a constant replaced between calls keeps its old value |
 | `_slot_primal(x, v)`                                      | Your V holds the primal itself                                 | Silent: slot and V can hold different primals                 |
 | `_storage_id(x)`, with a call to [`_visit_storage`](@ref) | `P` is an array type whose storage another array can share     | Silent: `tangent_dim` counts shared entries twice             |
-| `_store_v!(v, name, child)`                               | Your V is mutable                                              | A replaced field of a constant is rebuilt at each read        |
 | `zero_dual`, `uninit_dual`, `randn_dual`                  | The fallback's fresh cache costs too much                      | They call the `_internal` methods with a fresh cache          |
 
 A new array type represented by an `NDualArray` also needs the block layout functions of `src/nfwd/Nfwd.jl`; the CUDA extension is the example to follow.

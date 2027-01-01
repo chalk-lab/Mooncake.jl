@@ -56,8 +56,18 @@ end
 @zero_derivative MinimalCtx Tuple{Type{Float16},Any,RoundingMode}
 @zero_derivative MinimalCtx Tuple{typeof(==),Type,Type}
 
-# Optional rule to avoid unnecessary allocations on Julia 1.10
-@zero_derivative DefaultCtx Tuple{typeof(count),Any,Any}
+# Primitive only if `f` cannot write to anything with a derivative, captured or iterated.
+function _is_primitive(
+    ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{T}
+) where {T<:Tuple{typeof(count),Any,Any}}
+    T isa DataType || return false
+    _, F, X = T.parameters
+    E = X <: Union{StridedArray,BitArray} ? eltype(X) : X
+    R = Union{Regex,Base.RegexMatchIterator}
+    return all(P -> P <: R || fdata_type(tangent_type(P)) === NoFData, (F, E))
+end
+frule!!(c::Lifted{typeof(count)}, f::Lifted, x::Lifted) = zero_derivative(c, f, x)
+rrule!!(c::CoDual{typeof(count)}, f::CoDual, x::CoDual) = zero_adjoint(c, f, x)
 
 # Logging: String-related primitive rules
 using Base: getindex, getproperty
@@ -188,6 +198,7 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiab
                 ]
             end,
         ),
+        (false, :stability_and_allocs, nothing, count, isfinite, view([1.0, -2.0], 1:2)),
 
         # Rules to make string-related functionality work properly.
         (false, :stability, nothing, string, 'H'),
@@ -289,8 +300,37 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
         @show x
     end
 
+    function count_prints(x)
+        n = 0.0
+        s = sprint(io -> foreach(e -> (n += 1.0; print(io, e)), 1:3))
+        return x * n * length(s)
+    end
+
+    function read_printed(io, s, x)
+        seekstart(io)
+        print(io, s)
+        return x * io.data[100]
+    end
+
     test_cases = vcat(
         Any[
+            # `count` callbacks that write to a captured or an iterated `Ref`.
+            (
+                false,
+                :none,
+                nothing,
+                x -> (r=Ref(x); count(_ -> (r[] *= 2; true), 1:2); r[]),
+                5.0,
+            ),
+            (
+                false,
+                :none,
+                nothing,
+                x -> (r=Ref(x); count(e -> (e[] *= 2; true), [r]); r[]),
+                5.0,
+            ),
+            (false, :none, (mode=ForwardMode,), x -> x * count(r"a", "banana"), 5.0),
+
             # Package loading internals: Module can't be deepcopied, so test via closures
             # that capture the module and take a differentiable Float64 arg instead.
             (false, :none, nothing, (x) -> (Base.PkgId(Base); x), 1.0),
@@ -315,6 +355,10 @@ function derived_rule_test_cases(rng_ctor, ::Val{:avoiding_non_differentiable_co
             (false, :none, nothing, testloggingmacro7, rand(1:100)),
             (false, :none, nothing, testloggingmacro8, rand(1:100)),
             (false, :none, nothing, testloggingmacro9, rand(1:100)),
+
+            # Reads after a zero-derivative call must see the state it changed.
+            (false, :none, nothing, count_prints, 2.0),
+            (true, :none, (mode=ForwardMode,), read_printed, IOBuffer(), "a"^100, 2.0),
         ],
     )
     return test_cases, Any[]

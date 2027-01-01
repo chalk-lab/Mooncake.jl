@@ -19,7 +19,7 @@
 @is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
 function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(px), map(sum, dxs))
+    return lift_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
     dx = x.dx
@@ -36,7 +36,7 @@ function frule!!(
     ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
 ) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(px), map(sum, dxs))
+    return lift_lanes(sum(px), map(sum, dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, x::CoDual{ContiguousSubVector{P}}
@@ -55,7 +55,7 @@ function frule!!(
     ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
 ) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
+    return lift_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
 end
 function rrule!!(
     ::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:Array{P}}
@@ -78,8 +78,8 @@ function frule!!(
     C = uninit_lifted(Val(N), pA * pB)
     if N > 1
         dC = Array{P,3}(undef, size(pA, 1), N, size(pB, 2))
-        mul!(matrixify(dC, 'L'), pA, matrixify(laneify(B), 'L'))
-        return unlaneify!(C, _add_product!(dC, 'L', true, laneify(A), pB))
+        mul!(matrixify(dC, 'L'), pA, matrixify(lane_gather(B), 'L'))
+        return lane_scatter!(C, _add_product!(dC, 'L', true, lane_gather(A), pB))
     end
     dA, dB = tangent_view(A, 1), tangent_view(B, 1)
     dC = tangent_view(C, 1)
@@ -101,26 +101,6 @@ function rrule!!(
     end
     return CoDual(C, dC), matmul_pb!!
 end
-
-# `StridedArray` admits `AbstractGPUArray <: DenseArray`; the scalar loops and `arrayify`
-# need `Array` or `Memory` storage, so other dense arrays fall back to stdlib `mul!`.
-const _CPUDenseArray = @static VERSION < v"1.11-" ? Array : Union{Array,Memory}
-const _CPUContiguousArray = Union{
-    _CPUDenseArray,Base.StridedFastContiguousSubArray{T,N,<:_CPUDenseArray} where {T,N}
-}
-const _CPUReinterpretArray =
-    Base.StridedReinterpretArray{T,N,<:_CPUContiguousArray} where {T,N}
-const _CPUReshapedArray = Base.StridedReshapedArray{
-    T,N,<:Union{_CPUContiguousArray,_CPUReinterpretArray}
-} where {T,N}
-const _CPUStridedArray{T,N} = Union{
-    Array{T,N},
-    Base.StridedSubArray{
-        T,N,<:Union{_CPUDenseArray,_CPUReinterpretArray,_CPUReshapedArray}
-    },
-    _CPUReinterpretArray{T,N},
-    _CPUReshapedArray{T,N},
-}
 
 const _CPUStridedOrAdjTransMatrix{T} = Union{
     _CPUStridedArray{T,2},
@@ -215,7 +195,7 @@ end
     C, A, B = primal(c), primal(a), primal(b)
     pa, pb = primal(alpha), primal(beta)
     if N == 1 || B isa AbstractVector
-        sC, sA, sB = lane_scratch(c), lane_scratch(a), lane_scratch(b)
+        sC, sA, sB = lane_buffer(c), lane_buffer(a), lane_buffer(b)
         for k in 1:N
             dCk = lane_gather!(sC, c, k)
             dC = B isa AbstractVector && dCk isa AbstractMatrix ? view(dCk, :, 1) : dCk
@@ -229,15 +209,15 @@ end
                     dC[i] += db * C[i]
                 end
             end
-            lane_scatter!(sC, c, k)
+            lane_scatter!(c, sC, k)
         end
     else
-        dC = iszero(pb) ? Array{T,3}(undef, size(C, 1), N, size(C, 2)) : laneify(c)
-        mul!(matrixify(dC, 'L'), A, matrixify(laneify(b), 'L'), pa, pb)
-        _add_product!(dC, 'L', pa, laneify(a), B)
+        dC = iszero(pb) ? Array{T,3}(undef, size(C, 1), N, size(C, 2)) : lane_gather(c)
+        mul!(matrixify(dC, 'L'), A, matrixify(lane_gather(b), 'L'), pa, pb)
+        _add_product!(dC, 'L', pa, lane_gather(a), B)
         pa isa Bool || _add_multiples!(dC, alpha, () -> A * B)
         pb isa Bool || _add_multiples!(dC, beta, () -> C)
-        unlaneify!(c, dC)
+        lane_scatter!(c, dC)
     end
     mul!(C, A, B, pa, pb)
     return c
@@ -436,7 +416,7 @@ function frule!!(
             g(primal(δ), _coef_tangent(x, k))
         _coef_rdata(y, dy)
     end
-    return _lift_from_lanes(y, dys)
+    return lift_lanes(y, dys)
 end
 function rrule!!(::CoDual{typeof(_add_scaled)}, c::CoDual, x::CoDual, δ::CoDual)
     pc, px, d = primal(c), primal(x), primal(δ)
@@ -454,7 +434,7 @@ end
 @is_primitive DefaultCtx Tuple{typeof(permutedims),Matrix{P}} where {P<:IEEEFloat}
 function frule!!(::Lifted{typeof(permutedims)}, x::Lifted{<:Matrix{P}}) where {P<:IEEEFloat}
     px, dxs = arrayify(x)
-    return _lift_from_lanes(permutedims(px), map(permutedims, dxs))
+    return lift_lanes(permutedims(px), map(permutedims, dxs))
 end
 function rrule!!(::CoDual{typeof(permutedims)}, x::CoDual{<:Matrix{P}}) where {P<:IEEEFloat}
     px, dx = arrayify(x)

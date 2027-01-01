@@ -149,11 +149,15 @@ end
     N = length(Tfdata.parameters)
     quote
         processed_fdata = Base.Cartesian.@ntuple(
-            $nfield, n -> let
+            $nfield,
+            n -> let
                 F = fdata_field_type(P, n)
                 if n <= $N
                     data = __get_data(P, x, fdata, n)
                     F <: PossiblyUninitTangent ? F(data) : data
+                elseif ismutabletype(P) && isbitstype(fieldtype(P, n))
+                    # The field holds garbage, so its tangent must be zeroed.
+                    F(zero_tangent_internal(Ref{fieldtype(P, n)}()[], NoCache()))
                 else
                     F()
                 end

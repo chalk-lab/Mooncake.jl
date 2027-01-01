@@ -112,12 +112,12 @@ A forward rule at width `N` reads each argument lane by lane and assembles its r
   returns the primal with the views of all lanes. Above width 1 a CPU lane has `N` times
   the primal's stride, which suits loops and broadcasts but not BLAS or LAPACK.
 - `lane_gather!(s, x, k)` returns lane `k` with the strides of the primal. Allocate its
-  storage once, before the loop over lanes, with `s = lane_scratch(x)`. An in-place rule
-  writes a modified lane back with `lane_scatter!(s, x, k)`. At width 1 nothing is copied.
-- `laneify(x)` copies all lanes into one dense `(rows, N, cols)` array `S`.
+  storage once, before the loop over lanes, with `s = lane_buffer(x)`. An in-place rule
+  writes a modified lane back with `lane_scatter!(x, s, k)`. At width 1 nothing is copied.
+- `lane_gather(x)` copies all lanes into one dense `(rows, N, cols)` array `S`.
   `matrixify(S, side)` views it as a matrix, so that one BLAS call acts on every lane, and
-  `unlaneify!(x, S)` writes the lanes back.
-- `_lift_from_lanes(y, dys)` builds the slot of a new result `y` from the tuple `dys` of
+  `lane_scatter!(x, S)` writes the lanes back.
+- `lift_lanes(y, dys)` builds the slot of a new result `y` from the tuple `dys` of
   its `N` directional derivatives, each a tangent of `y`.
 
 ## Customising Friendly Gradients

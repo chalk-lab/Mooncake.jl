@@ -21,7 +21,7 @@ import Mooncake:
     RData,
     Tangent,
     _fields,
-    _lift_from_lanes,
+    lift_lanes,
     arrayify,
     frule!!,
     increment!!,
@@ -92,7 +92,7 @@ function frule!!(
     dy = ntuple(Val(N)) do k
         ((abs2(z) - one(P)) * dd.σ.partials[k] - z * (tangent(x, k) - dd.μ.partials[k])) / dp.σ
     end
-    return _lift_from_lanes(y, dy)
+    return lift_lanes(y, dy)
 end
 function rrule!!(
     ::CoDual{typeof(logpdf)}, d::CoDual{Normal{P}}, x::CoDual{P}
@@ -264,7 +264,7 @@ function frule!!(
         end
         (2 * acc - y * dd.Σ.fields.value.partials[k]) / variance
     end
-    return _lift_from_lanes(y, dy)
+    return lift_lanes(y, dy)
 end
 function rrule!!(
     ::CoDual{typeof(sqmahal)}, d::CoDual{<:ScalMvNormal{P}}, x::CoDual{<:DenseVec{P}}
@@ -328,7 +328,7 @@ function frule!!(
         end
         -P(0.5) * acc
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(logpdf)}, d::CoDual{<:DiagMvNormal{P}}, x::CoDual{<:DenseVec{P}}
@@ -403,7 +403,7 @@ function frule!!(
         end
         acc
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(logpdf)}, d::CoDual{<:NormalProduct{P,N}}, x::CoDual{Array{P,N}}
@@ -493,7 +493,7 @@ function frule!!(
         end
         acc
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(logpdf)},
@@ -639,7 +639,7 @@ function frule!!(
         end
         -P(0.5) * acc
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(loglikelihood)}, d::CoDual{<:DiagMvNormal{P}}, x::CoDual{Matrix{P}}
@@ -799,7 +799,7 @@ function frule!!(
         end
         -P(0.5) * acc
     end
-    return _lift_from_lanes(y, lanes)
+    return lift_lanes(y, lanes)
 end
 function rrule!!(
     ::CoDual{typeof(loglikelihood)}, d::CoDual{<:IsoMvNormal{P}}, x::CoDual{Matrix{P}}
@@ -943,7 +943,7 @@ function frule!!(
             )
         )
     end
-    return _lift_from_lanes(y, dy)
+    return lift_lanes(y, dy)
 end
 function rrule!!(
     ::CoDual{typeof(loglikelihood)}, d::CoDual{<:CholeskyMvNormal{P}}, x::CoDual{Matrix{P}}

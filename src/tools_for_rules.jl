@@ -562,7 +562,7 @@ function frule!!(
             tangent(t, k)
         end
     end
-    return _lift_from_lanes(nan_tangent_guard(primal(dy), primal(t)), dt)
+    return lift_lanes(nan_tangent_guard(primal(dy), primal(t)), dt)
 end
 
 """
@@ -633,58 +633,47 @@ single width-`Nw` output slot. Since each lane recomputes the primal, imported f
 must be deterministic and have no hidden state.
 """
 function frule_wrapper(fargs::Vararg{Lifted,Nargs}) where {Nargs}
-    return _frule_wrapper(Val(_lifted_width(fargs[1])), fargs)
+    return _frule_wrapper(CRC.frule, Val(_lifted_width(fargs[1])), fargs)
 end
 
 function frule_wrapper(
-    fkw::Lifted{typeof(Core.kwcall)}, fargs::Vararg{Lifted,Nargs}
+    fkw::Lifted{typeof(Core.kwcall)}, kwargs::Lifted, fargs::Vararg{Lifted,Nargs}
 ) where {Nargs}
-    return _frule_wrapper_kw(Val(_lifted_width(fkw)), fargs)
+    kw = primal(kwargs)
+    call(args...) = Core.kwcall(kw, CRC.frule, args...)
+    return _frule_wrapper(call, Val(_lifted_width(fkw)), fargs)
 end
 
-@inline function _frule_wrapper(::Val{1}, fargs)
+# `call` is `CRC.frule`, with any keywords already bound.
+@inline function _frule_wrapper(call::F, ::Val{1}, fargs) where {F}
     tangents = tuple_map(to_cr_tangent ∘ last ∘ unlift, fargs)
-    Ω, dΩ = CRC.frule(tangents, tuple_map(primal, fargs)...)
+    Ω, dΩ = call(tangents, tuple_map(primal, fargs)...)
     return lift(Ω, mooncake_tangent(Ω, dΩ))
 end
 
-@inline function _frule_wrapper(::Val{Nw}, fargs) where {Nw}
+@inline function _frule_wrapper(call::F, ::Val{Nw}, fargs) where {F,Nw}
     primals = tuple_map(primal, fargs)
     lanes = ntuple(Val(Nw)) do k
-        CRC.frule(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
+        # Out of line, a lane's call can box its arguments.
+        @inline
+        call(tuple_map(s -> to_cr_tangent(tangent(s, k)), fargs), primals...)
     end
     Ω = lanes[1][1]
-    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
-end
-
-@inline function _frule_wrapper_kw(::Val{1}, fargs)
-    primals = map(primal, fargs)
-    tangents = map(to_cr_tangent ∘ last ∘ unlift, fargs[2:end])
-    Ω, dΩ = Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
-    return lift(Ω, mooncake_tangent(Ω, dΩ))
-end
-
-@inline function _frule_wrapper_kw(::Val{Nw}, fargs) where {Nw}
-    primals = map(primal, fargs)
-    rest = fargs[2:end]
-    lanes = ntuple(Val(Nw)) do k
-        tangents = map(s -> to_cr_tangent(tangent(s, k)), rest)
-        Core.kwcall(primals[1], CRC.frule, tangents, primals[2:end]...)
-    end
-    Ω = lanes[1][1]
-    return _lift_from_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
+    return lift_lanes(Ω, ntuple(k -> mooncake_tangent(Ω, lanes[k][2]), Val(Nw)))
 end
 
 """
-    _lift_from_lanes(y, dys::NTuple{N})
+    lift_lanes(y, dys::NTuple{N})
 
-Return the width-`N` slot of `y` whose lane `k` is `dys[k]`, a reverse-mode tangent of `y`.
+Return the width-`N` [`Lifted`](@ref) slot of `y`, where lane `k` is a copy of `dys[k]`, a
+reverse-mode tangent of `y`. The slot holds `y` itself, not a copy.
 
-So `tangent(slot, k) == dys[k]`; `NoTangent()` in every lane is a zero direction. The slot
-aliases `y` and copies the lanes. `y` is a real or complex number, a dense array of them, or
-a tuple of these; [`lift`](@ref) accepts more types, at width 1.
+`y` is an IEEE or BFloat16 number, a complex IEEE number, a dense array of these, or a
+(nested) tuple of them. Any `y` is allowed if every lane is `NoTangent()`, which gives a
+zero derivative. Other types, and lanes whose axes differ from those of `y`, throw. At
+width 1, [`lift`](@ref) accepts more types.
 """
-@inline function _lift_from_lanes(y::P, dys::NTuple{N,Any}) where {P,N}
+@inline function lift_lanes(y::P, dys::NTuple{N,Any}) where {P,N}
     return Lifted{P,N}(y, _dual_from_lanes(dual_type(Val(N), P), y, dys))
 end
 
@@ -723,9 +712,9 @@ function _dual_from_lanes(::Type, y, ::Tuple{NoTangent,Vararg{NoTangent,M}}) whe
     return tangent(zero_lifted(Val(M + 1), y))
 end
 _dual_from_lanes(::Type{NoDual}, ::Tuple, ::Tuple{Tuple,Vararg{Tuple}}) = NoDual()
-function _dual_from_lanes(::Type, y::P, dys::NTuple{N,Tuple}) where {P<:Tuple,N}
-    v = map((yi, lanes...) -> tangent(_lift_from_lanes(yi, lanes)), y, dys...)
-    (_max_array_headers(P) < 2 || _separate_storage(y)) && return v
+function _dual_from_lanes(::Type, y::Tuple, dys::NTuple{N,Tuple}) where {N}
+    v = map((yi, lanes...) -> tangent(lift_lanes(yi, lanes)), y, dys...)
+    _is_possibly_aliased(y) || return v
     # Positions over one storage must share partials, as in `zero_lifted` but not `zero_dual`;
     # `lift` refuses lanes that differ there.
     foreach(dy -> lift(y, dy), dys)
@@ -734,7 +723,7 @@ end
 # Width 1's `lift` accepts more shapes, so say which ones a wider result may have.
 @noinline function _dual_from_lanes(::Type, y, ::Tuple)
     msg =
-        "`_lift_from_lanes` supports results that are " *
+        "`lift_lanes` supports results that are " *
         "real or complex IEEE-float scalars, dense `Array`s of those, tuples of those, " *
         "or fully non-differentiable; got an unsupported result of type $(typeof(y)) " *
         "(`@from_chainrules` rules reach this at chunk width > 1). " *
@@ -742,15 +731,6 @@ end
     return throw(ArgumentError(msg))
 end
 
-# Whether no two positions of `y` can share storage. A value that might hold an array
-# elsewhere, such as a `Ref` or a `CuArray`, gives `false`.
-function _separate_storage(y::Tuple)
-    all(yi -> isbits(yi) || yi isa Array{<:FloatOrComplex}, y) || return false
-    owners = map(yi -> yi isa Array ? _storage_id(yi) : nothing, y)
-    return all(eachindex(y)) do i
-        owners[i] === nothing || all(j -> owners[i] !== owners[j], 1:(i - 1))
-    end
-end
 # Copy the partials of `v` into the storage of `z`, a zero V of the same value. Only a value
 # whose lanes are all `NoTangent` reaches the last method without being isbits.
 _copy_lanes!(z::Tuple, v::Tuple) = map(_copy_lanes!, z, v)
@@ -764,6 +744,17 @@ _copy_lanes!(z, v) = isbits(v) ? v : z
 function construct_frule_wrapper_def(arg_names, arg_types, where_params)
     body = Expr(:call, frule_wrapper, arg_names...)
     return construct_frule_def(arg_names, arg_types, where_params, body)
+end
+
+# Storage shared by several output positions holds their summed cotangent. The first position
+# takes it and later ones get zero, so the `rrule` must read them all.
+# Other containers are copied whole, so `[(y, y)]` silently doubles the gradient.
+take_cotangent!(t) = (c=deepcopy(t); set_to_zero!!(t); c)
+take_cotangent!(t::Union{Tuple,NamedTuple,Array{<:Array}}) = map(take_cotangent!, t)
+function take_cotangent!(t::Union{Tangent,MutableTangent})
+    c = typeof(t)(map(take_cotangent!, t.fields))
+    t isa MutableTangent && set_to_zero!!(t)
+    return c
 end
 
 """
@@ -801,7 +792,8 @@ function rrule_wrapper(fargs::Vararg{CoDual,N}) where {N}
     function pb!!(y_rdata)
 
         # Construct tangent w.r.t. output.
-        cr_tangent = to_cr_tangent(tangent(y_fdata, y_rdata))
+        t = tangent(y_fdata, y_rdata)
+        cr_tangent = to_cr_tangent(t isa AbstractArray{<:Number} ? t : take_cotangent!(t))
 
         # Run reverse-pass using ChainRules.
         cr_dfargs = cr_pb(cr_tangent)
@@ -825,7 +817,8 @@ function rrule_wrapper(::CoDual{typeof(Core.kwcall)}, fargs::Vararg{CoDual,N}) w
     function pb!!(y_rdata)
 
         # Construct tangent w.r.t. output.
-        cr_tangent = to_cr_tangent(tangent(y_fdata, y_rdata))
+        t = tangent(y_fdata, y_rdata)
+        cr_tangent = to_cr_tangent(t isa AbstractArray{<:Number} ? t : take_cotangent!(t))
 
         # Run reverse-pass using ChainRules.
         cr_dfargs = cr_pb(cr_tangent)

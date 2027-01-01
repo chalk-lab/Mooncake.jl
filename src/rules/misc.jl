@@ -149,7 +149,7 @@ for order in ((), (:order,))
             tangent(x) isa NoDual && return zero_lifted(Val(Nw), primal_field)
             _check_field_storage(primal(x), tangent(x))
             V_i = _get_lifted_field(tangent(x), f)
-            return _read_lifted(Val(Nw), primal_field, V_i, x, f, $(order...))
+            return _read_lifted(Val(Nw), primal_field, V_i)
         end
         # NDualRef stores partials separately, so field reads must rebuild the scalar V.
         @inline function frule!!(
@@ -170,16 +170,9 @@ end
 @inline _check_field_storage(p::Array, V::Array) = Nfwd._check_storage(
     length(V), 1, length(p)
 )
-# Every read refreshes a stale `ImmutableDual`, so a field the primal defines is set.
-@inline _get_lifted_field(V::ImmutableDual, name) = val(
+@inline _get_lifted_field(V::Union{ImmutableDual,MutableDual}, name) = val(
     getfield(getfield(V, :fields), name)
 )
-# A field defined after the `MutableDual` was built is unset; `nothing` rebuilds it at zero,
-# so a global's field written in differentiated code via another use is lost (unsupported).
-@inline function _get_lifted_field(V::MutableDual, name)
-    f = getfield(getfield(V, :fields), name)
-    return is_init(f) ? val(f) : nothing
-end
 @static if VERSION >= v"1.11-rc4"
     @inline function _get_lifted_field(
         V::Nfwd.NDualArray{T,N,D,A}, name::Union{Symbol,Int}
@@ -203,7 +196,6 @@ end
     ) where {T,N}
         name = name isa Int ? fieldname(typeof(V.primal), name) : name
         name === :ptr || return NoDual()
-        Nfwd._check_block(V)
         ref = NDualMemoryRef{T,N,Memory{T}}(
             Core.memoryrefnew(V.primal), getfield(V, :partials_block), 1
         )
@@ -359,25 +351,28 @@ end
     return lsetfield_rrule(value, name, x)
 end
 
+# Storing one field rewrites the tangents of all fields. Threads that store different fields
+# of one struct must therefore hold a lock, or one thread's derivative is lost.
 function lsetfield_frule(
     value::Lifted{P,N,V}, ::Lifted{Val{name}}, x::Lifted
 ) where {P,N,V,name}
     setfield!(primal(value), name, primal(x))
     if V <: MutableDual
+        tv = tangent(value)
         nm = name isa Int ? fieldname(P, name) : name
-        _setfield_tangent!(tangent(value), nm, tangent(x))
+        NT = fieldtype(V, :fields)
+        F = fieldtype(NT, nm)
+        v_i = F <: PossiblyUninitTangent ? F(tangent(x)) : tangent(x)
+        # Fence before reading `fields`: a delay between that read and the store below makes
+        # losing another thread's store to another field likelier. Numbers need no fence.
+        isbitstype(F) || _fence_inline_store(NT)
+        # `merge` narrows abstract fields; convert back to the stored NamedTuple type.
+        fields = convert(NT, merge(getfield(tv, :fields), NamedTuple{(nm,)}((v_i,))))
+        # That conversion can box a value for an abstract field, after the first fence.
+        isconcretetype(F) || _fence_inline_store(NT)
+        setfield!(tv, :fields, fields)
     end
     return x
-end
-@inline _coerce_backing_field(::Type{F}, v) where {F<:PossiblyUninitTangent} = F(v)
-@inline _coerce_backing_field(::Type, v) = v
-@inline function _setfield_tangent!(tv::MutableDual, nm, vx)
-    nt = getfield(tv, :fields)
-    v_i = _coerce_backing_field(fieldtype(typeof(nt), nm), vx)
-    # setfield! does not convert, and NamedTuple is invariant: merge narrows
-    # abstract fields, so convert back to the stored NamedTuple type.
-    setfield!(tv, :fields, convert(typeof(nt), merge(nt, NamedTuple{(nm,)}((v_i,)))))
-    return nothing
 end
 
 function lsetfield_rrule(
@@ -448,7 +443,9 @@ function frule!!(::Lifted{typeof(sort),N}, x::Lifted{Vector{T},N,<:NDualArray}) 
     p = sortperm(primal(x))
     y = primal(x)[p]
     dy = NDualArray{T,N,1,Vector{T}}(y)
-    copyto!(getfield(dy, :partials_block), view(Nfwd._covered_block(tangent(x)), :, p))
+    copyto!(
+        getfield(dy, :partials_block), view(getfield(tangent(x), :partials_block), :, p)
+    )
     return Lifted{Vector{T},N}(y, dy)
 end
 
@@ -638,6 +635,17 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
             (interface_only, :none, nothing, lsetfield!, primal, Val(name), args[n]) for
             (n, name) in enumerate(names)
         ]
+    end
+
+    # Reading `b` must throw: the slot's partials belong to the array it replaced.
+    throws = (; err=ArgumentError, msg="no longer matches its forward derivative storage")
+    opts = (; mode=ForwardMode, chunk_size=1, throws)
+    for wrap in (identity, x -> view(x, :))
+        foo = MutableFoo(5.0)
+        foo.b = wrap([1.0])
+        stale = zero_lifted(Val(1), foo)
+        foo.b = wrap([1.0])
+        push!(specific_test_cases, (false, :none, opts, lgetfield, stale, Val(:b)))
     end
 
     test_cases = vcat(

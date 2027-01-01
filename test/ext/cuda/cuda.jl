@@ -179,6 +179,14 @@ end
             v, w = Mooncake.tangent(Mooncake.lift((x, z), (dx, dz)))
             fill!(getfield(v, :partials_block), 3.0)
             @test Array(getfield(w, :partials_block)) == [3.0 + 3.0im;;]
+            g2(a, b) = sum(a .* b)
+            for cache in (
+                Mooncake.prepare_derivative_cache(g2, x, x),
+                Mooncake.prepare_gradient_cache(g2, x, x),
+            )
+                _, (_, da, db) = Mooncake.value_and_gradient!!(cache, g2, x, x)
+                @test Array(da) == Array(db) == [2.0, 4.0]
+            end
             # A captured `part` may overlap the captured `x`, but not the argument.
             part = view(x, 1:1)
             f = a -> sum(a) * sum(x) * sum(part)
@@ -294,6 +302,29 @@ end
             x = CuArray(Float32[1, 2])
             y = CuArray(Float32[3, 4])
             @test Mooncake._dot((x, x), (y, y)) == Float64(real(dot(x, y)))
+        end
+
+        # `test_rule` cannot express these: `deepcopy` gives every `CuArray` its own buffer.
+        @testset "CuArrays over one device window share a tangent" begin
+            f((a, b)) = (a .*= 2; sum(b))
+            x = CuArray(Float32[1, 2, 3, 4])
+            z = CuArray(ComplexF32[1 + 2im, 3 + 4im])
+            @testset for (xs, dxs) in (
+                ((x, reshape(x, 2, 2)), ([2, 2, 2, 2], [2 2; 2 2])),
+                ((z, reinterpret(Float32, z)), ([2 + 2im, 2 + 2im], [2, 2, 2, 2])),
+                ((view(x, 1:2), view(x, 3:4)), ([0, 0], [1, 1])),
+            )
+                cache = Mooncake.prepare_gradient_cache(f, xs)
+                _, (_, grads) = Mooncake.value_and_gradient!!(cache, f, xs)
+                @test map(Array, grads) == dxs
+            end
+            shared, distinct = (x, reshape(x, 2, 2)), (x, CuArray(Float32[1 3; 2 4]))
+            @testset for (xs, ys) in ((shared, distinct), (distinct, shared))
+                cache = Mooncake.prepare_gradient_cache(f, xs)
+                @test_throws Mooncake.PreparedCacheError Mooncake.value_and_gradient!!(
+                    cache, f, ys
+                )
+            end
         end
 
         rng = StableRNG(123)
@@ -919,6 +950,7 @@ end
             # sum(f, ::CuComplexArray) — ComplexF32 variant
             case(_sum_f_cx_abs2, _rand(rng, ComplexF32, 16)),
             # GPU broadcasts on complex CuArrays
+            case(x -> sqrt.(x), CuArray(ComplexF32[4, 2 + 1im])),
             case(_bcast_cx_abs2, _rand(rng, ComplexF64, 16)),
             case(_bcast_cx_sin_re, _rand(rng, ComplexF64, 16)),
             case(_bcast_cx_mul_re, _rand(rng, ComplexF64, 16), _rand(rng, ComplexF64, 16)),
@@ -1807,6 +1839,18 @@ end
                 Mooncake.lift(norm, Mooncake.NoTangent()), Mooncake.lift(x, dx)
             )
             @test Mooncake.tangent(d, 1) == real(dot(x, dx)) / norm(x)
+        end
+
+        # A complex leaf has two partials per element, both infinite here at zero.
+        root(z) = sqrt(real(z) + imag(z))
+        roots(x) = sum(y -> sum(root.(y)) + sum(root, y), (x, complex.(x)))
+        @testset "zero seeds at an infinite derivative" begin
+            x = CuArray([0.0, 4.0])
+            grad(cache, f) = Array(Mooncake.value_and_gradient!!(cache, f, x)[2][2])
+            fwd = grad(Mooncake.prepare_derivative_cache(roots, x), roots)
+            @test !isfinite(fwd[1]) && fwd[2] == 1
+            zeroed(x) = 0.0 * roots(x)
+            @test iszero(grad(Mooncake.prepare_gradient_cache(zeroed, x), zeroed))
         end
 
         @testset "unsafe_free! frule!! / rrule!!" begin

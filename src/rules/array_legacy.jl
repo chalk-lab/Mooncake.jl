@@ -74,7 +74,7 @@ function primal_to_tangent_internal!!(
 ) where {P,N}
     haskey(c, x) && return c[x]::Array{tangent_type(P),N}
     c[x] = t
-    return _map_if_assigned!(t, t, x) do txn, xn
+    return _map_if_assigned!(t, x, t) do xn, txn
         return primal_to_tangent_internal!!(txn, xn, c)
     end
 end
@@ -84,28 +84,25 @@ end
 @zero_derivative MinimalCtx Tuple{Type{<:Array{T,N}},typeof(undef),NTuple{N}} where {T,N}
 
 # Shared vectors cannot be resized: detaching their tangent buffer loses reverse gradients.
-# Julia 1.10 jl_array_t stores isshared in bit 14 after data and length.
 # `lanes` scales `sz` for a partials block, which holds `lanes` entries per element.
 @inline function _check_resizable(a::Vector, da::Vector{T}, sz=nothing, lanes=1) where {T}
     (iszero(Base.elsize(Vector{T})) || (isconcretetype(T) && ismutabletype(T))) &&
         return nothing
-    flags = unsafe_load(Ptr{UInt16}(pointer_from_objref(da) + 2sizeof(Int)))
-    iszero(flags & 0x4000) && return nothing
-    return _check_shared_resizable(a, da, sz, flags, lanes)
+    iszero(_array_flags(da) & _ISSHARED_FLAG) && return nothing
+    return _check_shared_resizable(a, da, sz, lanes)
 end
 
-@noinline function _check_shared_resizable(a, da, sz, da_flags, lanes)
+@noinline function _check_shared_resizable(a, da, sz, lanes)
     if sz !== nothing
         changes_storage = false
         for (x, requested) in ((a, sz), (da, lanes * sz))
             GC.@preserve x begin
                 p = pointer_from_objref(x)
-                flags = x === da ? da_flags : unsafe_load(Ptr{UInt16}(p + 2sizeof(Int)))
                 offset = unsafe_load(Ptr{UInt32}(p + 2sizeof(Int) + 4))
                 capacity = unsafe_load(Ptr{UInt}(p + 3sizeof(Int) + 8))
                 n = max(UInt(requested), UInt(length(x)) + offset)
                 # jl_array_sizehint shrinks owned buffers when over one eighth is released.
-                how = flags & 0x0003
+                how = _array_flags(x) & 0x0003
                 changes_storage |=
                     n > capacity ||
                     (how in (0x0001, 0x0002) && capacity - n > capacity >> 3)
@@ -120,6 +117,9 @@ end
         ),
     )
 end
+
+# Forward over reverse cannot trace the header reads.
+@zero_derivative MinimalCtx Tuple{typeof(_check_resizable),Vector,Vector,Vararg}
 
 # The storage that moves with a vector's elements, and its entries per element: a numeric
 # vector's partials block is element-major, so `d` elements span `N * d` of its entries.
@@ -241,6 +241,15 @@ function rrule!!(
     return zero_fcodual(nothing), _deleteat!_pb!!
 end
 
+# Growing leaves garbage in new bits-type and bits-union entries; others start unassigned.
+function _zero_new_tangents!(da::Vector, a::Vector{P}, inds) where {P}
+    (isbitstype(P) || Base.isbitsunion(P)) || return nothing
+    @inbounds for i in inds
+        da[i] = zero_tangent_internal(a[i], NoCache())
+    end
+    return nothing
+end
+
 @is_primitive MinimalCtx Tuple{typeof(Base._growbeg!),Vector,Integer}
 function frule!!(
     ::Lifted{typeof(Base._growbeg!),N}, a::Lifted{<:Vector,N}, d::Lifted{<:Integer,N}
@@ -260,6 +269,7 @@ function rrule!!(
     da = tangent(_a)
     Base._growbeg!(a, d)
     Base._growbeg!(da, d)
+    _zero_new_tangents!(da, a, 1:d)
     function _growbeg!_pb!!(::NoRData)
         Base._deletebeg!(a, d)
         Base._deletebeg!(da, d)
@@ -287,6 +297,7 @@ function rrule!!(
     da = tangent(_a)
     Base._growend!(a, d)
     Base._growend!(da, d)
+    _zero_new_tangents!(da, a, (length(a) - d + 1):length(a))
     function _growend!_pullback!!(::NoRData)
         Base._deleteend!(a, d)
         Base._deleteend!(da, d)
@@ -322,6 +333,7 @@ function rrule!!(
     # Run the primal.
     Base._growat!(a, i, delta)
     Base._growat!(da, i, delta)
+    _zero_new_tangents!(da, a, i:(i + delta - 1))
 
     function _growat!_pb!!(::NoRData)
         deleteat!(a, i:(i + delta - 1))
@@ -432,6 +444,7 @@ function frule!!(
     n::Lifted,
 ) where {N}
     _n = primal(n)
+    _fence_inline_store(eltype(tangent(dest)))
     Base.unsafe_copyto!(primal(dest), primal(doffs), primal(src), primal(soffs), _n)
     copyto!(tangent(dest), primal(doffs), tangent(src), primal(soffs), _n)
     return dest
@@ -489,7 +502,7 @@ function frule!!(
     ::Lifted{typeof(complex),N}, x::Lifted{Array{P,D},N,<:NDualArray}
 ) where {N,P<:IEEEFloat,D}
     y = complex(primal(x))
-    blk = Nfwd._covered_block(tangent(x))
+    blk = getfield(tangent(x), :partials_block)
     new_block = PartialsBlock(complex.(getfield(blk, :parent)), getfield(blk, :dims))
     return Lifted{typeof(y),N}(y, NDualArray{Complex{P},N,D,typeof(y)}(y, new_block))
 end
@@ -514,8 +527,9 @@ Base.@propagate_inbounds function frule!!(
     y = arrayref(primal(inbounds), primal(x), _inds...)
     _check_field_storage(primal(x), tangent(x))
     v = tangent(x)
-    dy = isassigned(v, _inds...) ? arrayref(primal(inbounds), v, _inds...) : nothing
-    return _read_lifted(Val(Nw), y, dy, x, _inds)
+    # `resize!` leaves new entries of `v` unset, but not those of an inline-stored union.
+    isassigned(v, _inds...) || return _read_fresh(Val(Nw), y)
+    return _read_lifted(Val(Nw), y, arrayref(primal(inbounds), v, _inds...))
 end
 Base.@propagate_inbounds function rrule!!(
     ::CoDual{typeof(Core.arrayref)},
@@ -548,6 +562,7 @@ function frule!!(
     inds::Vararg{Lifted{Int,Nw},M},
 ) where {Nw,M}
     _inds = tuple_map(primal, inds)
+    _fence_inline_store(eltype(tangent(A)))
     Core.arrayset(primal(inbounds), primal(A), primal(v), _inds...)
     # An `NDualArray` writes the lanes of `v` into its partials block.
     tangent(A)[_inds...] = tangent(v)
@@ -818,6 +833,15 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:array_legacy})
         (false, :none, (mode=ForwardMode,), complex, randn(3)),
     ]
     memory = Any[_x, _dx, _a, _da, _b, _db]
+    # Arrays grown or filled by a call without a derivative have no partials to read.
+    grown = zero_lifted(Val(1), [1.0])
+    push!(primal(grown), 2.0)
+    filled = zero_lifted(Val(1), Vector{Vector{Float64}}(undef, 1))
+    primal(filled)[1] = [1.0]
+    throws = (; err=ArgumentError, msg="no longer matches its forward derivative storage")
+    opts = (; mode=ForwardMode, chunk_size=1, throws)
+    push!(test_cases, (false, :none, opts, unsafe_copyto!, zeros(2), 1, grown, 1, 2))
+    push!(test_cases, (false, :none, opts, Base.arrayref, true, filled, 1))
     return test_cases, memory
 end
 
