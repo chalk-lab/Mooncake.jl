@@ -32,6 +32,12 @@ There is enough similarity between these two systems that most of the boilerplat
 Mooncake.@from_rrule
 ```
 
+For a pure function with a ChainRules `@scalar_rule`, prefer `@from_scalarrule`, which also speeds up broadcasts of the function.
+
+```@docs; canonical=false
+Mooncake.@from_scalarrule
+```
+
 ## Adding Methods To `rrule!!` And `build_primitive_rrule`
 
 If the above strategies do not work for you, you should first implement a method of [`Mooncake.is_primitive`](@ref) for the signature of interest:
