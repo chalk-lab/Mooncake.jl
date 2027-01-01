@@ -360,6 +360,44 @@ function rrule!!(
     return y, getindex_pb!!
 end
 
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(get!),F,IdDict,Any
+} where {F<:Base.Callable}
+function frule!!(
+    ::Dual{typeof(get!)}, default::Dual{F}, d::Dual{IdDict{K,V}}, key::Dual
+) where {F<:Base.Callable,K,V}
+    if haskey(primal(d), primal(key))
+        return frule!!(zero_dual(getindex), d, key)
+    end
+    interp = get_interpreter(ForwardMode)
+    value = build_frule(interp, Tuple{F})(default)
+    if !(primal(value) isa V)
+        convert_rule = build_frule(
+            interp, Tuple{typeof(convert),Type{V},typeof(primal(value))}
+        )
+        value = convert_rule(zero_dual(convert), zero_dual(V), value)
+    end
+    frule!!(zero_dual(setindex!), d, value, key)
+    return value
+end
+
+@zero_derivative MinimalCtx Tuple{typeof(length),IdDict} ForwardMode
+
+@is_primitive MinimalCtx ForwardMode Tuple{
+    typeof(iterate),Base.ValueIterator{<:IdDict},Vararg{Int}
+}
+function frule!!(
+    ::Dual{typeof(iterate)},
+    v::Dual{<:Base.ValueIterator{<:IdDict}},
+    state::Vararg{Dual{Int}},
+)
+    entry = iterate(primal(v).dict, map(primal, state)...)
+    entry === nothing && return zero_dual(nothing)
+    (key, value), next = entry
+    dvalue = _get_tangent_field(tangent(v), :dict)[key]
+    return frule!!(zero_dual(tuple), Dual(value, dvalue), zero_dual(next))
+end
+
 for name in
     [:(:jl_idtable_rehash), :(:jl_eqtable_put), :(:jl_eqtable_get), :(:jl_eqtable_nextind)]
     @eval function frule!!(
