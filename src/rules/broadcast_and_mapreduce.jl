@@ -263,7 +263,9 @@ function _bcast_eltype(::Type{B}) where {B<:Broadcasted{<:DefaultArrayStyle}}
         infer(S) === Union{} && return Nothing  # `f` itself fails
         throw(ArgumentError("no `@scalar_rule` or an ambiguous `@from_scalarrule` for $S"))
     end
-    return R <: Tuple ? _bcast_eltype(fieldtype(R, 1)) : Nothing
+    R <: Tuple || return Nothing
+    T = fieldtype(R, 1)
+    return T === infer(S) ? _bcast_eltype(T) : Nothing
 end
 
 function _is_primitive(
@@ -745,6 +747,7 @@ end
 function _is_primitive(
     ::Type{DefaultCtx}, ::Type{<:Mode}, ::Type{S}
 ) where {D,S<:Tuple{typeof(map),Any,Array{<:Any,D},Vararg{Array{<:Any,D}}}}
+    isconcretetype(S) || return false
     return _map_eltype(fieldtype(S, 2), Val(D), fieldtypes(S)[3:end]...) <: _BcastFloat
 end
 
