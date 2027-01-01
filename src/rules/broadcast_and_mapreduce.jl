@@ -850,6 +850,30 @@ function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         x -> x .* Ref(2.0) .+ (1.0, 2.0),
         x -> fill(x[1]) .+ 2.0,
         x -> x .+ (() -> 2.0).(),
+        x -> (y=copy(x); view(y, [1, 1]).=2 .* x; y),
+        x -> (im .* x)' .* 2,
+        # The test file gives `Fix1` a scalar rule, which would miss the derivative of `x[1]`.
+        x -> Base.Fix1(*, x[1]).(x),
     ]
-    return Any[(false, :none, nothing, f, [0.4, 0.7]) for f in fs], Any[]
+    cases = Any[(false, :none, nothing, f, [0.4, 0.7]) for f in fs]
+    # Finite differences miss small errors and cannot select a derivative at ties.
+    for (f, x, dx) in Any[
+        (x -> sum(log.(x) .* (x .> 0) .+ sqrt.(x .* (x .> 0))), [0.0, 1.0], [0, 1.5]),
+        (x -> sum(tanh.(x)), [20.0], [4exp(-40.0)]),
+        (x -> sum(x ./ 3.0f0), [1.0], [1 / 3]),
+        (x -> maximum(x) - minimum(x), [0.0, -0.0, 0.0, -0.0], [0, -1, 1, 0]),
+    ]
+        function check(mode, f, x)
+            prepare =
+                mode == ForwardMode ? prepare_derivative_cache : prepare_gradient_cache
+            return value_and_gradient!!(prepare(f, x), f, x)[2][2] ≈ dx
+        end
+        push!(cases, (false, :none, (; correctness_check=check), f, x))
+    end
+    # The zero cotangent of `x / 2` varies with `x`; `exp(800)` overflows in `tanh`.
+    hessian(_, f, x) =
+        value_gradient_and_hessian!!(prepare_hessian_cache(f, x), f, x)[3] ≈ [1 0; 0 1]
+    opts = (; mode=ReverseMode, correctness_check=hessian)
+    push!(cases, (false, :none, opts, x -> sum((x ./ 2) .* x .+ tanh.(x)), [0.0, 400.0]))
+    return cases, Any[]
 end
