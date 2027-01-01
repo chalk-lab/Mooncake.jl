@@ -45,8 +45,13 @@ rdata_type(::Type{TaskTangent}) = NoRData
 
 tangent(t::TaskTangent, ::NoRData) = t
 
-# Task fields are non-differentiable: RNG state or runtime infrastructure.
-@inline _get_fdata_field(_, ::TaskTangent, f) = NoFData()
+# Fields that could carry a derivative, such as task-local storage, have none in `TaskTangent`,
+# so refuse to read them, as forward mode does.
+@inline function _get_fdata_field(t, ::TaskTangent, f)
+    T = typeof(getfield(t, f))
+    tangent_type(T) === NoTangent && return NoFData()
+    throw(ArgumentError("cannot differentiate a read of a `$T` from a task"))
+end
 
 @inline increment_field_rdata!(::TaskTangent, ::NoRData, ::Val) = nothing
 

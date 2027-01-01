@@ -388,14 +388,14 @@ function lsetfield_rrule(
     dvalue = tangent(value)
     pb!! = if F == NoFData
         function __setfield!_pullback(dy)
-            old_x !== nothing && lsetfield!(primal(value), Val(name), old_x)
+            save && lsetfield!(primal(value), Val(name), old_x)
             return NoRData(), NoRData(), NoRData(), dy
         end
     else
         function setfield!_pullback(dy)
             new_dx = increment!!(dy, rdata(get_tangent_field(dvalue, name)))
-            old_x !== nothing && lsetfield!(primal(value), Val(name), old_x)
-            old_x !== nothing && set_tangent_field!(dvalue, name, old_dx)
+            save && lsetfield!(primal(value), Val(name), old_x)
+            save && set_tangent_field!(dvalue, name, old_dx)
             return NoRData(), NoRData(), NoRData(), new_dx
         end
     end
@@ -554,6 +554,15 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:misc})
             NonDifferentiableFoo(5, false),
             Val(:y),
             true,
+        ),
+        (
+            false,
+            :none,
+            nothing,
+            lsetfield!,
+            TestResources.TypeUnstableMutableStruct(1.0, nothing),
+            Val(:b),
+            2.0,
         ),
     ]
 
