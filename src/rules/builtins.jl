@@ -1343,6 +1343,9 @@ end
 
 function frule!!(::Lifted{typeof(Core.apply_type),Nw}, args...) where {Nw}
     y = Core.apply_type(map(primal, args)...)
+    # A free `TypeVar` makes `y` new on each call, so `Lifted{P,N}(y, v)` would recompile.
+    # Other types need it (~1 us at run time): without `Type{y}`, `y(undef, 2)` throws.
+    Base.has_free_typevars(y) && return Lifted{typeof(y),Nw,NoDual}(y, NoDual())
     return Lifted{typeof(y),Nw}(y, NoDual())
 end
 function rrule!!(f::CoDual{typeof(Core.apply_type)}, args...)
