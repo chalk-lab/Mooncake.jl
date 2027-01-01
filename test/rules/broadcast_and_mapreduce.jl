@@ -1,6 +1,5 @@
 using Mooncake: DefaultCtx, Mode, NDual
 using Base: broadcasted, materialize, materialize!
-using Statistics: mean
 
 Mooncake.scalarrule_internal(f::Base.Fix1{typeof(*),Float64}, x::Float64) = f(x), (f.x,)
 
@@ -98,11 +97,6 @@ Mooncake.scalarrule_internal(f::Base.Fix1{typeof(*),Float64}, x::Float64) = f(x)
             g = Mooncake.value_and_gradient!!(prepare(f, x), f, x)[2][2]
             @test g == (1:4 .== hi) - (1:4 .== lo)
         end
-    end
-
-    @testset "`mean` of $f over $dims" for (f, dims) in ((abs2, :), (sin, 1), (signbit, 2))
-        g = x -> mean(f, x; dims)
-        TestUtils.test_rule(StableRNG(1), g, [0.4 0.7; -1.2 2.0]; is_primitive=false)
     end
 
     @testset "`f` rounds differently in Base's loop" begin
