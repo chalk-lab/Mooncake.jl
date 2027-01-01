@@ -588,6 +588,8 @@ function _is_primitive(
     # In forward mode, the ordinary path is as fast for other functions.
     cheap = F <: Union{typeof(identity),typeof(abs2)}
     cheap && A <: Union{Array{Float16},ContiguousSubVector{Float16}} && return Dims <: Colon
+    # These are evaluated again in the pullback, which costs more than the rule saves.
+    F <: Union{map(typeof, (exp10, log, log10, log1p, log2))...} && return false
     return (cheap || M <: ReverseMode) && _map_eltype(F, Val(D), A) <: _BcastFloat
 end
 # The sums of the derivatives at `inds`, one per lane.
