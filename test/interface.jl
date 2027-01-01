@@ -1696,8 +1696,10 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
             (prepare_gradient_cache, nested, ([a, b],), ([a, [3.0]],)),
             (Mooncake.prepare_derivative_cache, nested, ([a, b],), ([a, [3.0]],)),
             (prepare_gradient_cache, pick, (a, ([1],)), (a, ([1, 2],))),
+            (prepare_gradient_cache, nested, (([1.0 2.0],),), ((reshape(b, 2, 1),),)),
             (prepare_gradient_cache, g2, (a, b), (a, a)),
             (prepare_gradient_cache, g2, (a, a), (a, b)),
+            (prepare_gradient_cache, nested, ((a, b),), ((a, a),)),
         )
             cache = prepare(f, x0...; config=friendly)
             @test_throws refused value_and_gradient!!(cache, f, x...)
@@ -1716,6 +1718,12 @@ _prepare_side_effect(x) = (PREPARE_COUNTER[] += 1; x^2 + one(x))
         cache = prepare_hessian_cache(sq, a)
         g = value_gradient_and_hessian!!(cache, sq, a)[2]
         @test_throws refused value_gradient_and_hessian!!(cache, sq, g)
+
+        # A call that throws may leave its cached tangents resized, but inputs still fit.
+        grow(x, y) = (push!(x, 1.0); y < 0 && error("boom"); sum(abs2, x))
+        cache = prepare_gradient_cache(grow, [1.0, 2.0], 1.0)
+        @test_throws "boom" value_and_gradient!!(cache, grow, [1.0, 2.0], -1.0)
+        @test value_and_gradient!!(cache, grow, [1.0, 2.0], 1.0)[2][2] == [2.0, 4.0]
     end
 
     # Growth at the front, so that a tangent laid out as `x0` gives wrong values in bounds.

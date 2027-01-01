@@ -238,6 +238,8 @@ end
 function _tuple_leaves(y)
     tangent_type(typeof(y)) === NoTangent && return ()
     (isbits(y) || ismutable(y) || nfields(y) > 31) && return (y,)
+    # Splitting abstract fields would dispatch at run time.
+    Base.isdispatchtuple(Tuple{fieldtypes(typeof(y))...}) || return (y,)
     fields = ntuple(i -> isdefined(y, i) ? getfield(y, i) : nothing, Val(nfields(y)))
     leaves = foldl((a, b) -> (a..., b...), map(_tuple_leaves, fields); init=())
     return length(leaves) > 31 ? (y,) : leaves
@@ -749,9 +751,7 @@ Mooncake.value_and_pullback!!(cache, 1.0, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    ts = getfield(cache, :tangents)
-    _is_reusable_tangent(fx, ts, true) || (ts = zero_tangent!!(fx, ts))
-    tangents = tuple_map(set_to_zero_maybe!!, ts, args_to_zero)
+    tangents = zero_tangent!!(fx, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     if isnothing(cache.dests)
         return __value_and_pullback!!(cache.rule, ȳ, coduals...; y_cache=cache.y_cache)
@@ -849,9 +849,7 @@ value_and_gradient!!(cache, f, x, y)
 ) where {F,N}
     fx = (f, x...)
     _check_fits_cache(cache, fx)
-    ts = getfield(cache, :tangents)
-    _is_reusable_tangent(fx, ts, true) || (ts = zero_tangent!!(fx, ts))
-    tangents = tuple_map(set_to_zero_maybe!!, ts, args_to_zero)
+    tangents = zero_tangent!!(fx, getfield(cache, :tangents), args_to_zero)
     coduals = tuple_map(CoDual, fx, tangents)
     value, gradient = __value_and_gradient!!(cache.rule, coduals...)
     return value, tangent_to_friendly!!(cache.dests, fx, gradient)
@@ -975,7 +973,8 @@ end
 # Also refuse cache buffers; `_is_reusable_tangent` checks the tangents of a `Cache`.
 # Inlined because a caller not specialised on `f` would otherwise box the whole cache.
 @inline function _check_fits_cache(cache, fx::Tuple)
-    _check_fits_cache(cache.input_specs, fx)
+    # `@noinline` here and below keeps that caller small enough to inline and specialise.
+    @noinline _check_fits_cache(getfield(cache, :input_specs), fx)
     if cache isa Cache
         ts = getfield(cache, :tangents)
         dests = something(getfield(cache, :dests), ())
@@ -991,17 +990,18 @@ end
 end
 
 """
-    zero_tangent!!(x, t)
+    zero_tangent!!(x, t, args_to_zero=map(Returns(true), t))
 
 Return a tangent equal to `zero_tangent(x)`, reusing the storage of `t` if it fits `x`.
 `t` is a tangent of an earlier value of the same type and top-level sizes, and may be
 overwritten: use only the returned tangent. In contrast, `zero_tangent(x, fdata)` keeps the
-values in `fdata`.
+values in `fdata`. Reused tangents whose entry in `args_to_zero` is `false` keep theirs.
 
 Throws a `PreparedCacheError` if nested sizes, fields or sharing differ from those of `t`.
 """
-@inline function zero_tangent!!(x::Tuple, t::Tuple)
-    _is_reusable_tangent(x, t, true) && return tuple_map(set_to_zero!!, t)
+@noinline function zero_tangent!!(x::Tuple, t::Tuple, args_to_zero=map(Returns(true), t))
+    _is_reusable_tangent(x, t, true) &&
+        return tuple_map(set_to_zero_maybe!!, t, args_to_zero)
     return Base.front(zero_tangent((x..., 0.0)))
 end
 
@@ -1009,16 +1009,17 @@ end
 # new tangents will do. Throws if nested sizes, fields or sharing differ from preparation.
 # With `exact`, inputs that share storage must also share tangents, as reverse mode needs.
 @inline function _is_reusable_tangent(fx::Tuple, ts::Tuple, exact::Bool)
-    # Top-level sizes are validated already, so distinct flat leaves fit.
-    flat = all(map(x -> isbits(x) || x isa _BuiltinArrays, fx))
-    flat &&
-        !_is_possibly_aliased((fx..., ts...)) &&
-        return all(map(_is_same_layout, fx, ts))
-    seen = IdDict{Any,Any}()
-    for i in eachindex(fx)
-        _is_reusable_tangent(seen, fx[i], ts[i], exact) ||
-            _throw_prepared_cache_error(:structure, i, nothing, nothing)
+    fits(seen) = map((x, t) -> _is_reusable_tangent(seen, x, t, exact), fx, ts)
+    # Without aliases, `seen` has nothing to track. Test `fx` alone first: deriving the
+    # `tangent_type` of a recursive type's own tangent, in `ts`, overflows the stack.
+    if !_is_possibly_aliased(fx) && !_is_possibly_aliased((fx, ts))
+        all(fits(nothing)) && return true
+        # Top-level sizes are validated already; a call that threw may have resized `ts`.
+        all(map(x -> isbits(x) || x isa _BuiltinArrays, fx)) && return false
     end
+    seen = IdDict{Any,Any}()
+    i = findfirst(!, fits(seen))
+    isnothing(i) || _throw_prepared_cache_error(:structure, i)
     return !haskey(seen, :moved)
 end
 
@@ -1042,11 +1043,12 @@ end
 
 # Whether the cached tangent `t` can serve `p`: same nested sizes, types, defined fields and
 # sharing. If `exact`, aliases must share tangents. Notes other layouts in `seen`.
-function _is_reusable_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
+function _is_reusable_tangent(seen, p, t, exact::Bool)::Bool
     t isa tangent_type(typeof(p)) || return false
     (isbits(p) || t isa NoTangent) && return true
-    _is_same_layout(p, t) || (seen[:moved] = true)
-    if ismutable(p)
+    # Without aliases, `seen` is `nothing`, and `false` can also mean another layout.
+    _is_same_layout(p, t) || (isnothing(seen) ? (return false) : (seen[:moved] = true))
+    if ismutable(p) && !isnothing(seen)
         # Pair storage as `zero_tangent` shares it: on 1.10 a `reshape` has its own tangent.
         pid, tid = @static if VERSION >= v"1.11-rc4"
             (_storage_id(p), _storage_id(t))
@@ -1074,22 +1076,21 @@ function _is_reusable_tangent(seen::IdDict{Any,Any}, p, t, exact::Bool)::Bool
         )
     elseif t isa Union{Tangent,MutableTangent,Tuple,NamedTuple}
         fields = t isa Union{Tangent,MutableTangent} ? getfield(t, :fields) : t
-        for n in 1:nfields(p)
-            isdefined(p, n) || continue
-            tn = getfield(fields, n)
-            if tn isa PossiblyUninitTangent
-                is_init(tn) || return false
-                tn = val(tn)
-            end
-            _is_reusable_tangent(seen, getfield(p, n), tn, exact) || return false
+        # Collect first: inference loses the field types if the recursive call indexes them.
+        pairs = ntuple(Val(nfields(p))) do n
+            isdefined(p, n) || return nothing, NoTangent()
+            return getfield(p, n), getfield(fields, n)
         end
+        fits((pn, tn)) = is_init(tn) && _is_reusable_tangent(seen, pn, val(tn), exact)
+        return all(map(fits, pairs))
     end
-    return true
+    # A custom tangent type may have its own method, which takes an `IdDict`.
+    return !isnothing(seen)
 end
 
 # Whether a differentiable input shares memory with an array that the cache overwrites, so
 # would change while `f` reads it. An owned array inside a struct is not found.
-function _is_owned_by(xs::Tuple, buffers::Tuple)
+@noinline function _is_owned_by(xs::Tuple, buffers::Tuple)
     # `map` first: on Julia 1.10, `any` over a tuple of mixed types dispatches at run time.
     owned(x) =
         tangent_type(typeof(x)) !== NoTangent &&
