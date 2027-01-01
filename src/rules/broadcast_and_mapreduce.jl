@@ -214,7 +214,9 @@ _bcast_eltype(::Type{Base.RefValue{typeof(^)}}) = typeof(^)
 function _bcast_eltype(::Type{Base.RefValue{Val{n}}}) where {n}
     return n isa Int && n > typemin(Int) + 1 ? Val{n} : Nothing
 end
-function _bcast_eltype(::Type{B}) where {B<:Broadcasted{<:DefaultArrayStyle}}
+Base.@nospecializeinfer function _bcast_eltype(
+    @nospecialize(B::Type{<:Broadcasted{<:DefaultArrayStyle}})
+)
     isconcretetype(B) && isconcretetype(fieldtype(B, :args)) || return Nothing
     tangent_type(fieldtype(B, :f)) === NoTangent || return Nothing
     # Julia stops inferring `_bcast_eval` where it splats more coefficients than this.
