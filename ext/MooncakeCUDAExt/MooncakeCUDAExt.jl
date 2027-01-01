@@ -1166,8 +1166,8 @@ end
 # norm: d(norm(x)) = Re(dot(x, dx)) / norm(x)  (valid for both real and complex x)
 #       pullback:  dx += (dy / norm(x)) * x
 #
-# dot (real): d(dot(x,y)) = dot(dx,y) + dot(x,dy)
-#             pullback:     dx += dz*y,  dy += dz*x
+# dot: d(dot(x,y)) = dot(dx,y) + dot(x,dy)
+#      pullback:     dx += conj(dz)*y,  dy += dz*x  (real part only for a real array)
 @is_primitive(MinimalCtx, Tuple{typeof(norm),CuMaybeComplexArray})
 function frule!!(
     ::Lifted{typeof(norm),Nw}, x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray}
@@ -1207,37 +1207,79 @@ function rrule!!(::CoDual{typeof(norm)}, x::CoDual{<:CuMaybeComplexArray})
     return zero_fcodual(y), norm_pb!!
 end
 
-@is_primitive(MinimalCtx, Tuple{typeof(dot),CuFloatArray,CuFloatArray})
+# No `ComplexF16`: only forward mode would accept it.
+@is_primitive(
+    MinimalCtx,
+    Tuple{
+        typeof(dot),
+        CuArray{<:Union{IEEEFloat,LinearAlgebra.BlasFloat}},
+        CuArray{<:Union{IEEEFloat,LinearAlgebra.BlasFloat}},
+    },
+)
 function frule!!(
     ::Lifted{typeof(dot),Nw},
-    x::Lifted{<:CuFloatArray,Nw,<:NDualArray},
-    y::Lifted{<:CuFloatArray,Nw,<:NDualArray},
+    x::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
+    y::Lifted{<:CuMaybeComplexArray,Nw,<:NDualArray},
 ) where {Nw}
     px = primal(x)
     py = primal(y)
     z = dot(px, py)
-    R = eltype(px)
     dxs, dys = _lane_columns(x), _lane_columns(y)
     # At width 1 two dots beat the gemvs, which upload alpha and beta and allocate outputs.
     dz = if Nw == 1
         (dot(vec(dxs), vec(py)) + dot(vec(px), vec(dys)),)
     else
-        Array(transpose(dxs) * vec(py) + transpose(dys) * vec(px))
+        Array(dxs' * vec(py) .+ conj.(dys' * vec(px)))
     end
     dz_lanes = ntuple(k -> dz[k], Val(Nw))
     return lift_lanes(z, dz_lanes)
 end
 function rrule!!(
-    ::CoDual{typeof(dot)}, x::CoDual{<:CuFloatArray}, y::CoDual{<:CuFloatArray}
+    ::CoDual{typeof(dot)},
+    x::CoDual{<:CuMaybeComplexArray},
+    y::CoDual{<:CuMaybeComplexArray},
 )
     px, dx = arrayify(x)
     py, dy = arrayify(y)
     function dot_pb!!(dz)
-        dx .+= dz .* py
-        dy .+= dz .* px
+        dx .+= _realprojector(eltype(dx)).(conj(dz) .* py)
+        dy .+= _realprojector(eltype(dy)).(dz .* px)
         return NoRData(), NoRData(), NoRData()
     end
     return zero_fcodual(dot(px, py)), dot_pb!!
+end
+
+# Complex `transpose(x) * y` calls `cuBLAS.dotu`, so it never reaches the `dot` rule.
+@is_primitive MinimalCtx Tuple{
+    typeof(*),Transpose{T,<:CuArray{T,1}},CuArray{T,1}
+} where {T<:LinearAlgebra.BlasComplex}
+function frule!!(
+    ::Lifted{typeof(*),Nw},
+    x::Lifted{<:Transpose{T,<:CuArray{T,1}},Nw,<:ImmutableDual},
+    y::Lifted{<:CuArray{T,1},Nw,<:NDualArray},
+) where {Nw,T<:LinearAlgebra.BlasComplex}
+    px, py = primal(x), primal(y)
+    dxs = getfield(tangent(x).fields.parent, :partials_block)
+    dys = _lane_columns(y)
+    dz = if Nw == 1
+        (transpose(vec(dxs)) * py + px * vec(dys),)
+    else
+        Array(transpose(dxs) * py + transpose(dys) * parent(px))
+    end
+    dz_lanes = ntuple(k -> dz[k], Val(Nw))
+    return lift_lanes(px * py, dz_lanes)
+end
+function rrule!!(
+    ::CoDual{typeof(*)}, x::CoDual{<:Transpose{T,<:CuArray{T,1}}}, y::CoDual{<:CuArray{T,1}}
+) where {T<:LinearAlgebra.BlasComplex}
+    px, dx = arrayify(x)
+    py, dy = arrayify(y)
+    function dotu_pb!!(dz)
+        parent(dx) .+= dz .* conj.(py)
+        dy .+= dz .* conj.(parent(px))
+        return NoRData(), NoRData(), NoRData()
+    end
+    return zero_fcodual(px * py), dotu_pb!!
 end
 
 # Catch-all error rules for GPU reductions that use opaque CUDA kernels.

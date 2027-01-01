@@ -1048,8 +1048,14 @@ end
             # norm — cuBLAS rule (real and complex)
             case(_norm, _rand(rng, 16)),
             case(_norm_cx, _rand(rng, ComplexF64, 16)),
-            # dot — cuBLAS rule (real vectors)
+            # dot — explicit rule (real, complex and mixed)
             case(_dot, _rand(rng, 16), _rand(rng, 16)),
+            case(_dot, _rand(rng, ComplexF64, 16), _rand(rng, ComplexF64, 16)),
+            case(_dot, _rand(rng, 16), _rand(rng, ComplexF64, 16)),
+            case(_dot, _rand(rng, ComplexF64, 16), _rand(rng, 16)),
+            primitive_case(
+                *, transpose(_rand(rng, ComplexF64, 16)), _rand(rng, ComplexF64, 16)
+            ),
             # prod — explicit rule (real and complex)
             case(_prod, _rand_pos(rng, 16)),
             case(_prod_cx, _rand(rng, ComplexF64, 16)),
