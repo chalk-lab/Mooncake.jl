@@ -905,6 +905,8 @@ end
             case(_cu_sum, _rand(rng, Float64, 4)),
             # GPU→CPU transfer (Array)
             case(_array_sum, _rand(rng, 16)),
+            # Element type conversion
+            case(x -> convert(CuArray{ComplexF32}, x), _rand(rng, Float64, 4)),
             # GPU Diagonal construction
             case(_cu_adjoint, _rand(rng, Float32, 2, 3)),
             case(_cu_transpose, _rand(rng, Float32, 2, 3)),

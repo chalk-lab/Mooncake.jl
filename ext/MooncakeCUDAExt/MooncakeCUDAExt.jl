@@ -4017,6 +4017,35 @@ function rrule!!(
     return CoDual(Array(primal(x)), dy_cpu), array_pb!!
 end
 
+# `CuArray{T}(x)` and `convert(CuArray{T}, x)` reach this constructor when `T` changes. CUDA
+# converts through the host; the rules convert on the device.
+@is_primitive(
+    MinimalCtx,
+    Tuple{
+        Type{CuArray{T,D,M}},CuArray{<:CuFloatOrComplex,D,M}
+    } where {T<:CuFloatOrComplex,D,M},
+)
+function frule!!(
+    ::Lifted{Type{CuArray{T,D,M}},Nw},
+    x::Lifted{<:CuArray{<:CuFloatOrComplex,D,M},Nw,<:NDualArray},
+) where {T<:CuFloatOrComplex,D,M,Nw}
+    y = map(T, primal(x))
+    V = dual_type(Val(Nw), typeof(y))
+    dy = map(T, getfield(tangent(x), :partials_block))
+    return Lifted{typeof(y),Nw}(y, V(y, dy))
+end
+function rrule!!(
+    ::CoDual{Type{CuArray{T,D,M}}}, x::CoDual{<:CuArray{<:CuFloatOrComplex,D,M}}
+) where {T<:CuFloatOrComplex,D,M}
+    y = zero_fcodual(map(T, primal(x)))
+    dx, dy = tangent(x), tangent(y)
+    function convert_pb!!(::NoRData)
+        dx .+= _project_cotangent.(dx, dy)
+        return NoRData(), NoRData()
+    end
+    return y, convert_pb!!
+end
+
 # Rule for `Diagonal(v::CuMaybeComplexArray)` — construction of a GPU diagonal matrix.
 # Diagonal is a thin wrapper: its only differentiable field is `.diag`.
 # frule:    d(Diagonal(v)) = Diagonal(dv)
