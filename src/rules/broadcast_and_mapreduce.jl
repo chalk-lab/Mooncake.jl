@@ -171,9 +171,8 @@ end
 @inline _scalarrule_times(c::Tuple, d) = _scalarrule_times(c[1], _scalarrule_times(c[2], d))
 @inline _scalarrule_times(c, d) = false  # an integer argument has no derivative
 
-# The product of two coefficients, where a condition stays a strong zero.
-@inline _scalarrule_compose(c, cx) = (cx, c)
-@inline _scalarrule_compose(c::FloatOrComplex, cx::FloatOrComplex) = c * cx
+# Keep factors separate: their product can overflow before scaling a tangent.
+@inline _scalarrule_compose(c, cx) = (c, cx)
 @inline _scalarrule_compose(c::Bool, cx::Bool) = c & cx
 
 # The adjoint of a derivative, for the cotangent of the argument.
@@ -850,6 +849,7 @@ end
 
 function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
     fs = Any[
+        x -> sum((*).(x .* 1e-200, 1e200, 1e200)) * 1e-200,
         # The pullback recomputes from `x`, which must hold its old value again.
         x -> (y=x .^ 2; x.=0; y),
         # Inputs that share memory with each other or with the destination.
