@@ -594,7 +594,7 @@ function _is_primitive(
 end
 # The sums of the derivatives at `inds`, one per lane.
 @inline function _bcast_jvp_sum(::Type{T}, bc, v, inds, ::Val{N}) where {T,N}
-    dys = ntuple(_ -> zero(promote_type(T, Float32)), Val(N))
+    dys = ntuple(_ -> zero(promote_type(T, Float64)), Val(N))
     @inbounds @simd for I in inds
         dys = dys .+ _bcast_jvp(bc, v, last(_bcast_eval(bc, I)), I, Val(N))
     end
