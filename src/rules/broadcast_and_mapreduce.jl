@@ -292,7 +292,7 @@ end
 _bcast_ncoefs(::Type) = 0
 function _bcast_ncoefs(::Type{B}) where {B<:Broadcasted}
     A = fieldtypes(fieldtype(B, :args))
-    return length(A) + sum(_bcast_ncoefs, A)
+    return length(A) + sum(_bcast_ncoefs, A; init=0)
 end
 
 const _BcastArray = Extruded{<:AbstractArray{<:FloatOrComplex}}
@@ -847,6 +847,7 @@ function derived_rule_test_cases(rng_ctor, ::Val{:broadcast_and_mapreduce})
         x -> (y=exp.(x); y .*= x; (a -> a * x[1]).(y)),
         x -> x .* Ref(2.0) .+ (1.0, 2.0),
         x -> fill(x[1]) .+ 2.0,
+        x -> x .+ (() -> 2.0).(),
     ]
     return Any[(false, :none, nothing, f, [0.4, 0.7]) for f in fs], Any[]
 end
