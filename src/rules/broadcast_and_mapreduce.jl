@@ -5,9 +5,7 @@
 # differentiating Base's loops, which is usually much faster.
 #
 # The rules admit only pure functions that hold no differentiable data and have a method of
-# `scalarrule_internal`, defined here or by `@from_scalarrule`, which also makes `f` a
-# Mooncake primitive. A method defined by hand does not, and needs no ChainRules
-# `@scalar_rule`, e.g. for `softplus(x) = log1p(exp(x))`:
+# `scalarrule_internal`, such as this one for `softplus(x) = log1p(exp(x))`:
 #
 #     Mooncake.scalarrule_internal(f::typeof(softplus), x::Real) = f(x), (inv(1 + exp(-x)),)
 #
@@ -157,8 +155,6 @@ end
 @inline _scalarrule_float(z, x::Integer) = oftype(float(real(z)), x)
 # A condition stays a strong zero, also beside an infinite derivative.
 @inline _scalarrule_float(z, x::Bool) = x
-@inline _scalarrule_float(z, ::CRC.AbstractZero) = nothing
-@inline _scalarrule_float(z, ::CRC.NotImplemented) = oftype(z, NaN)  # as `@from_chainrules`
 
 # `c * d` for a derivative `d`, which stays zero when `c` is not finite.
 @inline _scalarrule_times(c::Number, d::FloatOrComplex) = nan_tangent_guard(d, c * d)
@@ -180,36 +176,6 @@ end
 @inline _scalarrule_adjoint(c::Complex) = conj(c)
 @inline _scalarrule_adjoint(::typeof(imag)) = (im, real)
 @inline _scalarrule_adjoint(c::Tuple) = reverse(map(_scalarrule_adjoint, c))
-
-"""
-    @from_scalarrule ctx sig
-
-Import the ChainRules `@scalar_rule` of a pure function of real numbers, as
-[`@from_chainrules`](@ref) does, and use it at each element of `Float32` and `Float64`
-broadcasts such as `f.(x)`, which makes them faster.
-
-A broadcast may evaluate `f` more than once, so `f` must have no side effects and always
-return the same value for the same arguments. `sig` must have no other Mooncake rule.
-
-```julia
-ChainRulesCore.@scalar_rule softplus(x) logistic(x)
-Mooncake.@from_scalarrule Mooncake.DefaultCtx Tuple{typeof(softplus),Base.IEEEFloat}
-```
-"""
-macro from_scalarrule(ctx, sig::Expr)
-    types, where_params = parse_signature_expr(sig)
-    f, xs... = names = map(n -> Symbol("x_$n"), eachindex(types))
-    body = quote
-        y = $f($(xs...))
-        y isa FloatOrComplex || return nothing
-        cs = only(CRC.derivatives_given_output(y, $f, $(xs...)))
-        return y, map(c -> _scalarrule_float(y, c), cs)
-    end
-    rule = construct_rule_def(
-        :(Mooncake.scalarrule_internal), names, types, where_params, body
-    )
-    return Expr(:block, _from_chainrules_impl(ctx, sig, false, Mode), :(@inline $rule))
-end
 
 ##
 ## Broadcasts
@@ -259,11 +225,7 @@ function _bcast_eltype(::Type{B}) where {B<:Broadcasted{<:DefaultArrayStyle}}
     # Without the barrier, Julia 1.10 can give older worlds the answer of a newer one.
     infer = Base.inferencebarrier(Core.Compiler.return_type)
     R = infer(Tuple{typeof(scalarrule_internal),fieldtypes(S)...})
-    if R === Union{}
-        infer(S) === Union{} && return Nothing  # `f` itself fails
-        throw(ArgumentError("no `@scalar_rule` or an ambiguous `@from_scalarrule` for $S"))
-    end
-    R <: Tuple || return Nothing
+    R <: Tuple && R !== Union{} || return Nothing
     T = fieldtype(R, 1)
     return T === infer(S) ? _bcast_eltype(T) : Nothing
 end

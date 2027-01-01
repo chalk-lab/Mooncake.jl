@@ -14,10 +14,6 @@
 - `value_and_jacobian!!` returns buffers of the cache, which the next call overwrites; copy the value and Jacobian to keep them.
 - Forward mode raises an `ArgumentError` if code it does not differentiate, such as a `sprint` callback, replaces or grows an array of numbers, or if a global array grew after the cache was prepared.
 
-## New features
-
-- Add direct rules for CPU broadcasts, `map`, `sum`, `maximum`, `minimum` and `extrema`. `Mooncake.@from_scalarrule` adds functions with a ChainRules `@scalar_rule`.
-
 # 0.5.70
 
 - Friendly tangents of structs with custom tangent types (`Complex`, `Base.TwicePrecision`) no longer throw, and a non-differentiable struct's friendly tangent changes from `(n = NoTangent(),)` to `NoTangent()`.

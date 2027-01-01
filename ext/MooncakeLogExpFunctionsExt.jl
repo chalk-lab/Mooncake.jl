@@ -5,7 +5,7 @@ using LogExpFunctions
 using Base: IEEEFloat
 import Mooncake:
     DefaultCtx,
-    @from_scalarrule,
+    @from_chainrules,
     frule!!,
     rrule!!,
     Lifted,
@@ -129,8 +129,8 @@ function rrule!!(::CoDual{typeof(xlogx)}, x::CoDual{<:IEEEFloat})
 end
 
 # These rules avoid saturation in logistic and the equal-input branch in logaddexp.
-@from_scalarrule DefaultCtx Tuple{typeof(logistic),IEEEFloat}
-@from_scalarrule DefaultCtx Tuple{typeof(logaddexp),IEEEFloat,IEEEFloat}
+@from_chainrules DefaultCtx Tuple{typeof(logistic),IEEEFloat}
+@from_chainrules DefaultCtx Tuple{typeof(logaddexp),IEEEFloat,IEEEFloat}
 
 # Preserve the quotients at regular points, including x=0, to retain mixed derivatives.
 xlogy_partials(x, y, z) = (log(y), iszero(x) && iszero(y) ? zero(x / y) : x / y)
