@@ -450,7 +450,7 @@ end
     _bcast_jvps!(y, out, bc, bc, v, Val(N))
     return Lifted{typeof(y),N}(y, out)
 end
-function frule!!(
+@inline function frule!!(
     ::Lifted{typeof(materialize),N}, x::Lifted{<:Broadcasted{<:DefaultArrayStyle},N}
 ) where {N}
     return _bcast_frule(_bcast_prepare(primal(x)), tangent(x), Val(N))
