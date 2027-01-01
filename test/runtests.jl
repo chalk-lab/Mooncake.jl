@@ -72,6 +72,8 @@ include("front_matter.jl")
         include(joinpath("rules", "blas_ComplexF64.jl"))
     elseif test_group == "rules/blas_ComplexF32"
         include(joinpath("rules", "blas_ComplexF32.jl"))
+    elseif test_group == "rules/broadcast_and_mapreduce"
+        include(joinpath("rules", "broadcast_and_mapreduce.jl"))
     elseif test_group == "rules/builtins"
         include(joinpath("rules", "builtins.jl"))
     elseif test_group == "rules/complex"

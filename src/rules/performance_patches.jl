@@ -15,58 +15,6 @@
 #   improvement over what we currently have, and helps to prevent the addition of flakey
 #   rules which cause robustness or correctness problems.
 
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),Array{<:IEEEFloat}})
-function frule!!(::Lifted{typeof(sum)}, x::Lifted{<:Array{P}}) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(px), map(sum, dxs))
-end
-function rrule!!(::CoDual{typeof(sum)}, x::CoDual{<:Array{P}}) where {P<:IEEEFloat}
-    dx = x.dx
-    function sum_pb!!(dz::P)
-        dx .+= dz
-        return NoRData(), NoRData()
-    end
-    return zero_fcodual(sum(identity, x.x)), sum_pb!!
-end
-
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),ContiguousSubVector{<:IEEEFloat}})
-function frule!!(
-    ::Lifted{typeof(sum)}, x::Lifted{ContiguousSubVector{P}}
-) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(px), map(sum, dxs))
-end
-function rrule!!(
-    ::CoDual{typeof(sum)}, x::CoDual{ContiguousSubVector{P}}
-) where {P<:IEEEFloat}
-    px, dx = arrayify(x)
-    function sum_view_pb!!(dz::P)
-        dx .+= dz
-        return NoRData(), NoRData()
-    end
-    return zero_fcodual(sum(px)), sum_view_pb!!
-end
-
-# Performance issue: https://github.com/chalk-lab/Mooncake.jl/issues/156
-@is_primitive(DefaultCtx, Tuple{typeof(sum),typeof(abs2),Array{<:IEEEFloat}})
-function frule!!(
-    ::Lifted{typeof(sum)}, ::Lifted{typeof(abs2)}, x::Lifted{<:Array{P}}
-) where {P<:IEEEFloat}
-    px, dxs = arrayify(x)
-    return lift_lanes(sum(abs2, px), map(dx -> 2 * dot(px, dx), dxs))
-end
-function rrule!!(
-    ::CoDual{typeof(sum)}, ::CoDual{typeof(abs2)}, x::CoDual{<:Array{P}}
-) where {P<:IEEEFloat}
-    function sum_abs2_pb!!(dz::P)
-        x.dx .+= 2 .* x.x .* dz
-        return NoRData(), NoRData(), NoRData()
-    end
-    return zero_fcodual(sum(abs2, x.x)), sum_abs2_pb!!
-end
-
 # Without this, `A * B` differentiates through the in-place `gemm!` rule, which copies the
 # output buffer so that the pullback can restore it. `*` allocates that buffer fresh, so
 # the copy is pure overhead.
@@ -554,28 +502,9 @@ end
 
 function hand_written_rule_test_cases(rng_ctor, ::Val{:performance_patches})
     rng = rng_ctor(123)
-    sum_sizes = [(11,), (11, 3)]
     precisions = [Float64, Float32, Float16]
     test_cases = vcat(
         Any[],
-        # sum(x)
-        map_prod(sum_sizes, precisions) do (sz, P)
-            flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-            return (flags..., sum, randn(rng, P, sz...))
-        end,
-
-        # sum(view(x, a:b))
-        map(precisions) do P
-            flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-            return (flags..., sum, view(randn(rng, P, 11), 2:9))
-        end,
-
-        # sum(abs2, x)
-        map_prod(sum_sizes, precisions) do (sz, P)
-            flags = (P == Float16 ? true : false, :stability_and_allocs, nothing)
-            return (flags..., sum, abs2, randn(rng, P, sz...))
-        end,
-
         # _kron!(x, y)
         map(precisions) do (P)
             return (
